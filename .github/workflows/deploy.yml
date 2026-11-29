@@ -16,6 +16,12 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      import_test_accounts:
+        description: Import the 332 isolated test accounts into production after creating a private database snapshot
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -92,6 +98,56 @@ jobs:
           git archive --format=tar HEAD | remote 'mkdir -p ~/ku-portal-mysql-new/KU-Portal && tar -xf - -C ~/ku-portal-mysql-new/KU-Portal'
           git rev-parse HEAD | remote 'read -r sha; for d in ~/ku-portal ~/ku-portal-mysql-new/KU-Portal; do printf "%s\n" "$sha" > "$d/.release-commit.tmp" && mv "$d/.release-commit.tmp" "$d/.release-commit"; done'
           remote 'date > ~/ku-portal-mysql-new/KU-Portal/.restart'
+
+      - name: Import isolated test accounts when explicitly requested
+        if: ${{ inputs.import_test_accounts }}
+        env:
+          BATCH_FILE: ${{ runner.temp }}/test-account-import.json
+          LOGIN_FILE: ${{ runner.temp }}/test-account-login.json
+          RESPONSE_FILE: ${{ runner.temp }}/test-account-login-response.json
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y -qq sshpass > /dev/null
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          HOST="ssh-${ACCOUNT}.alwaysdata.net"
+          remote() { sshpass -e ssh -o StrictHostKeyChecking=yes -o ConnectTimeout=20 "${ACCOUNT}@${HOST}" "$@"; }
+          umask 077
+          trap 'rm -f "$BATCH_FILE" "$LOGIN_FILE" "$RESPONSE_FILE"' EXIT
+          KU_TEST_LOGIN_FILE="$LOGIN_FILE" node scripts/create-test-account-import.js > "$BATCH_FILE"
+          chmod 600 "$BATCH_FILE"
+          BATCH_ID=$(node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).batchId)' "$BATCH_FILE")
+          mkdir_remote='mkdir -p ~/ku-portal/data/portal-provision ~/ku-portal/data/portal-provision-results && chmod 700 ~/ku-portal/data/portal-provision ~/ku-portal/data/portal-provision-results'
+          remote "$mkdir_remote"
+          cat "$BATCH_FILE" | remote "umask 077; cat > ~/ku-portal/data/portal-provision/${BATCH_ID}.json.tmp && mv ~/ku-portal/data/portal-provision/${BATCH_ID}.json.tmp ~/ku-portal/data/portal-provision/${BATCH_ID}.json"
+          rm -f "$BATCH_FILE"
+          for attempt in $(seq 1 36); do
+            result=$(remote "cat ~/ku-portal/data/portal-provision-results/${BATCH_ID}.json 2>/dev/null || true")
+            if [ -n "$result" ]; then
+              imported=$(jq -r '.imported' <<<"$result")
+              total=$(jq -r '.total' <<<"$result")
+              backup=$(jq -r '.backup' <<<"$result")
+              echo "Imported $imported of $total test accounts; private database snapshot: $backup"
+              [ "$total" = 332 ]
+              curl -fsS --max-time 20 -H 'Content-Type: application/json' --data-binary "@$LOGIN_FILE" \
+                "https://${ACCOUNT}.alwaysdata.net/api/auth/login" -o "$RESPONSE_FILE"
+              token=$(jq -r '.token // empty' "$RESPONSE_FILE")
+              [ -n "$token" ] || { echo '::error::STD0001 login verification failed'; exit 1; }
+              curl -fsS --max-time 20 -X POST -H "Authorization: Bearer $token" \
+                "https://${ACCOUNT}.alwaysdata.net/api/auth/logout" -o /dev/null
+              unset token
+              echo 'STD0001 production login verified; verification session closed.'
+              exit 0
+            fi
+            failure=$(remote "cat ~/ku-portal/data/portal-provision-results/${BATCH_ID}.failed 2>/dev/null || true")
+            if [ -n "$failure" ]; then
+              echo "::error::Test-account import failed: $(jq -r '.error' <<<"$failure")"
+              exit 1
+            fi
+            sleep 5
+          done
+          echo "::error::Timed out waiting for the production app to apply the test-account import. The queued file remains on the server."
+          exit 1
 
       - name: Health check
         if: steps.cfg.outputs.skip != '1'
