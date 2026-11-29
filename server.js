@@ -262,7 +262,7 @@ function trackOf(u) {
 }
 function pubUser(u) {
   if (!u) return null;
-  return { id: u.id, role: u.role, fio: u.fio, firstName: u.firstName, email: u.email, login: u.login || '', group: u.group || '', groups: u.role === 'teacher' ? groupsOf(u) || [] : [], program: programOf(u), track: trackOf(u), perms: permsOf(u), mustChangePassword: !!u.mustChangePassword };
+  return { id: u.id, role: u.role, fio: u.fio, firstName: u.firstName, email: u.email, login: u.login || '', group: u.group || '', groups: u.role === 'teacher' ? groupsOf(u) || [] : [], program: programOf(u), track: trackOf(u), perms: permsOf(u), mustChangePassword: !!u.mustChangePassword, demo: DEMO_ON && !!u.demo };
 }
 
 const MONTHS = ['Январь', 'Февраль', 'Март', 'Апрель', 'Май', 'Июнь', 'Июль', 'Август', 'Сентябрь', 'Октябрь', 'Ноябрь', 'Декабрь'];
@@ -327,7 +327,7 @@ function subjectForDiscipline(u, disc) {
 }
 
 /* Бета-аккаунты (server/demo.js) и AI-помощник для сайта университета (server/ai.js) */
-const { seedDemo } = require('./server/demo').createDemo({ getDB: () => db, saveDB, nid, setPasswordSync: sec.setPasswordSync, subjectForDiscipline, dataDir: DATA });
+const { seedDemo } = require('./server/demo').createDemo({ getDB: () => db, saveDB, nid, setPasswordSync: sec.setPasswordSync, setPasswordAsync: sec.setPassword, subjectForDiscipline, dataDir: DATA });
 const ai = require('./server/ai');
 
 /* ------------------------------- Статика --------------------------------- */
@@ -374,7 +374,23 @@ function serveStatic(req, res, url) {
 /* --------------------------------- API ----------------------------------- */
 
 const examHandoffCodes = new Map(); // одноразовый SSO-код KU Portal → онлайн-экзамен
-const portalExamUser = user => user && ({ id: user.id, fio: user.fio, login: user.login || '', email: user.email || '', role: user.role, group: user.group || '', groups: user.role === 'teacher' ? groupsOf(user) || [] : [] });
+const portalExamUser = user => {
+  if (!user) return null;
+  const rows = db.schedule.filter(row => row.subjectId && (user.role === 'teacher'
+    ? row.teacherId === user.id
+    : user.role === 'student' && row.group === user.group));
+  const subjectIds = new Set(rows.map(row => row.subjectId));
+  const courses = db.subjects.filter(subject => subjectIds.has(subject.id)).map(subject => ({
+    id: subject.id, name: subject.name, teacherId: subject.teacherId,
+    teacherName: (db.users.find(x => x.id === subject.teacherId) || {}).fio || '',
+    groups: [...new Set(rows.filter(row => row.subjectId === subject.id).map(row => row.group))],
+  }));
+  const groups = user.role === 'teacher'
+    ? [...new Set([...(groupsOf(user) || []), ...rows.map(row => row.group)])]
+    : [];
+  return { id: user.id, fio: user.fio, login: user.login || '', email: user.email || '', role: user.role,
+    group: user.group || '', groups, courses };
+};
 function portalSessionForExam(sessionKey) {
   const user = sessions.get(sessionKey), meta = db.sessMeta && db.sessMeta[sessionKey];
   if (!user || !meta || sessionExpired(sessionKey, Date.now())) return null;
@@ -712,21 +728,26 @@ function purgeDemoAccounts() {
   audit('portal.demo.purge', 'system', users.map(x => x.id).join(','));
 }
 purgeDemoAccounts();
-seedDemo();
-if (DEMO_ON || process.env.NODE_ENV !== 'test') messages.seedDemoMaterials();
-migrateTeacherGroups();
-migrateUsernames();
-loadSessions();
-const moderationCleanup = require('./server/moderation').cleanExistingChat(db);
-if (moderationCleanup.firstRun) {
-  saveDB();
-  console.log('[moderation] existing chat cleanup complete:', JSON.stringify({ scanned: moderationCleanup.scanned, changed: moderationCleanup.changed }));
-}
-admin.applyProvision();
-setInterval(admin.applyProvision, 5000).unref(); // сброс пароля командой с хоста (scripts/access.js reset-password)
-server.listen(PORT, HOST, () => {
-  console.log(`KU Portal: http://${HOST || 'localhost'}:${server.address().port}`);
-  console.log('[startup]', JSON.stringify({ commit: VERSION.commit, data: DATA, demo: DEMO_ON }));
+(async () => {
+  await seedDemo();
+  if (DEMO_ON || process.env.NODE_ENV !== 'test') messages.seedDemoMaterials();
+  migrateTeacherGroups();
+  migrateUsernames();
+  loadSessions();
+  const moderationCleanup = require('./server/moderation').cleanExistingChat(db);
+  if (moderationCleanup.firstRun) {
+    saveDB();
+    console.log('[moderation] existing chat cleanup complete:', JSON.stringify({ scanned: moderationCleanup.scanned, changed: moderationCleanup.changed }));
+  }
+  admin.applyProvision();
+  setInterval(admin.applyProvision, 5000).unref(); // сброс пароля командой с хоста (scripts/access.js reset-password)
+  server.listen(PORT, HOST, () => {
+    console.log(`KU Portal: http://${HOST || 'localhost'}:${server.address().port}`);
+    console.log('[startup]', JSON.stringify({ commit: VERSION.commit, data: DATA, demo: DEMO_ON }));
+  });
+})().catch(error => {
+  console.error('[startup] initialization failed:', error.message);
+  process.exit(1);
 });
 
 /* Перезапуск после обновления кода: deploy/alwaysdata-update.sh обновляет файл .restart рядом с server.js.

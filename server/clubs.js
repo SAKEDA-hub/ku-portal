@@ -103,6 +103,30 @@ function createClubs(ctx) {
           dirty = true;
         }
       }
+      // Imported synthetic accounts receive a small, repeatable activity history. Each row is
+      // keyed so restarts and later-added accounts do not duplicate it.
+      for (const user of db.users.filter(x => x.demo)) {
+        const memberships = db.clubs.filter(c => c.members.includes(user.id));
+        for (const club of memberships) {
+          const key = `demo-campus-activity-v1:${user.id}:${club.id}`;
+          const daysAgo = 2 + [...user.id].reduce((sum, c, i) => (sum + c.charCodeAt(0) * (i + 1)) % 24, 0);
+          if (!club.events.some(e => e.demoKey === key)) {
+            const date = ymd(new Date(now - daysAgo * DAY_MS));
+            const time = club.weekly?.time || '16:00';
+            club.events.push({ id: nid('ev'), title: `Встреча клуба «${club.name}»`, text: 'Демонстрационная запись активности участника.',
+              date, time, endTime: endOf(time, 1.5), place: club.weekly?.place || 'Студенческий центр', limit: 0,
+              hours: club.id === 'volunteer' ? 1.5 : 1, people: [user.id], absent: [], by: null,
+              at: now - daysAgo * DAY_MS, demoKey: key });
+            dirty = true;
+          }
+          if (!club.chat.some(m => m.demoKey === key)) {
+            club.chat.push({ id: nid('cm'), from: user.id,
+              text: `Спасибо за встречу! Напомните, пожалуйста, когда следующая активность клуба «${club.name}».`,
+              at: now - (daysAgo - 1) * DAY_MS, demoKey: key });
+            dirty = true;
+          }
+        }
+      }
     }
     if (!db.clubsSeeded) { seedExtra(db); db.clubsSeeded = true; dirty = true; }
     if (!db.clubsDemoV2) { seedDemoHistory(db); db.clubsDemoV2 = true; dirty = true; }

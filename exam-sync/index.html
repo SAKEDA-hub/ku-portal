@@ -142,6 +142,7 @@ svg.i{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:1.7;stro
 .brand-ic{width:36px;height:36px;border-radius:var(--rs);background:var(--brand-bg);color:var(--brand-fg);display:flex;align-items:center;justify-content:center;flex:none}
 .brand-ic svg.i{width:21px;height:21px}
 .brand-t{font-size:18px;font-weight:900;letter-spacing:.01em;color:var(--brand-tx);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-transform:uppercase}
+.demo-pill{border:1px solid var(--mid-25);border-radius:999px;background:var(--mid-d);color:var(--mid);padding:5px 9px;font-size:11px;font-weight:800;white-space:nowrap}
 .ku-back{display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:38px;padding:0 12px;border:1px solid var(--line2);border-radius:var(--rs);background:var(--s1);color:var(--tx2);font-size:14px;font-weight:700;text-decoration:none;white-space:nowrap;flex:none}
 .ku-back svg.i{width:18px;height:18px}
 @media (hover:hover){.ku-back:hover{background:var(--s2);border-color:var(--ac);color:var(--ac)}}
@@ -676,7 +677,7 @@ button.brand{border:0;background:none;padding:2px 6px 2px 0;margin:0;color:inher
 .avatar.teacher{background:var(--avatar-t);color:var(--avatar-t-tx)}
 .avatar.uav{background:var(--av);color:#fff;letter-spacing:.5px;box-shadow:inset 0 0 0 1px rgba(255,255,255,.12)}
 .avatar.sm{width:32px;height:32px;font-size:13px}
-@media (max-width:420px){.brand-t{display:none}.tb-in{gap:6px}}
+@media (max-width:420px){.brand-t{display:none}.tb-in{gap:6px}.demo-pill{font-size:9px;padding:4px 6px}}
 /* вход */
 /* ---------- панель настроек (accountSheet): шторка снизу на телефоне, боковая панель справа на ноутбуке ---------- */
 .ov.setp{align-items:flex-end;padding:0}
@@ -2373,6 +2374,7 @@ function renderTop(){
   const u = ME;
   document.getElementById('topbar').innerHTML = `<div class="tb-in">
     ${u ? `<button class="brand home" data-act="tab" data-v="exam" aria-label="${L('Онлайн-экзамен — на главную', 'Online Exam — home', 'Онлайн емтихан — басты бетке')}" title="${L('На главную', 'Home', 'Басты бетке')}">` : '<span class="brand">'}<span class="brand-ic">${ico('cap')}</span><span class="brand-t">${L('Онлайн-экзамен', 'Online Exam', 'Онлайн емтихан')}</span>${u ? '</button>' : '</span>'}
+    ${u && SYNC.demo ? `<span class="demo-pill">${L('ДЕМО · вымышленные результаты', 'DEMO · sample results', 'ДЕМО · үлгі нәтижелер')}</span>` : ''}
     <span class="grow"></span>${kuBackBtn('topbar')}${langSwitch()}
     ${u ? `<span class="tb-sep hide-s" aria-hidden="true"></span><button class="me" data-act="account" title="${L('Профиль и настройки', 'Profile and settings', 'Профиль және баптаулар')}" aria-label="${L('Профиль и настройки', 'Profile and settings', 'Профиль және баптаулар')}: ${esc(u.name)} · ${roleName(u)}">${avatarOf(u, '')}<span class="me-t"><b>${esc(u.name)}</b><small>${roleName(u)}</small></span><span class="me-gear" aria-hidden="true">${ico('gear')}</span></button>` : ''}</div>`;
 }

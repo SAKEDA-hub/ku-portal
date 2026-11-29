@@ -61,6 +61,7 @@ function startApp() {
         <a class="ib only-m" href="${esc(backUrl())}" title="KU Portal">${svg('home')}</a>
         <button class="ib only-d side-fold" id="sideFold" aria-pressed="false" title="${t('Свернуть список')}">${svg('back')}</button>
       </header>
+      ${u.demo ? `<div class="demo-note">${t('Демо-режим: вымышленные данные, отдельно от рабочих аккаунтов.')}</div>` : ''}
       <label class="search" id="searchBox">${svg('search')}<input id="q" placeholder="${t('Поиск')}" autocomplete="off"></label>
       <div class="list" id="list"></div>
       <div class="side-grip" id="sideGrip" title="${t('Потяните, чтобы свернуть или развернуть список')}"></div>

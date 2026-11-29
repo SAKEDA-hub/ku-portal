@@ -836,3 +836,4 @@ a.card.lstrow { background: var(--card); border: 1px solid var(--line); padding:
 .svc-bk .btn.sm, .svc-bk .badge { margin-top: 4px; }
 .svc-bk .row2 { width: 100%; gap: 6px; }
 /* страницы сервисов — на всю ширину, как главная и рейтинг (ревью п.5: раньше 780px и пустое место справа) */
+.demo-notice{margin:8px 0 12px;padding:8px 12px;border:1px solid var(--line-strong);border-radius:10px;background:var(--warn-dim);color:var(--warn);font-size:12px;font-weight:700;letter-spacing:.02em}
