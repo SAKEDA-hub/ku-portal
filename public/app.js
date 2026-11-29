@@ -584,10 +584,32 @@ function examLaunchUrl() {
   return u.href;
 }
 function examTransition(href) {
-  appTransition(href);
+  appTransition(href, 'exam');
 }
-/* Переход сразу в отдельный сервис, без промежуточного экрана. */
-function appTransition(href) {
+let appTransitionOverlay = null;
+function showAppTransition(service) {
+  if (appTransitionOverlay) return appTransitionOverlay;
+  const isExam = service === 'exam';
+  const title = isExam ? t('Переходим в сервис экзаменов') : t('Переходим в мессенджер университета');
+  const subtitle = isExam ? t('Загрузка…') : t('Открываем KU Message…');
+  const icon = isExam ? 'clipboard' : 'kumsg';
+  const overlay = document.createElement('div');
+  overlay.className = 'oe-ov';
+  overlay.setAttribute('role', 'status');
+  overlay.setAttribute('aria-live', 'polite');
+  overlay.innerHTML = `<div class="oe-ov-in"><div class="oe-bridge"><span class="oe-app ku">${svg('logo')}</span><span class="oe-track"><i></i></span><span class="oe-app ex">${svg(icon)}</span></div><div class="oe-ov-t">${esc(title)}</div><div class="oe-ov-s">${esc(subtitle)}</div></div>`;
+  document.body.appendChild(overlay);
+  appTransitionOverlay = overlay;
+  requestAnimationFrame(() => overlay.classList.add('on'));
+  return overlay;
+}
+function hideAppTransition() {
+  if (appTransitionOverlay) appTransitionOverlay.remove();
+  appTransitionOverlay = null;
+}
+/* Переход в отдельный сервис с экраном загрузки на время подготовки входа. */
+function appTransition(href, service) {
+  showAppTransition(service);
   location.assign(href);
 }
 /* «Экзамен» в меню — сразу переход в онлайн-экзамен (ревью п.1: без промежуточной страницы).
@@ -596,12 +618,13 @@ async function viewExam() {
   stopPoll();
   history.replaceState(null, '', '#/');
   viewHome();
+  showAppTransition('exam');
   try {
     const { code } = await api('/exam/handoff', { method: 'POST', body: {} });
     const launch = new URL(examLaunchUrl());
     launch.hash = new URLSearchParams({ portal: code }).toString();
     examTransition(launch.href);
-  } catch (e) { toast(e.message, true); }
+  } catch (e) { hideAppTransition(); toast(e.message, true); }
 }
 
 /* ============================ Заглушки ============================ */
