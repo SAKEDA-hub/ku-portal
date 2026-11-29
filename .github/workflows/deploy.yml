@@ -7,7 +7,7 @@
 #      ALWAYSDATA_API_TOKEN     — API-токен (alwaysdata → Profile → Tokens)
 #      ALWAYSDATA_SITE_ID       — ID сайта (число в адресе страницы сайта в панели alwaysdata)
 # Переменная Actions ALWAYSDATA_KNOWN_HOSTS задаёт проверенный публичный SSH-ключ хоста.
-# При отсутствии учётных данных SSH шаг выкладки пропускается.
+# До выкладки проверяются все учётные данные SSH и API Alwaysdata.
 # Репозиторий обновляется в ~/ku-portal, а запущенный сайт получает код в ~/ku-portal-mysql-new/KU-Portal.
 # Каталог данных data/ не входит в git и не затрагивается.
 # Старый адрес GitHub Pages можно оставить как резервный, но основной сайт открывайте на alwaysdata.
@@ -54,37 +54,49 @@ jobs:
       - name: Check secrets
         id: cfg
         run: |
-          if [ -z "$ACCOUNT" ] || [ -z "$SSHPASS" ]; then
-            echo "::notice::Секреты alwaysdata не заданы — деплой backend пропущен."
-            echo "skip=1" >> "$GITHUB_OUTPUT"
-          elif [ -z "$KNOWN_HOSTS" ]; then
-            echo "::error::Для SSH-деплоя задайте проверенный публичный ключ сервера в ALWAYSDATA_KNOWN_HOSTS."
+          missing=()
+          for name in ACCOUNT SSHPASS API_TOKEN SITE_ID; do
+            if [ -z "${!name}" ]; then missing+=("$name"); fi
+          done
+          if [ -z "$KNOWN_HOSTS" ]; then missing+=(KNOWN_HOSTS); fi
+          if ((${#missing[@]})); then
+            echo "::error::Не заданы или пусты настройки Alwaysdata: ${missing[*]}. Проверьте Actions Secrets и Variables."
             exit 1
           fi
 
       - uses: actions/checkout@v5
-        if: steps.cfg.outputs.skip != '1'
 
       - name: Upload code to alwaysdata
-        if: steps.cfg.outputs.skip != '1'
         run: |
+          set -euo pipefail
           sudo apt-get install -y -qq sshpass > /dev/null
           HOST="ssh-${ACCOUNT}.alwaysdata.net"
           install -m 700 -d ~/.ssh
           printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
-          SSH="sshpass -e ssh -o StrictHostKeyChecking=yes -o ConnectTimeout=20 ${ACCOUNT}@${HOST}"
+          remote() {
+            sshpass -e ssh -o StrictHostKeyChecking=yes -o ConnectTimeout=20 "${ACCOUNT}@${HOST}" "$@"
+          }
+          set +e
+          remote true
+          ssh_status=$?
+          set -e
+          if [ "$ssh_status" -ne 0 ]; then
+            if [ "$ssh_status" -eq 5 ]; then
+              echo "::error::Alwaysdata отклонил пароль SSH. Проверьте ALWAYSDATA_ACCOUNT и ALWAYSDATA_SSH_PASSWORD."
+            elif [ "$ssh_status" -eq 6 ]; then
+              echo "::error::SSH не подтвердил ключ хоста. Проверьте ALWAYSDATA_KNOWN_HOSTS."
+            else
+              echo "::error::Не удалось подключиться к SSH Alwaysdata (код sshpass $ssh_status). Проверьте имя аккаунта, сеть и доступ SSH."
+            fi
+            exit 1
+          fi
           # Только файлы из git; существующий каталог данных MySQL остаётся на месте.
-          git archive --format=tar HEAD | $SSH 'mkdir -p ~/ku-portal && tar -xf - -C ~/ku-portal'
-          git archive --format=tar HEAD | $SSH 'mkdir -p ~/ku-portal-mysql-new/KU-Portal && tar -xf - -C ~/ku-portal-mysql-new/KU-Portal'
-          git rev-parse HEAD | $SSH 'read -r sha; for d in ~/ku-portal ~/ku-portal-mysql-new/KU-Portal; do printf "%s\n" "$sha" > "$d/.release-commit.tmp" && mv "$d/.release-commit.tmp" "$d/.release-commit"; done'
+          git archive --format=tar HEAD | remote 'mkdir -p ~/ku-portal && tar -xf - -C ~/ku-portal'
+          git archive --format=tar HEAD | remote 'mkdir -p ~/ku-portal-mysql-new/KU-Portal && tar -xf - -C ~/ku-portal-mysql-new/KU-Portal'
+          git rev-parse HEAD | remote 'read -r sha; for d in ~/ku-portal ~/ku-portal-mysql-new/KU-Portal; do printf "%s\n" "$sha" > "$d/.release-commit.tmp" && mv "$d/.release-commit.tmp" "$d/.release-commit"; done'
 
       - name: Restart site
-        if: steps.cfg.outputs.skip != '1'
         run: |
-          if [ -z "$API_TOKEN" ] || [ -z "$SITE_ID" ]; then
-            echo "::warning::Нет ALWAYSDATA_API_TOKEN или ALWAYSDATA_SITE_ID — перезапустите сайт вручную: alwaysdata → Web → Sites → Restart."
-            exit 0
-          fi
           curl -fsS -X POST --basic --user "${API_TOKEN} account=${ACCOUNT}:" \
             "https://api.alwaysdata.com/v1/site/${SITE_ID}/restart/"
           echo "site restarted"
