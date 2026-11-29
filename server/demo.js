@@ -161,12 +161,14 @@ function createDemo({ getDB, saveDB, nid, setPasswordSync, setPasswordAsync = nu
         { name: 'Математика и статистика', discipline: 'math', type: 'Лекция' },
         { name: 'Основы программирования', discipline: 'python', type: 'Лабораторная' },
         { name: 'Базы данных', discipline: 'databases', type: 'Практика' },
+        { name: 'История Казахстана', discipline: 'politology', type: 'Лекция' },
       ];
       const btCatalog = [
         { name: 'Академический английский', discipline: 'english', type: 'Практика' },
         { name: 'Биохимия', discipline: 'biochem', type: 'Лекция' },
         { name: 'Микробиология', discipline: 'microbio', type: 'Лабораторная' },
         { name: 'Биология клетки', discipline: 'other', type: 'Практика' },
+        { name: 'Генетика', discipline: 'genetics', type: 'Лекция' },
       ];
       const groups = [...new Set(importedAccounts.flatMap(a => a.role === 'student' ? [a.group] : a.role === 'teacher' ? a.groups : []).filter(Boolean))].sort();
       const slots = [['08:30', '09:50'], ['10:00', '11:20'], ['11:30', '12:50'], ['13:00', '14:20']];

@@ -119,18 +119,13 @@ function createClubs(ctx) {
               at: now - daysAgo * DAY_MS, demoKey: key });
             dirty = true;
           }
-          if (!club.chat.some(m => m.demoKey === key)) {
-            club.chat.push({ id: nid('cm'), from: user.id,
-              text: `Спасибо за встречу! Напомните, пожалуйста, когда следующая активность клуба «${club.name}».`,
-              at: now - (daysAgo - 1) * DAY_MS, demoKey: key });
-            dirty = true;
-          }
         }
       }
     }
     if (!db.clubsSeeded) { seedExtra(db); db.clubsSeeded = true; dirty = true; }
     if (!db.clubsDemoV2) { seedDemoHistory(db); db.clubsDemoV2 = true; dirty = true; }
     if (!db.clubsDemoV3) { seedDemoFeed(db); db.clubsDemoV3 = true; dirty = true; }
+    if (process.env.DEMO === '1' && !db.clubsDemoV4) { seedDemoActivityV4(db); db.clubsDemoV4 = true; dirty = true; }
     if (!db.clubReads) { db.clubReads = {}; dirty = true; }
     if (dirty) saveDB();
     return db;
@@ -174,6 +169,37 @@ function createClubs(ctx) {
     for (const [em, ids] of Object.entries(DEMO_REQUESTS)) {
       const u = byEmail(em); if (!u) continue;
       for (const cid of ids) { const c = db.clubs.find((x) => x.id === cid); if (c && !c.members.includes(u.id)) c.requests[u.id] = now - 20 * HOUR_MS; }
+    }
+  }
+  function seedDemoActivityV4(db) {
+    const feed = {
+      football: ['Во вторник тренируем передачи и выход из обороны.', 'На субботний матч нужны ещё два игрока. Кто сможет?', 'Спасибо команде за игру — расписание следующей тренировки уже в событиях.', 'Перед тренировкой возьмите форму и воду. Начинаем ровно в 18:00.'],
+      basketball: ['В четверг разбираем броски со средней дистанции.', 'Собираем состав на турнир 3×3 — напишите, кто готов играть.', 'Вчера сыграли две хорошие контрольные партии. Фото скоро добавим.', 'Зал свободен за 15 минут до начала, можно прийти пораньше.'],
+      volunteer: ['Спасибо всем участникам за помощь на выходных!', 'В субботу едем в приют. Встречаемся у студенческого центра.', 'Инвентарь и перчатки выдадим на месте, с собой ничего приносить не нужно.', 'Запись на ближайшую акцию открыта в разделе мероприятий.'],
+      debate: ['Тема следующей игры опубликована — подготовьте аргументы обеих сторон.', 'Кто хочет выступить первым спикером? Нужны добровольцы.', 'Вчера разобрали структуру кейса и распределили роли.', 'Собираемся в аудитории 214 за десять минут до игры.'],
+      chess: ['В пятницу проводим блиц-турнир, регистрация открыта.', 'После турнира разберём самые интересные партии.', 'Для новичков будет короткое занятие по дебютам.', 'Шахматные часы уже в читальном зале — можно тренироваться между парами.'],
+    };
+    const chats = {
+      football: ['Во сколько встречаемся перед тренировкой?', 'За 15 минут до начала у входа на стадион.', 'Я буду, возьму запасные манишки.', 'Отлично, тогда до встречи во вторник!'],
+      basketball: ['Кто сегодня будет на площадке?', 'Я приду после последней пары.', 'Возьму мяч и сетку для разминки.', 'Супер, увидимся в спортзале.'],
+      volunteer: ['Кто едет на ближайшую акцию?', 'Я записался, могу взять ещё одного участника.', 'Давайте встретимся у главного входа.', 'Подходит, буду вовремя.'],
+      debate: ['Кто уже выбрал сторону для следующей темы?', 'Я могу подготовить аргументы за утверждение.', 'Тогда я соберу контраргументы.', 'Отлично, обменяемся планами перед игрой.'],
+      chess: ['Кто будет на блиц-турнире в пятницу?', 'Я записался, рейтинг пока начальный.', 'После партий можно разобрать дебюты.', 'Буду, увидимся в читальном зале.'],
+    };
+    const oldPostTexts = new Set(DEMO_POSTS.map(row => row[2]));
+    const oldChatTexts = new Set(DEMO_CHAT.map(row => row[3]));
+    const now = Date.now();
+    for (const club of db.clubs) {
+      const authors = club.members.filter(id => userById(id)?.demo);
+      if (!authors.length) continue;
+      club.posts = club.posts.filter(row => !oldPostTexts.has(row.text) && !String(row.demoKey || '').startsWith('demo-club-feed-v4:'));
+      club.chat = club.chat.filter(row => !oldChatTexts.has(row.text) && !String(row.demoKey || '').startsWith('demo-campus-activity-v1:') && !String(row.demoKey || '').startsWith('demo-club-chat-v4:'));
+      for (let i = 0; i < 4; i++) {
+        club.posts.push({ id: nid('cp'), by: authors[i % authors.length], text: (feed[club.id] || feed.volunteer)[i],
+          at: now - (5 - i) * DAY_MS, demoKey: `demo-club-feed-v4:${club.id}:${i + 1}` });
+        club.chat.push({ id: nid('cm'), from: authors[(i + 1) % authors.length], text: (chats[club.id] || chats.volunteer)[i],
+          at: now - (4 - i) * DAY_MS - (i + 8) * 60000, demoKey: `demo-club-chat-v4:${club.id}:${i + 1}` });
+      }
     }
   }
   /* Регулярная встреча клуба: ближайшая дата по дню недели — создаётся, когда прошлая прошла */

@@ -245,7 +245,6 @@ function createMessages(ctx) {
     let created = 0;
     let fileChanged = false;
     for (const sub of subjects) {
-      if (seededSubjects.has(sub.id)) continue;
       const key = `ku-portal-demo-course-material-v1:${sub.id}`;
       const fileId = crypto.createHash('sha256').update(`${DEMO_FILE_KEY}:${sub.id}`).digest('hex').slice(0, 24);
       const filePath = path.join(UPLOADS, fileId);
@@ -287,6 +286,47 @@ function createMessages(ctx) {
     // Synthetic tasks and student/teacher correspondence belong only to the isolated demo DB.
     if (DEMO_ON) {
       const now = Date.now();
+      const courseMaterials = [
+        { kind: 'lecture', title: 'Лекция 1. Основные понятия', file: 'Лекция 1 — конспект.txt', body: 'Краткий конспект лекции: ключевые определения, основные идеи темы и вопросы для повторения.' },
+        { kind: 'lecture', title: 'Лекция 2. Разбор примеров', file: 'Лекция 2 — примеры.txt', body: 'Учебные примеры с пояснениями. Материал создан для тестовой демонстрации курса.' },
+        { kind: 'practice', title: 'Практика 1. Задания к теме', file: 'Практика 1 — задания.txt', body: 'Набор практических упражнений. Выполните задания и обсудите решение на занятии.' },
+        { kind: 'practice', title: 'Практика 2. Самостоятельная работа', file: 'Практика 2 — работа.txt', body: 'Короткая самостоятельная работа для проверки понимания темы. Данные полностью учебные.' },
+      ];
+      for (const sub of subjects) {
+        for (let i = 0; i < courseMaterials.length; i++) {
+          const row = courseMaterials[i], demoKey = `ku-portal-demo-course-content-v1:${sub.id}:${i + 1}`;
+          if (db.chat.materials.some(m => m.demoKey === demoKey)) continue;
+          const fileId = crypto.createHash('sha256').update(`${DEMO_FILE_KEY}:${demoKey}`).digest('hex').slice(0, 24);
+          const filePath = path.join(UPLOADS, fileId);
+          const content = Buffer.from([
+            `KU Portal — ${row.title}`, `Предмет: ${sub.name}`, '', row.body,
+            '', 'Тестовый материал для изолированной копии сайта. Не является учебной инструкцией.',
+          ].join('\n'), 'utf8');
+          let file = db.files.find(f => f.id === fileId);
+          if (file && file.demoKey !== demoKey) {
+            console.error('[messages] demo course file id is already in use; item skipped');
+            continue;
+          }
+          if (!file) {
+            if (fs.existsSync(filePath) && !fs.readFileSync(filePath).equals(content)) {
+              console.error('[messages] demo course file path is already in use; item skipped');
+              continue;
+            }
+            if (!fs.existsSync(filePath)) fs.writeFileSync(filePath, content, { flag: 'wx', mode: 0o600 });
+            file = { id: fileId, name: row.file, size: content.length, owner: sub.teacherId, at: now, demoKey };
+            db.files.push(file); fileChanged = true;
+          } else if (!fs.existsSync(filePath)) {
+            fs.writeFileSync(filePath, content, { flag: 'wx', mode: 0o600 }); fileChanged = true;
+          } else if (!fs.readFileSync(filePath).equals(content)) {
+            console.error('[messages] demo course file contents changed; item skipped');
+            continue;
+          }
+          db.chat.materials.push({ id: crypto.createHash('sha256').update(demoKey).digest('hex').slice(0, 24),
+            ch: 's:' + sub.id, teacherId: sub.teacherId, kind: row.kind, title: row.title, text: row.body,
+            file: { id: fileId, name: file.name, size: file.size }, at: now - (courseMaterials.length - i) * DAY_MS, pinned: false, demoKey });
+          created++;
+        }
+      }
       for (const sub of subjects) {
         const key = `demo-course-activity-v1:${sub.id}`;
         if (!db.chat.tasks.some(t => t.demoKey === key)) {
@@ -300,6 +340,25 @@ function createMessages(ctx) {
       }
       const students = db.users.filter(u => u.demo && u.role === 'student');
       const teachers = new Map(db.users.filter(u => u.demo && u.role === 'teacher').map(u => [u.id, u]));
+      for (const sub of subjects) {
+        const group = subjectGroups(sub).find(g => students.some(student => student.group === g)) || subjectGroups(sub)[0];
+        const classmates = students.filter(student => student.group === group).slice(0, 3);
+        const authors = [sub.teacherId, classmates[0]?.id || sub.teacherId, classmates[1]?.id || sub.teacherId, classmates[2]?.id || classmates[0]?.id || sub.teacherId];
+        const discussion = [
+          `Добрый день! Опубликовал материалы по предмету «${sub.name}». Посмотрите конспект перед занятием.`,
+          'Спасибо, лекцию посмотрел. Примеры помогли разобраться с темой.',
+          'К практической работе нужно приложить решение всех заданий?',
+          'Да, разберите задания из файла «Практика 1» и принесите вопросы на пару.',
+        ];
+        for (let i = 0; i < discussion.length; i++) {
+          const demoKey = `demo-course-channel-chat-v1:${sub.id}:${i + 1}`;
+          if (db.chat.msgs.some(row => row.demoKey === demoKey)) continue;
+          db.chat.msgs.push({ id: crypto.createHash('sha256').update(demoKey).digest('hex').slice(0, 24),
+            ch: 's:' + sub.id, from: authors[i], text: discussion[i], file: null,
+            at: now - (4 - i) * DAY_MS - (i + 15) * 60 * 1000, demoKey });
+          created++;
+        }
+      }
       const coursesByGroup = new Map();
       for (const row of db.schedule) {
         if (!teachers.has(row.teacherId)) continue;
