@@ -416,6 +416,10 @@ test('332 synthetic campus accounts get linked course schedules, grades, chats, 
   assert.equal(clubChat.value.items.length, 4);
   const clubFeed = await app.request(`/api/clubs/feed?id=${clubId}`, { token:student.token });
   assert.equal(clubFeed.value.posts.filter(row => row.type === 'post').length, 4);
+  const clubsDB = JSON.parse(fs.readFileSync(path.join(app.data, 'demo', 'db.json'), 'utf8'));
+  const demoClub = clubsDB.clubs.find(club => club.id === clubId);
+  assert.equal(demoClub.events.filter(event => event.demoKey?.startsWith('demo-club-event-v5:')).length, 3);
+  assert.ok(!demoClub.events.some(event => event.demoKey?.startsWith('demo-campus-activity-v1:')));
 
   const handoff = await app.request('/api/exam/handoff', { token:student.token, body:{} });
   const examLogin = await app.request('/exam-sync/api/portal/redeem', { body:{ code:handoff.value.code } });

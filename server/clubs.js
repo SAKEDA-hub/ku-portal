@@ -103,29 +103,12 @@ function createClubs(ctx) {
           dirty = true;
         }
       }
-      // Imported synthetic accounts receive a small, repeatable activity history. Each row is
-      // keyed so restarts and later-added accounts do not duplicate it.
-      for (const user of db.users.filter(x => x.demo)) {
-        const memberships = db.clubs.filter(c => c.members.includes(user.id));
-        for (const club of memberships) {
-          const key = `demo-campus-activity-v1:${user.id}:${club.id}`;
-          const daysAgo = 2 + [...user.id].reduce((sum, c, i) => (sum + c.charCodeAt(0) * (i + 1)) % 24, 0);
-          if (!club.events.some(e => e.demoKey === key)) {
-            const date = ymd(new Date(now - daysAgo * DAY_MS));
-            const time = club.weekly?.time || '16:00';
-            club.events.push({ id: nid('ev'), title: `Встреча клуба «${club.name}»`, text: 'Демонстрационная запись активности участника.',
-              date, time, endTime: endOf(time, 1.5), place: club.weekly?.place || 'Студенческий центр', limit: 0,
-              hours: club.id === 'volunteer' ? 1.5 : 1, people: [user.id], absent: [], by: null,
-              at: now - daysAgo * DAY_MS, demoKey: key });
-            dirty = true;
-          }
-        }
-      }
     }
     if (!db.clubsSeeded) { seedExtra(db); db.clubsSeeded = true; dirty = true; }
     if (!db.clubsDemoV2) { seedDemoHistory(db); db.clubsDemoV2 = true; dirty = true; }
     if (!db.clubsDemoV3) { seedDemoFeed(db); db.clubsDemoV3 = true; dirty = true; }
     if (process.env.DEMO === '1' && !db.clubsDemoV4) { seedDemoActivityV4(db); db.clubsDemoV4 = true; dirty = true; }
+    if (process.env.DEMO === '1' && !db.clubsDemoV5) { seedDemoActivityV5(db); db.clubsDemoV5 = true; dirty = true; }
     if (!db.clubReads) { db.clubReads = {}; dirty = true; }
     if (dirty) saveDB();
     return db;
@@ -199,6 +182,31 @@ function createClubs(ctx) {
           at: now - (5 - i) * DAY_MS, demoKey: `demo-club-feed-v4:${club.id}:${i + 1}` });
         club.chat.push({ id: nid('cm'), from: authors[(i + 1) % authors.length], text: (chats[club.id] || chats.volunteer)[i],
           at: now - (4 - i) * DAY_MS - (i + 8) * 60000, demoKey: `demo-club-chat-v4:${club.id}:${i + 1}` });
+      }
+    }
+  }
+  function seedDemoActivityV5(db) {
+    const titles = {
+      football: ['Товарищеский матч факультетов', 'Открытая тренировка команды', 'Разбор игры и план на неделю'],
+      basketball: ['Игра 3×3 между группами', 'Открытая тренировка в спортзале', 'Разбор турнира KU'],
+      volunteer: ['Экологическая акция у Тобола', 'Помощь приюту для животных', 'Подготовка к университетскому мероприятию'],
+      debate: ['Тренировочная игра АПФ', 'Разбор аргументов команд', 'Открытая дискуссия клуба'],
+      chess: ['Пятничный блиц-турнир', 'Разбор партий участников', 'Открытая встреча шахматного клуба'],
+    };
+    const now = Date.now();
+    for (const club of db.clubs) {
+      const members = club.members.filter(id => userById(id)?.demo);
+      club.events = club.events.filter(event => !String(event.demoKey || '').startsWith('demo-campus-activity-v1:') &&
+        !String(event.demoKey || '').startsWith('demo-club-event-v5:'));
+      if (!members.length) continue;
+      for (let i = 0; i < 3; i++) {
+        const date = ymd(new Date(now - [21, 12, 4][i] * DAY_MS));
+        const time = club.weekly?.time || '16:00';
+        club.events.push({ id: nid('ev'), title: (titles[club.id] || titles.volunteer)[i],
+          text: 'Демонстрационная запись клубной активности участников.', date, time, endTime: endOf(time, 1.5),
+          place: club.weekly?.place || 'Студенческий центр', limit: 0, hours: club.id === 'volunteer' ? 1.5 : 1,
+          people: members.filter((_, index) => index % 3 === i), absent: [], by: null, at: now - [21, 12, 4][i] * DAY_MS,
+          demoKey: `demo-club-event-v5:${club.id}:${i + 1}` });
       }
     }
   }
