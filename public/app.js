@@ -675,10 +675,10 @@ function route() {
     case 'settings': return viewProfile(parts[1]); // старые адреса настроек — теперь это личный кабинет
     case 'admin': // админ-панель — отдельная страница (admin/), вход по сеансу портала
       if (!permsOf(S.user).admin) return viewHome();
-      location.href = '/admin/'; return;
+      location.href = (window.KU_BASE_PATH || '') + '/admin/'; return;
     case 'results': // учебная база — отдельная страница, вход в неё по сеансу портала
       if (!seesResults(S.user)) return viewHome();
-      location.href = '/results/'; return;
+      location.href = (window.KU_BASE_PATH || '') + '/results/'; return;
     case 'dorm': return S.user.role === 'student' || permsOf(S.user).dorm ? viewDorm() : viewHome(); // public/campus.js
     case 'voting': return viewVoting(); // опросы (public/services.js, server/polls.js)
     case 'stub': return viewStub(parts[1] ? decodeURIComponent(parts.slice(1).join('/')) : '');

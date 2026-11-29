@@ -441,6 +441,17 @@ test('static pages are served gzip-compressed and exam sessions survive a restar
   assert.equal((await call('state', teacher.token)).status, 401);
 });
 
+test('test copy mounted at /test keeps API, KU Message, admin and exams inside its own path', async t => {
+  const app = installation(t, true, { KU_BASE_PATH:'/test' }); await app.start();
+  assert.equal((await app.request('/api/version')).status, 404);
+  assert.equal((await app.request('/test/api/version')).status, 200);
+  assert.equal((await app.request('/test/api/demo')).value.enabled, true);
+  for (const route of ['/test/', '/test/ku-message/', '/test/admin/', '/test/results/', '/test/exam-sync/']) {
+    assert.equal((await app.request(route)).status, 200, route);
+  }
+  assert.equal((await app.request('/test/admin')).status, 200); // redirect resolves within /test
+});
+
 test('alwaysdata proxies pass the visitor address in X-Real-IP', async t => {
   const app = installation(t, false, { KU_TRUSTED_PROXIES: '127.0.0.1' }); await app.start();
   assert.equal((await app.request('/api/auth/register', { body: { ...portalUser, role: 'student' } })).status, 202);

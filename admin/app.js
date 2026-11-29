@@ -16,7 +16,7 @@ class ConfirmNeeded extends Error {}
 async function api(path, body) {
   const options = { method: body === undefined ? 'GET' : 'POST', cache: 'no-store', headers: { Authorization: 'Bearer ' + token } };
   if (body !== undefined) { options.headers['Content-Type'] = 'application/json'; options.body = JSON.stringify(body); }
-  const response = await fetch('/api/admin/' + path, options);
+  const response = await fetch((window.KU_BASE_PATH || '') + '/api/admin/' + path, options);
   if (path === 'backup' && response.ok) return response.blob();
   const value = await response.json().catch(() => ({}));
   if (response.status === 403 && value.needConfirm) throw new ConfirmNeeded(value.error);
@@ -73,8 +73,8 @@ async function load() {
     [data, { items: help }] = await Promise.all([api('users'), api('help').catch(error => { toast('Обращения не загрузились: ' + error.message, true); return { items: [] }; })]);
     render();
   } catch (error) {
-    if (error.status === 401 || !token) { app.innerHTML = `<section class="card"><h1>Нужен вход</h1><div class="notice">Войдите в KU Portal, затем откройте админ-панель снова.</div><p><a href="/">Перейти к входу →</a></p></section>`; return; }
-    app.innerHTML = `<section class="card"><h1>Нет доступа</h1><div class="notice">${esc(error.message)}</div><p><a href="/">← Вернуться в KU Portal</a></p></section>`;
+    if (error.status === 401 || !token) { app.innerHTML = `<section class="card"><h1>Нужен вход</h1><div class="notice">Войдите в KU Portal, затем откройте админ-панель снова.</div><p><a href="${window.KU_BASE_PATH || ''}/">Перейти к входу →</a></p></section>`; return; }
+    app.innerHTML = `<section class="card"><h1>Нет доступа</h1><div class="notice">${esc(error.message)}</div><p><a href="${window.KU_BASE_PATH || ''}/">← Вернуться в KU Portal</a></p></section>`;
   }
 }
 
