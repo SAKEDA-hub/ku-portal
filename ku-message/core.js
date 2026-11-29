@@ -10,7 +10,7 @@ const app = document.getElementById('app');
 const M = { token: null, user: null, srv: null, tab: 'chats', ch: null, list: null, clubs: null, q: '' };
 const PORTAL_URL = /\.github\.io$/i.test(location.hostname)
   ? location.origin + '/ku-portal/'
-  : location.origin + '/'; // если портал не передал адрес возврата — на основной адрес текущего хоста
+  : location.origin + (window.KU_BASE_PATH || '') + '/'; // если портал не передал адрес возврата — на этот экземпляр приложения
 
 /* ------------------------------ Иконки ------------------------------ */
 const I = {
@@ -102,7 +102,7 @@ async function api(path, o) {
   o = o || {};
   o.headers = Object.assign({ 'Content-Type': 'application/json' }, M.token ? { Authorization: 'Bearer ' + M.token } : {});
   if (o.body && typeof o.body !== 'string') o.body = JSON.stringify(o.body);
-  const r = await fetch('/api' + path, o);
+  const r = await fetch((window.KU_BASE_PATH || '') + '/api' + path, o);
   if (r.status === 401 && M.token && path !== '/message/redeem') { signOut(true); throw new Error(t('Сессия истекла')); }
   const j = await r.json().catch(() => ({ error: 'Ошибка сервера' }));
   if (!r.ok) throw new Error(tv(j.error || 'Ошибка сервера'));
@@ -154,7 +154,7 @@ async function uploadFile(file) {
 }
 async function downloadFile(id, name) {
   try {
-    const r = await fetch('/api/files/' + id, { headers: { Authorization: 'Bearer ' + M.token } });
+    const r = await fetch((window.KU_BASE_PATH || '') + '/api/files/' + id, { headers: { Authorization: 'Bearer ' + M.token } });
     if (!r.ok) throw new Error(t('Файл не найден'));
     const a = document.createElement('a');
     a.href = URL.createObjectURL(await r.blob()); a.download = name;
@@ -172,7 +172,7 @@ function fileCard(f) {
 const IMG_CACHE = new Map(); // id → Promise<objectURL>
 function imageUrl(id) {
   if (!IMG_CACHE.has(id)) {
-    IMG_CACHE.set(id, fetch('/api/files/' + id + '?inline=1', { headers: { Authorization: 'Bearer ' + M.token } })
+    IMG_CACHE.set(id, fetch((window.KU_BASE_PATH || '') + '/api/files/' + id + '?inline=1', { headers: { Authorization: 'Bearer ' + M.token } })
       .then((r) => { if (!r.ok) throw new Error(t('Файл не найден')); return r.blob(); })
       .then((b) => URL.createObjectURL(b))
       .catch((e) => { IMG_CACHE.delete(id); throw e; }));

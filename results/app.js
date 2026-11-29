@@ -14,24 +14,24 @@ async function api(path, options = {}) {
   const headers = Object.assign({}, options.headers || {});
   if (token) headers.Authorization = 'Bearer ' + token;
   if (options.body && typeof options.body !== 'string') { headers['Content-Type'] = 'application/json'; options.body = JSON.stringify(options.body); }
-  const response = await fetch('/api/results/' + path, Object.assign({}, options, { headers, cache:'no-store' }));
+  const response = await fetch((window.KU_BASE_PATH || '') + '/api/results/' + path, Object.assign({}, options, { headers, cache:'no-store' }));
   const body = await response.json().catch(() => ({}));
   if (!response.ok) throw new Error(body.error || 'Ошибка сервера');
   return body;
 }
 /* Вход через KU Portal: тот же браузер уже знает сеанс портала */
 async function portalLogin() {
-  const response = await fetch('/api/results/portal-login', { method: 'POST', headers: { Authorization: 'Bearer ' + portalToken() }, cache: 'no-store' });
+  const response = await fetch((window.KU_BASE_PATH || '') + '/api/results/portal-login', { method: 'POST', headers: { Authorization: 'Bearer ' + portalToken() }, cache: 'no-store' });
   const body = await response.json().catch(() => ({}));
   if (response.ok) { token = body.token; sessionStorage.setItem(TOKEN_KEY, token); return load(); }
   if (response.status === 403) return noAccessView(body.error);
   loginView();
 }
 function noAccessView(message) {
-  app.innerHTML = `<section class="card" style="max-width:520px;margin:6vh auto"><h1>Учебная база</h1><div class="notice">${esc(message || 'Доступ закрыт')}</div><p><a href="/">← Вернуться в KU Portal</a></p></section>`;
+  app.innerHTML = `<section class="card" style="max-width:520px;margin:6vh auto"><h1>Учебная база</h1><div class="notice">${esc(message || 'Доступ закрыт')}</div><p><a href="${window.KU_BASE_PATH || ''}/">← Вернуться в KU Portal</a></p></section>`;
 }
 function loginView(message = '') {
-  app.innerHTML = `<section class="card" style="max-width:480px;margin:6vh auto"><h1>Учебная база результатов</h1><p class="muted">Вход выполняется через ваш аккаунт KU Portal.</p><div class="error">${esc(message)}</div><a class="btn" href="/">Войти через KU Portal</a></section>`;
+  app.innerHTML = `<section class="card" style="max-width:480px;margin:6vh auto"><h1>Учебная база результатов</h1><p class="muted">Вход выполняется через ваш аккаунт KU Portal.</p><div class="error">${esc(message)}</div><a class="btn" href="${window.KU_BASE_PATH || ''}/">Войти через KU Portal</a></section>`;
 }
 const totalMax = test => (data.components || []).filter(c => c.testId === test.id).reduce((s,c) => s + c.maxPoints, 0);
 function render() {
@@ -83,7 +83,7 @@ function bindFiles() {
   app.querySelectorAll('[data-file]').forEach(a => a.onclick = async e => {
     e.preventDefault();
     try {
-      const r = await fetch('/api/results/test-file/' + encodeURIComponent(a.dataset.file), { headers:{ Authorization:'Bearer ' + token }, cache:'no-store' });
+      const r = await fetch((window.KU_BASE_PATH || '') + '/api/results/test-file/' + encodeURIComponent(a.dataset.file), { headers:{ Authorization:'Bearer ' + token }, cache:'no-store' });
       if (!r.ok) throw new Error('Не удалось скачать файл');
       const blob = await r.blob(), link = document.createElement('a'); link.href = URL.createObjectURL(blob); link.download = a.dataset.filename || 'test.docx'; link.click(); URL.revokeObjectURL(link.href);
     } catch (err) { alert(err.message); }

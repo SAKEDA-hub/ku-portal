@@ -395,33 +395,45 @@ test('332 synthetic campus accounts get linked course schedules, grades, chats, 
   assert.equal(student.user.demo, true);
   const schedule = await app.request('/api/schedule', { token:student.token });
   const grades = await app.request('/api/grades', { token:student.token });
-  assert.equal(schedule.value.items.length, 4);
-  assert.equal(grades.value.items.length, 4);
+  assert.equal(schedule.value.items.length, 5);
+  assert.equal(grades.value.items.length, 5);
   assert.ok(grades.value.avg >= 68 && grades.value.avg <= 98);
   const messages = await app.request('/api/message/list', { token:student.token });
-  assert.equal(messages.value.spaces.length, 4);
+  assert.equal(messages.value.spaces.length, 5);
+  assert.ok(messages.value.spaces.every(space => space.groups.length === 1 && space.groups[0] === group));
   assert.equal(messages.value.contacts.length, 2);
   assert.ok(messages.value.contacts.every(row => row.last && row.unread >= 1));
+  const course = await app.request('/api/message/open?ch=' + encodeURIComponent(messages.value.spaces[0].id), { token:student.token });
+  assert.equal(course.value.materials.filter(row => ['lecture', 'practice'].includes(row.kind)).length, 4);
+  assert.ok(course.value.materials.filter(row => ['lecture', 'practice'].includes(row.kind)).every(row => row.file?.name.endsWith('.txt')));
+  const dbAfterSeed = JSON.parse(fs.readFileSync(path.join(app.data, 'demo', 'db.json'), 'utf8'));
+  assert.equal(dbAfterSeed.chat.msgs.filter(row => row.ch === messages.value.spaces[0].id && row.demoKey?.startsWith('demo-course-channel-chat-v1:')).length, 4);
   const clubs = await app.request('/api/clubs', { token:student.token });
   assert.ok(clubs.value.activity.clubs.length >= 1);
   assert.ok(clubs.value.activity.history.length >= 1);
   const clubId = clubs.value.items.find(c => c.joined).id;
   const clubChat = await app.request(`/api/clubs/chat?id=${clubId}`, { token:student.token });
-  assert.ok(clubChat.value.items.some(row => row.from === student.user.id));
+  assert.equal(clubChat.value.items.length, 4);
+  const clubFeed = await app.request(`/api/clubs/feed?id=${clubId}`, { token:student.token });
+  assert.equal(clubFeed.value.posts.filter(row => row.type === 'post').length, 4);
+  const clubsDB = JSON.parse(fs.readFileSync(path.join(app.data, 'demo', 'db.json'), 'utf8'));
+  const demoClub = clubsDB.clubs.find(club => club.id === clubId);
+  assert.equal(demoClub.events.filter(event => event.demoKey?.startsWith('demo-club-event-v5:')).length, 3);
+  assert.ok(!demoClub.events.some(event => event.demoKey?.startsWith('demo-campus-activity-v1:')));
 
   const handoff = await app.request('/api/exam/handoff', { token:student.token, body:{} });
   const examLogin = await app.request('/exam-sync/api/portal/redeem', { body:{ code:handoff.value.code } });
   assert.equal(examLogin.status, 200);
   const examState = await app.request('/exam-sync/api/state', { token:examLogin.value.token });
   const planned = examState.value.db.rooms.filter(room => room.demoKey?.startsWith('demo-course-exam-v1:'));
-  assert.equal(planned.length, 4);
+  assert.equal(planned.length, 5);
   assert.ok(planned.every(room => room.groups.includes(group) && room.startAt > Date.now()));
 
   const teacher = await login(rows[0]);
   const teacherHandoff = await app.request('/api/exam/handoff', { token:teacher.token, body:{} });
   const teacherExam = await app.request('/exam-sync/api/portal/redeem', { body:{ code:teacherHandoff.value.code } });
   const teacherState = await app.request('/exam-sync/api/state', { token:teacherExam.value.token });
-  assert.equal(teacherState.value.db.rooms.filter(room => room.demoKey?.startsWith('demo-course-exam-v1:')).length, 4);
+  assert.equal(teacherState.value.db.rooms.filter(room => room.demoKey?.startsWith('demo-course-exam-v1:')).length, 5);
 });
 
 test('static pages are served gzip-compressed and exam sessions survive a restart', async t => {
@@ -439,6 +451,17 @@ test('static pages are served gzip-compressed and exam sessions survive a restar
   assert.equal((await call('logout', teacher.token, {})).status, 200);
   await app.stop(); await app.start();
   assert.equal((await call('state', teacher.token)).status, 401);
+});
+
+test('test copy mounted at /test keeps API, KU Message, admin and exams inside its own path', async t => {
+  const app = installation(t, true, { KU_BASE_PATH:'/test' }); await app.start();
+  assert.equal((await app.request('/api/version')).status, 404);
+  assert.equal((await app.request('/test/api/version')).status, 200);
+  assert.equal((await app.request('/test/api/demo')).value.enabled, true);
+  for (const route of ['/test/', '/test/ku-message/', '/test/admin/', '/test/results/', '/test/exam-sync/']) {
+    assert.equal((await app.request(route)).status, 200, route);
+  }
+  assert.equal((await app.request('/test/admin')).status, 200); // redirect resolves within /test
 });
 
 test('alwaysdata proxies pass the visitor address in X-Real-IP', async t => {

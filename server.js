@@ -15,6 +15,10 @@ const PORT = process.env.PORT || process.env.ALWAYSDATA_HTTPD_PORT || 3000;
 // alwaysdata требует слушать конкретный IP из настроек сайта (переменные IP / ALWAYSDATA_HTTPD_IP); без них — все интерфейсы, как раньше
 const HOST = process.env.IP || process.env.ALWAYSDATA_HTTPD_IP || (process.env.DEMO === '1' ? '127.0.0.1' : undefined);
 const ROOT = __dirname;
+const BASE_PATH = String(process.env.KU_BASE_PATH || '').trim().replace(/\/+$/, '');
+if (BASE_PATH && !/^\/[a-zA-Z0-9_-]+(?:\/[a-zA-Z0-9_-]+)*$/.test(BASE_PATH)) {
+  throw new Error('KU_BASE_PATH должен быть путём без завершающего слеша');
+}
 const PUB = path.join(ROOT, 'public');
 const MESSAGE_DIR = path.join(ROOT, 'ku-message'); // KU Message — мессенджер университета (/ku-message/)
 const RESULTS_DIR = path.join(ROOT, 'results'); // закрытый кабинет результатов учебной базы (/results/)
@@ -349,10 +353,10 @@ function serveStatic(req, res, url) {
   if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(405, { Allow: 'GET, HEAD' }); res.end(); return; }
   let p = url.pathname === '/' ? '/index.html' : url.pathname;
   let root = PUB;
-  if (p === '/ku-message' || p === '/connect' || p.startsWith('/connect/')) { res.writeHead(301, { Location: '/ku-message/' }); res.end(); return; }
+  if (p === '/ku-message' || p === '/connect' || p.startsWith('/connect/')) { res.writeHead(301, { Location: `${BASE_PATH}/ku-message/` }); res.end(); return; }
   if (p.startsWith('/ku-message/')) { root = MESSAGE_DIR; p = p.slice('/ku-message'.length); if (p === '/') p = '/index.html'; }
-  if (p === '/school' || p.startsWith('/school/') || p === '/results') { res.writeHead(301, { Location: '/results/' }); res.end(); return; } // прежний адрес
-  if (p === '/admin') { res.writeHead(301, { Location: '/admin/' }); res.end(); return; }
+  if (p === '/school' || p.startsWith('/school/') || p === '/results') { res.writeHead(301, { Location: `${BASE_PATH}/results/` }); res.end(); return; } // прежний адрес
+  if (p === '/admin') { res.writeHead(301, { Location: `${BASE_PATH}/admin/` }); res.end(); return; }
   if (p === '/admin/') { root = ADMIN_DIR; p = '/index.html'; }
   else if (p.startsWith('/admin/')) { root = ADMIN_DIR; p = p.slice('/admin'.length); }
   else if (p === '/results/') { root = RESULTS_DIR; p = '/index.html'; }
@@ -468,6 +472,14 @@ async function handleRequest(req, res) {
   sec.securityHeaders(req, res);
   let url;
   try { url = new URL(req.url, 'http://localhost'); } catch { throw new HttpError(400, 'Некорректный адрес'); }
+  if (BASE_PATH) {
+    if (url.pathname === BASE_PATH) {
+      res.writeHead(301, { Location: `${BASE_PATH}/${url.search}` }); res.end(); return;
+    }
+    if (!url.pathname.startsWith(BASE_PATH + '/')) { res.writeHead(404); res.end(); return; }
+    url.pathname = url.pathname.slice(BASE_PATH.length) || '/';
+    req.url = url.pathname + url.search;
+  }
   const p = url.pathname;
 
   // Для старой копии интерфейса на GitHub Pages разрешаем отдельный origin из PAGES_ORIGINS.
@@ -653,7 +665,7 @@ async function handleRequest(req, res) {
     }
 
     if (p === '/api/demo' && req.method === 'GET') {
-      return ok(res, { enabled: false });
+      return ok(res, { enabled: DEMO_ON });
     }
 
     if (p === '/api/ai/status' && req.method === 'GET') {

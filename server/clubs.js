@@ -103,34 +103,12 @@ function createClubs(ctx) {
           dirty = true;
         }
       }
-      // Imported synthetic accounts receive a small, repeatable activity history. Each row is
-      // keyed so restarts and later-added accounts do not duplicate it.
-      for (const user of db.users.filter(x => x.demo)) {
-        const memberships = db.clubs.filter(c => c.members.includes(user.id));
-        for (const club of memberships) {
-          const key = `demo-campus-activity-v1:${user.id}:${club.id}`;
-          const daysAgo = 2 + [...user.id].reduce((sum, c, i) => (sum + c.charCodeAt(0) * (i + 1)) % 24, 0);
-          if (!club.events.some(e => e.demoKey === key)) {
-            const date = ymd(new Date(now - daysAgo * DAY_MS));
-            const time = club.weekly?.time || '16:00';
-            club.events.push({ id: nid('ev'), title: `Встреча клуба «${club.name}»`, text: 'Демонстрационная запись активности участника.',
-              date, time, endTime: endOf(time, 1.5), place: club.weekly?.place || 'Студенческий центр', limit: 0,
-              hours: club.id === 'volunteer' ? 1.5 : 1, people: [user.id], absent: [], by: null,
-              at: now - daysAgo * DAY_MS, demoKey: key });
-            dirty = true;
-          }
-          if (!club.chat.some(m => m.demoKey === key)) {
-            club.chat.push({ id: nid('cm'), from: user.id,
-              text: `Спасибо за встречу! Напомните, пожалуйста, когда следующая активность клуба «${club.name}».`,
-              at: now - (daysAgo - 1) * DAY_MS, demoKey: key });
-            dirty = true;
-          }
-        }
-      }
     }
     if (!db.clubsSeeded) { seedExtra(db); db.clubsSeeded = true; dirty = true; }
     if (!db.clubsDemoV2) { seedDemoHistory(db); db.clubsDemoV2 = true; dirty = true; }
     if (!db.clubsDemoV3) { seedDemoFeed(db); db.clubsDemoV3 = true; dirty = true; }
+    if (process.env.DEMO === '1' && !db.clubsDemoV4) { seedDemoActivityV4(db); db.clubsDemoV4 = true; dirty = true; }
+    if (process.env.DEMO === '1' && !db.clubsDemoV5) { seedDemoActivityV5(db); db.clubsDemoV5 = true; dirty = true; }
     if (!db.clubReads) { db.clubReads = {}; dirty = true; }
     if (dirty) saveDB();
     return db;
@@ -174,6 +152,62 @@ function createClubs(ctx) {
     for (const [em, ids] of Object.entries(DEMO_REQUESTS)) {
       const u = byEmail(em); if (!u) continue;
       for (const cid of ids) { const c = db.clubs.find((x) => x.id === cid); if (c && !c.members.includes(u.id)) c.requests[u.id] = now - 20 * HOUR_MS; }
+    }
+  }
+  function seedDemoActivityV4(db) {
+    const feed = {
+      football: ['Во вторник тренируем передачи и выход из обороны.', 'На субботний матч нужны ещё два игрока. Кто сможет?', 'Спасибо команде за игру — расписание следующей тренировки уже в событиях.', 'Перед тренировкой возьмите форму и воду. Начинаем ровно в 18:00.'],
+      basketball: ['В четверг разбираем броски со средней дистанции.', 'Собираем состав на турнир 3×3 — напишите, кто готов играть.', 'Вчера сыграли две хорошие контрольные партии. Фото скоро добавим.', 'Зал свободен за 15 минут до начала, можно прийти пораньше.'],
+      volunteer: ['Спасибо всем участникам за помощь на выходных!', 'В субботу едем в приют. Встречаемся у студенческого центра.', 'Инвентарь и перчатки выдадим на месте, с собой ничего приносить не нужно.', 'Запись на ближайшую акцию открыта в разделе мероприятий.'],
+      debate: ['Тема следующей игры опубликована — подготовьте аргументы обеих сторон.', 'Кто хочет выступить первым спикером? Нужны добровольцы.', 'Вчера разобрали структуру кейса и распределили роли.', 'Собираемся в аудитории 214 за десять минут до игры.'],
+      chess: ['В пятницу проводим блиц-турнир, регистрация открыта.', 'После турнира разберём самые интересные партии.', 'Для новичков будет короткое занятие по дебютам.', 'Шахматные часы уже в читальном зале — можно тренироваться между парами.'],
+    };
+    const chats = {
+      football: ['Во сколько встречаемся перед тренировкой?', 'За 15 минут до начала у входа на стадион.', 'Я буду, возьму запасные манишки.', 'Отлично, тогда до встречи во вторник!'],
+      basketball: ['Кто сегодня будет на площадке?', 'Я приду после последней пары.', 'Возьму мяч и сетку для разминки.', 'Супер, увидимся в спортзале.'],
+      volunteer: ['Кто едет на ближайшую акцию?', 'Я записался, могу взять ещё одного участника.', 'Давайте встретимся у главного входа.', 'Подходит, буду вовремя.'],
+      debate: ['Кто уже выбрал сторону для следующей темы?', 'Я могу подготовить аргументы за утверждение.', 'Тогда я соберу контраргументы.', 'Отлично, обменяемся планами перед игрой.'],
+      chess: ['Кто будет на блиц-турнире в пятницу?', 'Я записался, рейтинг пока начальный.', 'После партий можно разобрать дебюты.', 'Буду, увидимся в читальном зале.'],
+    };
+    const oldPostTexts = new Set(DEMO_POSTS.map(row => row[2]));
+    const oldChatTexts = new Set(DEMO_CHAT.map(row => row[3]));
+    const now = Date.now();
+    for (const club of db.clubs) {
+      const authors = club.members.filter(id => userById(id)?.demo);
+      if (!authors.length) continue;
+      club.posts = club.posts.filter(row => !oldPostTexts.has(row.text) && !String(row.demoKey || '').startsWith('demo-club-feed-v4:'));
+      club.chat = club.chat.filter(row => !oldChatTexts.has(row.text) && !String(row.demoKey || '').startsWith('demo-campus-activity-v1:') && !String(row.demoKey || '').startsWith('demo-club-chat-v4:'));
+      for (let i = 0; i < 4; i++) {
+        club.posts.push({ id: nid('cp'), by: authors[i % authors.length], text: (feed[club.id] || feed.volunteer)[i],
+          at: now - (5 - i) * DAY_MS, demoKey: `demo-club-feed-v4:${club.id}:${i + 1}` });
+        club.chat.push({ id: nid('cm'), from: authors[(i + 1) % authors.length], text: (chats[club.id] || chats.volunteer)[i],
+          at: now - (4 - i) * DAY_MS - (i + 8) * 60000, demoKey: `demo-club-chat-v4:${club.id}:${i + 1}` });
+      }
+    }
+  }
+  function seedDemoActivityV5(db) {
+    const titles = {
+      football: ['Товарищеский матч факультетов', 'Открытая тренировка команды', 'Разбор игры и план на неделю'],
+      basketball: ['Игра 3×3 между группами', 'Открытая тренировка в спортзале', 'Разбор турнира KU'],
+      volunteer: ['Экологическая акция у Тобола', 'Помощь приюту для животных', 'Подготовка к университетскому мероприятию'],
+      debate: ['Тренировочная игра АПФ', 'Разбор аргументов команд', 'Открытая дискуссия клуба'],
+      chess: ['Пятничный блиц-турнир', 'Разбор партий участников', 'Открытая встреча шахматного клуба'],
+    };
+    const now = Date.now();
+    for (const club of db.clubs) {
+      const members = club.members.filter(id => userById(id)?.demo);
+      club.events = club.events.filter(event => !String(event.demoKey || '').startsWith('demo-campus-activity-v1:') &&
+        !String(event.demoKey || '').startsWith('demo-club-event-v5:'));
+      if (!members.length) continue;
+      for (let i = 0; i < 3; i++) {
+        const date = ymd(new Date(now - [21, 12, 4][i] * DAY_MS));
+        const time = club.weekly?.time || '16:00';
+        club.events.push({ id: nid('ev'), title: (titles[club.id] || titles.volunteer)[i],
+          text: 'Демонстрационная запись клубной активности участников.', date, time, endTime: endOf(time, 1.5),
+          place: club.weekly?.place || 'Студенческий центр', limit: 0, hours: club.id === 'volunteer' ? 1.5 : 1,
+          people: members.filter((_, index) => index % 3 === i), absent: [], by: null, at: now - [21, 12, 4][i] * DAY_MS,
+          demoKey: `demo-club-event-v5:${club.id}:${i + 1}` });
+      }
     }
   }
   /* Регулярная встреча клуба: ближайшая дата по дню недели — создаётся, когда прошлая прошла */
