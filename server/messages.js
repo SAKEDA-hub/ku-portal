@@ -66,7 +66,11 @@ function createMessages(ctx) {
   function subjectGroups(sub) {
     const db = getDB();
     const teacher = userById(sub.teacherId);
-    return [...new Set([...db.schedule.filter((r) => r.subjectId === sub.id).map((r) => r.group), ...(teacher ? assigned(teacher) : [])])];
+    const scheduled = [...new Set(db.schedule.filter((r) => r.subjectId === sub.id).map((r) => r.group))];
+    // Imported demo subjects represent one course in one group. A teacher's broader
+    // assignment list must not expose every other group's courses to demo students.
+    if (DEMO_ON && sub.demoCourseKey && scheduled.length) return scheduled;
+    return [...new Set([...scheduled, ...(teacher ? assigned(teacher) : [])])];
   }
   /* Предметы пользователя: студенту — предметы его группы, преподавателю — его предметы, у которых есть группы */
   function spacesOf(u) {

@@ -400,6 +400,7 @@ test('332 synthetic campus accounts get linked course schedules, grades, chats, 
   assert.ok(grades.value.avg >= 68 && grades.value.avg <= 98);
   const messages = await app.request('/api/message/list', { token:student.token });
   assert.equal(messages.value.spaces.length, 5);
+  assert.ok(messages.value.spaces.every(space => space.groups.length === 1 && space.groups[0] === group));
   assert.equal(messages.value.contacts.length, 2);
   assert.ok(messages.value.contacts.every(row => row.last && row.unread >= 1));
   const course = await app.request('/api/message/open?ch=' + encodeURIComponent(messages.value.spaces[0].id), { token:student.token });
