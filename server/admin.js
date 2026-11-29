@@ -25,6 +25,25 @@ const ID_RE = /^[a-z]{2,5}_\d{1,9}$/;
 const PROVISION_DIR = 'portal-provision';
 const ROTATION_LEDGER = 'account-rotation-batches.json';
 const BATCH_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+function validTestAccountImport(task) {
+  if (!task || task.action !== 'import-test-accounts' || !BATCH_ID_RE.test(task.batchId) ||
+      !Array.isArray(task.accounts) || task.accounts.length !== 332) return false;
+  const logins = new Set(), emails = new Set(), counts = { student:0, teacher:0, staff:0 };
+  for (const row of task.accounts) {
+    if (!row || !['student', 'teacher', 'staff'].includes(row.role) ||
+        !/^(?:STD|TCH|STF)\d{4}$/.test(row.login || '') ||
+        (row.role === 'student' && !row.login.startsWith('STD')) ||
+        (row.role === 'teacher' && !row.login.startsWith('TCH')) ||
+        (row.role === 'staff' && !row.login.startsWith('STF')) ||
+        !/^\S+@demo\.invalid$/.test(row.email || '') || !String(row.name || '').trim() ||
+        row.passAlgo !== 'scrypt' || !/^[a-f0-9]{32}$/i.test(row.salt || '') || !/^[a-f0-9]{64}$/i.test(row.passHash || '') ||
+        logins.has(row.login) || emails.has(row.email)) return false;
+    if (row.role === 'student' && !/^ТЕСТ-[\wА-Яа-яЁё-]{1,100}$/.test(row.group || '')) return false;
+    if (row.role === 'teacher' && (!Array.isArray(row.groups) || !row.groups.length || row.groups.some(g => !/^ТЕСТ-[\wА-Яа-яЁё-]{1,100}$/.test(g)))) return false;
+    logins.add(row.login); emails.add(row.email); counts[row.role]++;
+  }
+  return counts.student === 320 && counts.teacher === 4 && counts.staff === 8;
+}
 function validRotation(task) {
   if (!task || task.action !== 'rotate-accounts' || !BATCH_ID_RE.test(task.batchId) ||
       !Array.isArray(task.accounts) || !task.accounts.length || task.accounts.length > 10000) return false;
@@ -96,7 +115,10 @@ function applyNewPassword(user, hash, { reset2fa, dropUserSessions }) {
 }
 
 function createAdmin(ctx) {
-  const { getDB, saveDB, ok, bad, sec, audit, passError, reqToken, dropUserSessions, isOnline, DATA, help, clearRotationBackups } = ctx;
+  const { getDB, saveDB, ok, bad, sec, audit, passError, reqToken, dropUserSessions, isOnline, DATA, help, clearRotationBackups, nid } = ctx;
+  const approveUser = ctx.approveUser || access.approve;
+  const setTeacherGroups = ctx.setTeacherGroups || access.setGroups;
+  const forgetUser = ctx.forgetUser || access.forget;
   const confirmed = new Map(); // токен сеанса (отпечаток) → до какого времени не спрашивать пароль
   const provisionDir = path.join(DATA, PROVISION_DIR);
 
@@ -239,8 +261,9 @@ function createAdmin(ctx) {
     let changed = false;
     for (const name of names) {
       const file = path.join(provisionDir, name);
+      let task = null;
       try {
-        const task = readStoreJson(file);
+        task = readStoreJson(file);
         if (task.action === 'rotate-accounts') {
           if (!validRotation(task) || !clearRotationBackups) throw new Error('Неверный пакет смены паролей');
           const ledger = rotationLedger(DATA);
@@ -263,13 +286,81 @@ function createAdmin(ctx) {
           fs.rmSync(file, { force: true });
           continue;
         }
+        if (task.action === 'import-test-accounts') {
+          if (!validTestAccountImport(task) || access.demo) throw new Error('Неверное поручение импорта тестовых аккаунтов или включён DEMO-режим');
+          const db = getDB(), additions = [], existing = [];
+          for (const row of task.accounts) {
+            const emailMatch = db.users.find(user => String(user.email || '').toLowerCase() === row.email);
+            const loginMatch = db.users.find(user => String(user.login || '').toUpperCase() === row.login);
+            if (emailMatch || loginMatch) {
+              if (emailMatch !== loginMatch || !emailMatch?.syntheticTestAccount || emailMatch.role !== row.role) {
+                throw new Error(`Тестовый логин или email уже занят: ${row.login}`);
+              }
+              existing.push({ row, user:emailMatch });
+              continue;
+            }
+            additions.push(row);
+          }
+          const backupDir = path.join(DATA, 'backups');
+          fs.mkdirSync(backupDir, { recursive:true, mode:0o700 });
+          const backupFile = path.join(backupDir, `db-before-test-accounts-${task.batchId}.json`);
+          writeStoreJson(backupFile, db);
+          const ids = [], oldSeq = { ...(db.seq || {}) };
+          try {
+            for (const row of additions) {
+              const prefix = row.role === 'teacher' ? 'tch' : row.role === 'staff' ? 'stf' : 'std';
+              let id;
+              do { id = nid(prefix); } while (db.users.some(user => user.id === id) || ids.includes(id));
+              const user = { id, role:row.role, fio:row.name, firstName:row.name,
+                email:row.email, login:row.login, group:row.group || '', program:'ku', createdAt:Date.now(),
+                syntheticTestAccount:true, testAccountBatch:task.batchId,
+                salt:row.salt, passHash:row.passHash, passAlgo:'scrypt' };
+              db.users.push(user); ids.push(user.id);
+            }
+            for (const { row, user } of [...existing, ...additions.map((row, index) => ({ row, user:db.users.find(u => u.id === ids[index]) }))]) {
+              approveUser(user);
+              if (user.role === 'teacher') setTeacherGroups(user, row.groups);
+            }
+            if (additions.length) saveDB();
+          } catch (error) {
+            db.users = db.users.filter(user => !ids.includes(user.id));
+            db.seq = oldSeq;
+            for (const id of ids) {
+              const user = { id, email:'test-import-cleanup@demo.invalid' };
+              try { forgetUser(user); } catch { }
+            }
+            throw error;
+          }
+          const resultDir = path.join(DATA, 'portal-provision-results');
+          fs.mkdirSync(resultDir, { recursive:true, mode:0o700 });
+          const resultFile = path.join(resultDir, task.batchId + '.json');
+          fs.writeFileSync(resultFile + '.tmp', JSON.stringify({
+            batchId:task.batchId, imported:additions.length, alreadyPresent:existing.length,
+            total:task.accounts.length, completedAt:new Date().toISOString(), backup:path.basename(backupFile),
+          }), { mode:0o600 });
+          fs.renameSync(resultFile + '.tmp', resultFile);
+          fs.rmSync(file, { force:true });
+          continue;
+        }
         const user = getDB().users.find(x => x.id === task.userId);
         if (task.action === 'reset-password' && user && !user.demo && task.salt && task.passHash && task.passAlgo === 'scrypt') {
           applyNewPassword(user, task, { reset2fa: task.reset2fa === true, dropUserSessions });
           audit('portal.password.reset', 'operator', user.id);
           changed = true;
         } else { console.error('[admin] поручение пропущено (неизвестный пользователь или неверные данные):', name); keep(file); continue; }
-      } catch (error) { console.error('[admin] поручение не применено:', name, error.message); keep(file); continue; }
+      } catch (error) {
+        console.error('[admin] поручение не применено:', name, error.message);
+        if (task?.action === 'import-test-accounts' && BATCH_ID_RE.test(task.batchId || '')) {
+          try {
+            const resultDir = path.join(DATA, 'portal-provision-results');
+            fs.mkdirSync(resultDir, { recursive:true, mode:0o700 });
+            const failedFile = path.join(resultDir, task.batchId + '.failed');
+            fs.writeFileSync(failedFile + '.tmp', JSON.stringify({ batchId:task.batchId, error:error.message, at:new Date().toISOString() }), { mode:0o600 });
+            fs.renameSync(failedFile + '.tmp', failedFile);
+          } catch (writeError) { console.error('[admin] результат импорта не записан:', writeError.code || writeError.message); }
+        }
+        keep(file); continue;
+      }
       fs.rmSync(file, { force: true });
     }
     if (changed) saveDB();
@@ -278,4 +369,4 @@ function createAdmin(ctx) {
   return { handle, applyProvision };
 }
 
-module.exports = { createAdmin, stageBundledRotations, PROVISION_DIR, tempPassword, removeUploads, TEMP_PASSWORD_MS };
+module.exports = { createAdmin, stageBundledRotations, PROVISION_DIR, tempPassword, removeUploads, TEMP_PASSWORD_MS, validTestAccountImport };

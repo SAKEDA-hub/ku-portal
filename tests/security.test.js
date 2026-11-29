@@ -9,7 +9,7 @@ const crypto = require('crypto');
 const { execFileSync } = require('node:child_process');
 const { Readable } = require('node:stream');
 const { setPassword, setPasswordSync, checkPassword, needsRehash, createLimiter, PASSWORD_MIN, secureDataDirectory } = require('../server/security');
-const { createStore, writeJsonAtomic, encodeStoredJson, decodeStoredJson, readStoreJson } = require('../server/store');
+const { createStore, writeJsonAtomic, writeStoreJson, encodeStoredJson, decodeStoredJson, readStoreJson } = require('../server/store');
 const { assertPrivateDataRoot } = require('../server/access');
 const { readJson, resolveStaticFile, HTTP_LIMITS, configureHttpServer } = require('../server/http');
 const http = require('node:http');
@@ -17,7 +17,7 @@ const { createConcurrencyLimiter } = require('../server/security');
 const { createExamSync } = require('../exam-sync/handler');
 const { collections } = require('../exam-sync/model');
 const { createResults } = require('../server/results');
-const { createAdmin, stageBundledRotations } = require('../server/admin');
+const { createAdmin, stageBundledRotations, validTestAccountImport } = require('../server/admin');
 
 const tmpDir = () => fs.mkdtempSync(path.join(os.tmpdir(), 'ku-test-'));
 const legacyHash = (pw, salt) => crypto.createHash('sha256').update(salt + pw).digest('hex');
@@ -288,6 +288,61 @@ test('rotation bundle creator encrypts passwords and staging rejects plaintext',
     if (previousKey === undefined) delete process.env.KU_DATA_ENCRYPTION_KEY; else process.env.KU_DATA_ENCRYPTION_KEY = previousKey;
     fs.rmSync(dir, { recursive:true, force:true });
   }
+});
+
+test('production test-account import snapshots first, isolates groups, grants access, and is idempotent', () => {
+  const dir = tmpDir(), taskDir = path.join(dir, 'portal-provision');
+  const task = JSON.parse(execFileSync(process.execPath, [path.join(__dirname, '..', 'scripts/create-test-account-import.js')], { encoding:'utf8', maxBuffer:4 * 1024 * 1024 }));
+  assert.equal(validTestAccountImport(task), true);
+  assert.equal(task.accounts.length, 332);
+  assert.equal(task.accounts.filter(row => row.role === 'student').length, 320);
+  assert.equal(task.accounts.filter(row => row.role === 'teacher').length, 4);
+  assert.equal(task.accounts.filter(row => row.role === 'staff').length, 8);
+  assert.equal(JSON.stringify(task).includes('KuTest-'), false);
+  assert.ok(task.accounts.every(row => row.role !== 'student' || row.group.startsWith('ТЕСТ-')));
+  assert.ok(task.accounts.filter(row => row.role === 'teacher').every(row => row.groups.every(group => group.startsWith('ТЕСТ-'))));
+
+  const db = { users:[], subjects:[], schedule:[], grades:[], seq:{} };
+  let saves = 0, approvals = 0, teacherGroups = 0;
+  const idSeq = {};
+  const admin = createAdmin({ getDB:() => db, saveDB:() => saves++, nid:kind => `${kind}_${idSeq[kind] = (idSeq[kind] || 0) + 1}`, ok:() => {}, bad:() => {}, sec:{}, audit:() => {},
+    passError:async () => null, reqToken:() => 'operator', dropUserSessions:() => {}, isOnline:() => false, DATA:dir,
+    approveUser:user => { approvals++; user._grant = true; }, setTeacherGroups:(user, groups) => { teacherGroups++; user._groups = groups; },
+  });
+  try {
+    fs.mkdirSync(taskDir, { recursive:true, mode:0o700 });
+    writeStoreJson(path.join(taskDir, task.batchId + '.json'), task);
+    admin.applyProvision();
+    assert.equal(db.users.length, 332);
+    assert.equal(saves, 1);
+    assert.equal(approvals, 332);
+    assert.equal(teacherGroups, 4);
+    assert.ok(db.users.every(user => user.syntheticTestAccount && !user.demo && user._grant));
+    assert.ok(db.users.filter(user => user.role === 'teacher').every(user => user._groups.every(group => group.startsWith('ТЕСТ-'))));
+    assert.ok(fs.existsSync(path.join(dir, 'backups', `db-before-test-accounts-${task.batchId}.json`)));
+    const resultFile = path.join(dir, 'portal-provision-results', task.batchId + '.json');
+    assert.equal(JSON.parse(fs.readFileSync(resultFile, 'utf8')).imported, 332);
+
+    writeStoreJson(path.join(taskDir, task.batchId + '.json'), task);
+    admin.applyProvision();
+    assert.equal(db.users.length, 332);
+    assert.equal(saves, 1);
+    assert.equal(JSON.parse(fs.readFileSync(resultFile, 'utf8')).alreadyPresent, 332);
+
+    const conflictDir = tmpDir(), conflictTaskDir = path.join(conflictDir, 'portal-provision');
+    const conflictDB = { users:[{ id:'real_user', role:'student', email:task.accounts[0].email, login:'REAL-LOGIN' }], seq:{} };
+    const conflictAdmin = createAdmin({ getDB:() => conflictDB, saveDB:() => assert.fail('conflicting import must not save'), nid:kind => `${kind}_new`,
+      ok:() => {}, bad:() => {}, sec:{}, audit:() => {}, passError:async () => null, reqToken:() => 'operator',
+      dropUserSessions:() => {}, isOnline:() => false, DATA:conflictDir, approveUser:() => {}, setTeacherGroups:() => {},
+    });
+    try {
+      fs.mkdirSync(conflictTaskDir, { recursive:true, mode:0o700 });
+      writeStoreJson(path.join(conflictTaskDir, task.batchId + '.json'), task);
+      conflictAdmin.applyProvision();
+      assert.equal(conflictDB.users.length, 1);
+      assert.ok(fs.existsSync(path.join(conflictDir, 'portal-provision-results', task.batchId + '.failed')));
+    } finally { fs.rmSync(conflictDir, { recursive:true, force:true }); }
+  } finally { fs.rmSync(dir, { recursive:true, force:true }); }
 });
 
 test('store returns empty db when there is no file yet', () => {
