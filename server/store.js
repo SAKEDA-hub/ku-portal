@@ -60,7 +60,10 @@ const today = () => new Date().toISOString().slice(0, 10);
 
 function createStore({ file, backupDir, keep = 14, empty, valid = () => true, space = 1 }) {
   const name = path.basename(file, '.json');
-  const driver = String(process.env.KU_DB_DRIVER || 'json').toLowerCase();
+  // DEMO always uses its isolated file-backed store under data/demo/. A hosting
+  // panel may inherit production MySQL variables into another site; honoring
+  // KU_DB_DRIVER=mysql here would then seed demo records into the live database.
+  const driver = process.env.DEMO === '1' ? 'json' : String(process.env.KU_DB_DRIVER || 'json').toLowerCase();
   if (!['json', 'mysql'].includes(driver)) throw new Error('KU_DB_DRIVER должен быть json или mysql');
   const key = encryptionKey();
   if (driver === 'mysql' && process.env.DEMO !== '1' && !key) throw new Error('Для рабочей MySQL-базы обязателен KU_DATA_ENCRYPTION_KEY');

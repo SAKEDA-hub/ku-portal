@@ -296,6 +296,24 @@ test('store returns empty db when there is no file yet', () => {
   assert.deepStrictEqual(store.load(), { users: [] });
 });
 
+test('DEMO mode ignores inherited production MySQL settings and writes only to its isolated file store', () => {
+  const previousDemo = process.env.DEMO, previousDriver = process.env.KU_DB_DRIVER;
+  const dir = tmpDir(), file = path.join(dir, 'demo', 'db.json');
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive:true });
+    process.env.DEMO = '1';
+    process.env.KU_DB_DRIVER = 'mysql';
+    const store = createStore({ file, backupDir: path.join(dir, 'demo', 'backups'), empty: () => ({ users: [] }) });
+    assert.deepStrictEqual(store.load(), { users: [] });
+    store.save({ users: [{ id: 'demo-1' }] });
+    assert.deepStrictEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { users: [{ id: 'demo-1' }] });
+  } finally {
+    if (previousDemo === undefined) delete process.env.DEMO; else process.env.DEMO = previousDemo;
+    if (previousDriver === undefined) delete process.env.KU_DB_DRIVER; else process.env.KU_DB_DRIVER = previousDriver;
+    fs.rmSync(dir, { recursive:true, force:true });
+  }
+});
+
 test('store daily backup keeps the state from before the first write of the day', () => {
   const dir = tmpDir(), backups = path.join(dir, 'backups');
   const store = createStore({ file: path.join(dir, 'db.json'), backupDir: backups, empty: () => ({}) });
