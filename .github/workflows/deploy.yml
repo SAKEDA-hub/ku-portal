@@ -4,10 +4,9 @@
 # Секреты репозитория (Settings → Secrets and variables → Actions → Secrets):
 #      ALWAYSDATA_ACCOUNT       — имя аккаунта alwaysdata (сайт: https://<имя>.alwaysdata.net)
 #      ALWAYSDATA_SSH_PASSWORD  — пароль SSH-пользователя (alwaysdata → Remote access → SSH)
-#      ALWAYSDATA_API_TOKEN     — API-токен (alwaysdata → Profile → Tokens)
-#      ALWAYSDATA_SITE_ID       — ID сайта (число в адресе страницы сайта в панели alwaysdata)
 # Переменная Actions ALWAYSDATA_KNOWN_HOSTS задаёт проверенный публичный SSH-ключ хоста.
-# До выкладки проверяются все учётные данные SSH и API Alwaysdata.
+# После загрузки SSH создаёт .restart в каталоге запущенного приложения; портал
+# сохраняет базу и завершает процесс, а alwaysdata запускает его с новым кодом.
 # Репозиторий обновляется в ~/ku-portal, а запущенный сайт получает код в ~/ku-portal-mysql-new/KU-Portal.
 # Каталог данных data/ не входит в git и не затрагивается.
 # Старый адрес GitHub Pages можно оставить как резервный, но основной сайт открывайте на alwaysdata.
@@ -47,15 +46,13 @@ jobs:
     env:
       ACCOUNT: ${{ secrets.ALWAYSDATA_ACCOUNT }}
       SSHPASS: ${{ secrets.ALWAYSDATA_SSH_PASSWORD }}
-      API_TOKEN: ${{ secrets.ALWAYSDATA_API_TOKEN }}
-      SITE_ID: ${{ secrets.ALWAYSDATA_SITE_ID }}
       KNOWN_HOSTS: ${{ vars.ALWAYSDATA_KNOWN_HOSTS }}
     steps:
       - name: Check secrets
         id: cfg
         run: |
           missing=()
-          for name in ACCOUNT SSHPASS API_TOKEN SITE_ID; do
+          for name in ACCOUNT SSHPASS; do
             if [ -z "${!name}" ]; then missing+=("$name"); fi
           done
           if [ -z "$KNOWN_HOSTS" ]; then missing+=(KNOWN_HOSTS); fi
@@ -94,12 +91,7 @@ jobs:
           git archive --format=tar HEAD | remote 'mkdir -p ~/ku-portal && tar -xf - -C ~/ku-portal'
           git archive --format=tar HEAD | remote 'mkdir -p ~/ku-portal-mysql-new/KU-Portal && tar -xf - -C ~/ku-portal-mysql-new/KU-Portal'
           git rev-parse HEAD | remote 'read -r sha; for d in ~/ku-portal ~/ku-portal-mysql-new/KU-Portal; do printf "%s\n" "$sha" > "$d/.release-commit.tmp" && mv "$d/.release-commit.tmp" "$d/.release-commit"; done'
-
-      - name: Restart site
-        run: |
-          curl -fsS -X POST --basic --user "${API_TOKEN} account=${ACCOUNT}:" \
-            "https://api.alwaysdata.com/v1/site/${SITE_ID}/restart/"
-          echo "site restarted"
+          remote 'date > ~/ku-portal-mysql-new/KU-Portal/.restart'
 
       - name: Health check
         if: steps.cfg.outputs.skip != '1'

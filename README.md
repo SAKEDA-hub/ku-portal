@@ -153,7 +153,7 @@ node server.js
 3. **Remote access → SSH → on the Web** (терминал в браузере): `git clone https://github.com/SAKEDA-hub/ku-portal.git ~/ku-portal`, затем перезапустить сайт (Web → Sites → ↻).
 4. **Advanced → Scheduled tasks** → команда `sh ~/ku-portal/deploy/alwaysdata-update.sh`, каждые 5 минут.
 5. Откройте `https://<имя-аккаунта>.alwaysdata.net/`: на этом адресе должны открываться портал, `/exam-sync/` и `/ku-message/`. В `public/config.js` для same-origin режима ничего менять не нужно.
-6. Для обновления через GitHub Actions задайте секреты `ALWAYSDATA_ACCOUNT` и `ALWAYSDATA_SSH_PASSWORD`, а в переменную `ALWAYSDATA_KNOWN_HOSTS` запишите проверенную строку OpenSSH для хоста. Для автоматического перезапуска добавьте секреты `ALWAYSDATA_API_TOKEN` и `ALWAYSDATA_SITE_ID`. Альтернативный способ обновления описан в шаге 4.
+6. Для обновления через GitHub Actions задайте секреты `ALWAYSDATA_ACCOUNT` и `ALWAYSDATA_SSH_PASSWORD`, а в переменную `ALWAYSDATA_KNOWN_HOSTS` запишите проверенную строку OpenSSH для хоста. Workflow перезапускает приложение через SSH-файл `.restart`; API-токен Alwaysdata не нужен. Альтернативный способ обновления описан в шаге 4.
 
 Заметки:
 - Сервер слушает IP и порт, которые задаёт alwaysdata (`IP`/`PORT` или `ALWAYSDATA_HTTPD_IP`/`ALWAYSDATA_HTTPD_PORT`).
