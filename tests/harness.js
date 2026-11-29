@@ -27,7 +27,8 @@ function installation(t, demo = false, extraEnv = {}) {
       output = ''; proc.stdout.on('data', chunk => { output += chunk; });
       await new Promise((resolve, reject) => {
         const lines = createInterface({ input: proc.stdout });
-        const timeout = setTimeout(() => reject(new Error('startup timed out: ' + errors)), 10_000);
+        const startupTimeout = Number(env.KU_TEST_STARTUP_TIMEOUT_MS) || 10_000;
+        const timeout = setTimeout(() => reject(new Error('startup timed out after ' + startupTimeout + 'ms: ' + errors)), startupTimeout);
         proc.once('exit', () => { clearTimeout(timeout); reject(new Error('server exited: ' + errors)); });
         lines.on('line', line => {
           const match = /^KU Portal: (http:\/\/127\.0\.0\.1:\d+)$/.exec(line);

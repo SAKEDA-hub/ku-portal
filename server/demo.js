@@ -6,7 +6,7 @@ const crypto = require('crypto');
  * Бета-аккаунты портала: 3 преподавателя (языки, IT, биотехнологии), 2 студента (ИСУ — IT, БТ — биотехнологии),
  * менеджер (все клубы и общежитие) и руководитель клубов, их занятия и оценки. seedDemo() идемпотентно создаёт и дополняет их и в уже существующей базе. Включить в отдельном каталоге: DEMO=1.
  */
-function createDemo({ getDB, saveDB, nid, setPasswordSync, subjectForDiscipline, dataDir }) {
+function createDemo({ getDB, saveDB, nid, setPasswordSync, setPasswordAsync = null, subjectForDiscipline, dataDir }) {
   const DEMO_ON = require('./access').demo;
   const CREDENTIALS_FILE = path.join(dataDir, 'demo-credentials.json');
   function importedDemoAccounts() {
@@ -28,13 +28,27 @@ function createDemo({ getDB, saveDB, nid, setPasswordSync, subjectForDiscipline,
       logins.add(login); emails.add(email);
       const group = String(a.group || '');
       const groups = Array.isArray(a.groups) ? [...new Set(a.groups.map(String).filter(Boolean))] : [];
-      const clubs = Array.isArray(a.clubs) ? [...new Set(a.clubs.map(String).filter((c) => ['debate', 'chess'].includes(c)))] : [];
-      const displayName = String(a.displayName || '').trim().slice(0, 120);
+      const clubIds = ['debate', 'chess', 'volunteer', 'football', 'basketball'];
+      const clubs = Array.isArray(a.clubs) ? [...new Set(a.clubs.map(String).filter((c) => clubIds.includes(c)))] : [];
+      let displayName = String(a.displayName || '').trim().slice(0, 120);
+      if (/^(?:демо\s*)?(?:студент|ученик|преподаватель|teacher|student|user)\s*\d*$/i.test(displayName)) {
+        const names = [
+          'Ахметова Айгерим Сериковна', 'Иванов Данияр Сергеевич', 'Сейткали Алихан Маратович',
+          'Нурланова Аружан Ермековна', 'Ким Алина Викторовна', 'Садыков Тимур Кайратович',
+          'Жумабекова Мадина Ерлановна', 'Петров Артем Андреевич', 'Омарова Диана Нурлановна',
+          'Бекенов Нурислам Бекович', 'Каримова Камилла Сергеевна', 'Сергеев Михаил Ильич',
+        ];
+        const hash = crypto.createHash('sha256').update(login).digest();
+        displayName = names[hash[0] % names.length];
+      }
       if (!displayName || (role === 'student' && !group) || (role === 'teacher' && !groups.length)) {
         throw new Error('Демо-список не содержит имя или привязку к курсу');
       }
+      // Give each synthetic account a stable campus-club footprint. This is only used by DEMO=1.
+      const hash = crypto.createHash('sha256').update(login).digest();
+      const demoClubs = clubs.length ? clubs : [['volunteer', 'debate'], ['football', 'chess'], ['basketball', 'volunteer']][hash[0] % 3];
       return {
-        role, login, email, initialPassword: password, group, groups, clubs,
+        role, login, email, initialPassword: password, group, groups, clubs: demoClubs,
         firstName: displayName, lastName: '', middleName: '', program: 'ku',
         perms: role === 'staff' ? { clubs } : {},
       };
@@ -45,13 +59,13 @@ function createDemo({ getDB, saveDB, nid, setPasswordSync, subjectForDiscipline,
   const BT_GROUP = 'БТ-26-1-а';
   /* Бета-аккаунты: 3 преподавателя (языки, IT, биотехнологии) и 2 студента (ИСУ — IT, БТ — биотехнологии) */
   const DEFAULT_DEMO_ACCOUNTS = [
-    { role: 'teacher', email: 'teacher@demo.kz', lastName: 'Ахметова', firstName: 'Айгерим', middleName: 'Сериковна', program: 'arizona', dept: 'lang' },
-    { role: 'teacher', email: 'teacher2@demo.kz', lastName: 'Сейткали', firstName: 'Ерлан', middleName: 'Маратович', dept: 'it' },
-    { role: 'teacher', email: 'teacher3@demo.kz', lastName: 'Жумабекова', firstName: 'Динара', middleName: 'Ерлановна', dept: 'bio' },
+    { role: 'teacher', email: 'teacher@demo.kz', lastName: 'Ахметова', firstName: 'Айгерим', middleName: 'Сериковна', program: 'arizona', dept: 'lang', clubs: ['volunteer'] },
+    { role: 'teacher', email: 'teacher2@demo.kz', lastName: 'Сейткали', firstName: 'Ерлан', middleName: 'Маратович', dept: 'it', clubs: ['chess'] },
+    { role: 'teacher', email: 'teacher3@demo.kz', lastName: 'Жумабекова', firstName: 'Динара', middleName: 'Ерлановна', dept: 'bio', clubs: ['debate'] },
     { role: 'student', email: 'student@demo.kz', lastName: 'Иванов', firstName: 'Данияр', middleName: '', group: DEMO_GROUP },
     { role: 'student', email: 'student2@demo.kz', lastName: 'Каримов', firstName: 'Алихан', middleName: '', group: BT_GROUP },
-    { role: 'staff', email: 'manager@demo.kz', lastName: 'Омарова', firstName: 'Сауле', middleName: 'Кайратовна', perms: { clubs: ['*'], dorm: true, results: true } },
-    { role: 'staff', email: 'clubs@demo.kz', lastName: 'Нурланов', firstName: 'Арман', middleName: 'Бекович', perms: { clubs: ['volunteer', 'football'] } },
+    { role: 'staff', email: 'manager@demo.kz', lastName: 'Омарова', firstName: 'Сауле', middleName: 'Кайратовна', clubs: ['volunteer', 'debate'], perms: { clubs: ['*'], dorm: true, results: true } },
+    { role: 'staff', email: 'clubs@demo.kz', lastName: 'Нурланов', firstName: 'Арман', middleName: 'Бекович', clubs: ['volunteer', 'football'], perms: { clubs: ['volunteer', 'football'] } },
   ];
   const DEMO_ACCOUNTS = importedAccounts.length ? importedAccounts : DEFAULT_DEMO_ACCOUNTS;
   /* Занятия бета-преподавателей: [email, дисциплина, тип, группа, день, начало, конец, аудитория] */
@@ -91,10 +105,11 @@ function createDemo({ getDB, saveDB, nid, setPasswordSync, subjectForDiscipline,
   }
   /* Бета-аккаунты создаются при старте и дополняются в уже существующей базе (идемпотентно):
      недостающие пользователи, ФИО/группа/программа/кафедра, занятия и оценки. Только в режиме DEMO=1. */
-  function seedDemo() {
+  async function seedDemo() {
     if (!DEMO_ON) return;
     const db = getDB();
     let changed = false;
+    const passwordJobs = [];
     const credentials = credentialsRead();
     const users = {};
     for (const a of DEMO_ACCOUNTS) {
@@ -108,15 +123,16 @@ function createDemo({ getDB, saveDB, nid, setPasswordSync, subjectForDiscipline,
       }
       if (!credentials[a.email] || !u.demoPasswordVersion) {
         const password = a.initialPassword || crypto.randomBytes(18).toString('base64url');
-        setPasswordSync(u, password);
-        u.demoPasswordVersion = 1;
         credentials[a.email] = password;
+        if (setPasswordAsync) passwordJobs.push(setPasswordAsync(u, password).then(() => { u.demoPasswordVersion = 1; }));
+        else { setPasswordSync(u, password); u.demoPasswordVersion = 1; }
         changed = true;
       }
       users[a.email] = u;
       if (u.demo) require('./access').setPerms(u, a.perms || {});
       if (u.role === 'teacher' && Array.isArray(a.groups)) require('./access').setGroups(u, a.groups);
     }
+    await Promise.all(passwordJobs);
     credentialsWrite(credentials);
     const subOf = (email, disc) => subjectForDiscipline(users[email], disc);
     for (const [email, disc, type, group, day, start, end, room] of importedAccounts.length ? [] : DEMO_LESSONS) {
@@ -126,20 +142,69 @@ function createDemo({ getDB, saveDB, nid, setPasswordSync, subjectForDiscipline,
       changed = true;
     }
     if (importedAccounts.length) {
+      // Remove placeholder subjects made by older DEMO seeding; keep user-authored chat history untouched.
+      const legacyIds = new Set(db.subjects.filter(sub => sub.name?.startsWith('Демо-предмет ') &&
+        db.users.some(user => user.id === sub.teacherId && user.demo && user.role === 'teacher')).map(sub => sub.id));
+      if (legacyIds.size) {
+        db.subjects = db.subjects.filter(sub => !legacyIds.has(sub.id));
+        db.schedule = db.schedule.filter(row => !legacyIds.has(row.subjectId));
+        db.grades = db.grades.filter(row => !legacyIds.has(row.subjectId));
+        if (db.chat) {
+          for (const key of ['materials', 'tasks']) if (Array.isArray(db.chat[key])) {
+            db.chat[key] = db.chat[key].filter(row => ![...legacyIds].some(id => row.ch === 's:' + id && row.demoKey));
+          }
+        }
+        changed = true;
+      }
+      const isuCatalog = [
+        { name: 'Академический английский', discipline: 'english', type: 'Практика' },
+        { name: 'Математика и статистика', discipline: 'math', type: 'Лекция' },
+        { name: 'Основы программирования', discipline: 'python', type: 'Лабораторная' },
+        { name: 'Базы данных', discipline: 'databases', type: 'Практика' },
+      ];
+      const btCatalog = [
+        { name: 'Академический английский', discipline: 'english', type: 'Практика' },
+        { name: 'Биохимия', discipline: 'biochem', type: 'Лекция' },
+        { name: 'Микробиология', discipline: 'microbio', type: 'Лабораторная' },
+        { name: 'Биология клетки', discipline: 'other', type: 'Практика' },
+      ];
+      const groups = [...new Set(importedAccounts.flatMap(a => a.role === 'student' ? [a.group] : a.role === 'teacher' ? a.groups : []).filter(Boolean))].sort();
       const slots = [['08:30', '09:50'], ['10:00', '11:20'], ['11:30', '12:50'], ['13:00', '14:20']];
       let slot = 0;
-      for (const a of importedAccounts.filter((x) => x.role === 'teacher')) {
-        const teacher = users[a.email];
-        for (const group of a.groups) {
-          const name = `Демо-предмет ${teacher.login}`;
-          let subject = db.subjects.find((x) => x.teacherId === teacher.id && x.name === name);
-          if (!subject) { subject = { id: nid('sub'), name, teacherId: teacher.id, discipline: 'other' }; db.subjects.push(subject); changed = true; }
-          if (!db.schedule.some((x) => x.teacherId === teacher.id && x.subjectId === subject.id && x.group === group)) {
-            const [start, end] = slots[slot % slots.length];
-            db.schedule.push({ id: nid('sc'), subjectId: subject.id, teacherId: teacher.id, type: 'Практика', group,
-              day: Math.floor(slot / slots.length) % 5, start, end, room: `Демо-аудитория ${slot % 8 + 1}` });
-            changed = true; slot += 1;
+      for (const group of groups) {
+        const teachers = importedAccounts.filter(a => a.role === 'teacher' && a.groups.includes(group)).map(a => users[a.email]);
+        if (!teachers.length) continue;
+        const catalog = /^БТ/i.test(group) ? btCatalog : isuCatalog;
+        for (let i = 0; i < catalog.length; i++) {
+          const course = catalog[i], teacher = teachers[i % teachers.length];
+          let subject = db.subjects.find(x => x.teacherId === teacher.id && x.demoCourseKey === `${group}:${course.discipline}`);
+          if (!subject) {
+            subject = { id: nid('sub'), name: course.name, teacherId: teacher.id, discipline: course.discipline,
+              demoCourseKey: `${group}:${course.discipline}` };
+            db.subjects.push(subject); changed = true;
           }
+          if (!db.schedule.some(x => x.subjectId === subject.id && x.group === group)) {
+            const [start, end] = slots[slot % slots.length];
+            db.schedule.push({ id: nid('sc'), subjectId: subject.id, teacherId: teacher.id, type: course.type, group,
+              day: slot % 5, start, end, room: `Корпус ${slot % 3 + 1}, ауд. ${201 + slot % 24}`,
+              demoCourseKey: `${group}:${course.discipline}` });
+            changed = true;
+          }
+          slot++;
+        }
+      }
+      // Give every synthetic student a modest, varied grade history in the courses of their group.
+      const courses = db.schedule.filter(x => groups.includes(x.group));
+      for (const a of importedAccounts.filter(x => x.role === 'student')) {
+        const student = users[a.email];
+        for (const lesson of courses.filter(x => x.group === a.group)) {
+          const key = `${student.id}:${lesson.subjectId}:demo-midterm`;
+          if (db.grades.some(g => g.demoKey === key)) continue;
+          const score = 68 + (crypto.createHash('sha256').update(`${a.login}:${lesson.subjectId}`).digest()[0] % 31);
+          const date = new Date(Date.now() - (7 + (score % 5) * 7) * 86400000).toISOString().slice(0, 10);
+          db.grades.push({ id: nid('gr'), studentId: student.id, subjectId: lesson.subjectId,
+            teacherId: lesson.teacherId, score, date, demoKey: key });
+          changed = true;
         }
       }
     }

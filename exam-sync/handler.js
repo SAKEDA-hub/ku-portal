@@ -171,6 +171,64 @@ const canonicalGroup = value => {
     release();
   };
   const nextDb = () => Object.fromEntries(collections.map(c => [c, new Map(db[c])]));
+  function seedDemoCourseExams(next, accounts) {
+    if (!demo) return;
+    const teachers = new Map(accounts.filter(a => a?.role === 'teacher').map(a => [a.id, a]));
+    const questionBanks = {
+      english: [['Choose the correct past form: “She ___ to class yesterday.”', ['went', 'goes', 'go', 'going'], 0],
+        ['Choose the correct article: “___ university has a new library.”', ['The', 'An', 'A', 'No article'], 0],
+        ['Choose the correct form: “They have ___ the assignment.”', ['finished', 'finish', 'finishing', 'finishes'], 0]],
+      math: [['Solve the equation: 2x = 10.', ['5', '2', '10', '-5'], 0],
+        ['What is the mean of 2, 4, and 6?', ['4', '3', '6', '12'], 0],
+        ['What is the probability of heads on a fair coin?', ['1/2', '1/4', '1', '0'], 0]],
+      python: [['What does print(2 ** 3) display?', ['8', '6', '9', '23'], 0],
+        ['Which type stores an ordered, changeable collection?', ['list', 'tuple', 'bool', 'float'], 0],
+        ['What does len("KU") return?', ['2', '1', '3', '0'], 0]],
+      databases: [['Which SQL command reads rows from a table?', ['SELECT', 'DROP', 'ALTER', 'GRANT'], 0],
+        ['Which key uniquely identifies a row?', ['Primary key', 'Foreign key', 'Index only', 'View'], 0],
+        ['Which clause filters rows before grouping?', ['WHERE', 'ORDER BY', 'HAVING', 'LIMIT'], 0]],
+      biochem: [['Which molecules commonly catalyze biochemical reactions?', ['Enzymes', 'Lipids', 'Mineral salts', 'Water only'], 0],
+        ['Which molecule carries genetic information?', ['DNA', 'ATP', 'Glucose', 'Cholesterol'], 0],
+        ['What is the basic unit of a protein?', ['Amino acid', 'Nucleotide', 'Fatty acid', 'Monosaccharide'], 0]],
+      microbio: [['What color do Gram-positive bacteria retain after Gram staining?', ['Violet', 'Red', 'Green', 'Colorless'], 0],
+        ['Which instrument is used to observe bacteria?', ['Microscope', 'Barometer', 'Telescope', 'Calorimeter'], 0],
+        ['What is a common method for sterilizing heat-resistant lab media?', ['Autoclaving', 'Freezing', 'Filtering through paper', 'Sun drying'], 0]],
+      politology: [['Which principle divides state power among branches?', ['Separation of powers', 'Censorship', 'Central planning', 'Isolationism'], 0],
+        ['What is a constitution?', ['A state’s fundamental law', 'A campaign poster', 'A court verdict', 'A tax receipt'], 0],
+        ['Which institution usually debates and adopts national laws?', ['Legislature', 'Museum', 'Central bank', 'University senate'], 0]],
+      other: [['Which structure controls what enters and leaves a cell?', ['Cell membrane', 'Ribosome', 'Nucleolus', 'Golgi vesicle'], 0],
+        ['Which organelle is the main site of cellular respiration?', ['Mitochondrion', 'Chloroplast', 'Lysosome', 'Vacuole'], 0],
+        ['Which molecule is the main hereditary material in most cells?', ['DNA', 'Starch', 'Cellulose', 'Triglyceride'], 0]],
+    };
+    const courses = new Map();
+    for (const account of accounts) for (const course of account?.courses || []) {
+      if (!course?.id || !course.name || !teachers.has(course.teacherId)) continue;
+      for (const group of course.groups || []) {
+        const key = `${course.id}:${group}`;
+        if (!courses.has(key)) courses.set(key, { ...course, group });
+      }
+    }
+    for (const course of courses.values()) {
+      const key = `demo-course-exam-v1:${course.id}:${course.group}`;
+      if ([...next.rooms.values()].some(room => room.demoKey === key)) continue;
+      const suffix = crypto.createHash('sha256').update(key).digest('hex').slice(0, 18);
+      const testId = `demo_test_${suffix}`, roomId = `demo_room_${suffix}`;
+      const now = Date.now();
+      const offsetDays = 14 + (parseInt(suffix.slice(0, 2), 16) % 28);
+      const startsAt = now + offsetDays * 86400_000;
+      const teacher = teachers.get(course.teacherId);
+      const questions = questionBanks[course.discipline] || questionBanks.other;
+      const test = { id: testId, title: `Промежуточный контроль: ${course.name}`, ownerId: course.teacherId,
+        timeLimit: 15, passPercent: 60, shuffle: true, showAnswers: true,
+        description: 'Демонстрационный вариант экзамена курса.', demoKey: key,
+        questions: questions.map(([text, options, correct], i) => ({ id: `q${i + 1}`, type: 'single', text, options, correct, points: 1 })) };
+      next.tests.set(testId, test);
+      next.rooms.set(roomId, { id: roomId, title: `Экзамен — ${course.name}`,
+        description: `Плановый демонстрационный экзамен курса для группы ${course.group}. Преподаватель: ${teacher.fio}.`,
+        ownerId: course.teacherId, groups: [course.group], test: { on: true, testIds: [testId], max: 3 },
+        open: false, startAt: startsAt, endAt: startsAt + 2 * 3600_000, createdAt: now, demoKey: key });
+    }
+  }
   const json = (res, value, status = 200) => {
     res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
     res.end(JSON.stringify(value)); return true;
@@ -211,7 +269,9 @@ const canonicalGroup = value => {
       const handoff = await resolvePortalHandoff(String(body.code || ''));
       if (!handoff || !handoff.user || !handoff.sessionId) throw new HttpError(401, 'Ссылка для входа истекла — откройте экзамен из KU Portal');
       const next = nextDb();
-      syncPortalUsers(next, handoff.accounts || getPortalAccounts());
+      const portalAccounts = handoff.accounts || getPortalAccounts();
+      syncPortalUsers(next, portalAccounts);
+      seedDemoCourseExams(next, portalAccounts);
       const user = [...next.users.values()].find(row => row.portalUserId === handoff.user.id && row.portalActive);
       if (!user) throw new HttpError(403, 'Для этого аккаунта экзамен недоступен');
       persist(next);

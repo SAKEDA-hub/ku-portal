@@ -18,6 +18,7 @@ const { fileProblem, fileRef, extOf, IMAGE_MIME } = require('./files'); // ка�
 const MATERIAL_KINDS = ['lecture', 'practice', 'other'];
 const DAY_MS = 86400000;
 const DEMO_FILE_KEY = 'ku-portal-demo-course-file-v1';
+const DEMO_ON = require('./access').demo;
 
 const ymd = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 const isDate = (s) => /^\d{4}-\d{2}-\d{2}$/.test(String(s || ''));
@@ -283,9 +284,54 @@ function createMessages(ctx) {
       seededSubjects.add(sub.id);
       registryChanged = true;
     }
+    // Synthetic tasks and student/teacher correspondence belong only to the isolated demo DB.
+    if (DEMO_ON) {
+      const now = Date.now();
+      for (const sub of subjects) {
+        const key = `demo-course-activity-v1:${sub.id}`;
+        if (!db.chat.tasks.some(t => t.demoKey === key)) {
+          const due = ymd(new Date(now + (14 + (sub.id.length % 7)) * DAY_MS));
+          db.chat.tasks.push({ id: crypto.createHash('sha256').update(`${key}:task`).digest('hex').slice(0, 24),
+            ch: 's:' + sub.id, teacherId: sub.teacherId, title: `Практическая работа: ${sub.name}`,
+            text: 'Демонстрационное задание курса. Срок сдачи и условие приведены для показа интерфейса.',
+            due, file: null, at: now - 3 * DAY_MS, demoKey: key });
+          created++;
+        }
+      }
+      const students = db.users.filter(u => u.demo && u.role === 'student');
+      const teachers = new Map(db.users.filter(u => u.demo && u.role === 'teacher').map(u => [u.id, u]));
+      const coursesByGroup = new Map();
+      for (const row of db.schedule) {
+        if (!teachers.has(row.teacherId)) continue;
+        const sub = db.subjects.find(x => x.id === row.subjectId);
+        if (!sub) continue;
+        const list = coursesByGroup.get(row.group) || [];
+        if (!list.some(x => x.teacherId === row.teacherId)) list.push({ teacherId: row.teacherId, sub });
+        coursesByGroup.set(row.group, list);
+      }
+      for (const student of students) {
+        for (const { teacherId, sub } of coursesByGroup.get(student.group) || []) {
+          const ch = dmId(student.id, teacherId);
+          const pairKey = `demo-dm-v1:${student.id}:${teacherId}:${sub.id}`;
+          const conversation = [
+            { from: student.id, text: `Здравствуйте! Подскажите, пожалуйста, по заданию курса «${sub.name}»: правильно ли я понял(а) условие?` },
+            { from: teacherId, text: `Здравствуйте! Да, всё верно. Разберите пример из материалов и принесите вопросы на ближайшее занятие.` },
+            { from: student.id, text: 'Спасибо, понял(а). Подготовлю решение к следующей паре.' },
+          ];
+          conversation.forEach((message, i) => {
+            const demoKey = `${pairKey}:${i}`;
+            if (db.chat.msgs.some(row => row.demoKey === demoKey)) return;
+            db.chat.msgs.push({ id: crypto.createHash('sha256').update(demoKey).digest('hex').slice(0, 24),
+              ch, from: message.from, text: message.text, file: null,
+              at: now - (9 - i * 2) * DAY_MS - (i * 13 + 5) * 60 * 1000, demoKey });
+            created++;
+          });
+        }
+      }
+    }
     if (registryChanged) db.chat.demoCourseMaterialSeededSubjects = [...seededSubjects];
     if (created || fileChanged || registryChanged) saveDB();
-    if (created) console.log('[messages] seeded demo pinned course materials:', created);
+    if (created) console.log('[messages] seeded demo course content and chats:', created);
     return created;
   }
 

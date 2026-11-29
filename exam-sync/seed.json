@@ -8,8 +8,9 @@
           "id": "u-student",
           "login": "user",
           "password": "1",
-          "name": "Студент",
-          "role": "student"
+          "name": "Иванов Данияр Сергеевич",
+          "role": "student",
+          "group": "ИСУ-26-2-а"
         }
       ],
       [
@@ -18,8 +19,12 @@
           "id": "u-teacher",
           "login": "teacher",
           "password": "admin",
-          "name": "Преподаватель",
-          "role": "teacher"
+          "name": "Ахметова Айгерим Сериковна",
+          "role": "teacher",
+          "groups": [
+            "ИСУ-26-2-а",
+            "БТ-26-1-а"
+          ]
         }
       ],
       [
@@ -28,8 +33,9 @@
           "id": "u-student1",
           "login": "user1",
           "password": "1",
-          "name": "Студент 1",
-          "role": "student"
+          "name": "Сейткали Алихан Маратович",
+          "role": "student",
+          "group": "ИСУ-26-2-а"
         }
       ],
       [
@@ -38,8 +44,9 @@
           "id": "u-student2",
           "login": "user2",
           "password": "1",
-          "name": "Студент 2",
-          "role": "student"
+          "name": "Ким Алина Викторовна",
+          "role": "student",
+          "group": "ИСУ-26-2-а"
         }
       ],
       [
@@ -48,8 +55,9 @@
           "id": "u-student3",
           "login": "user3",
           "password": "1",
-          "name": "Студент 3",
-          "role": "student"
+          "name": "Нурланов Арман Бекович",
+          "role": "student",
+          "group": "БТ-26-1-а"
         }
       ],
       [
@@ -58,8 +66,9 @@
           "id": "u-student4",
           "login": "user4",
           "password": "1",
-          "name": "Студент 4",
-          "role": "student"
+          "name": "Садыкова Аружан Ермековна",
+          "role": "student",
+          "group": "БТ-26-1-а"
         }
       ]
     ],

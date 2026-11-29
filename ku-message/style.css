@@ -97,6 +97,7 @@ textarea.inp { resize: vertical; line-height: 1.5; }
 .rail-me { margin-top: 10px; } .rail-me .ava { width: 36px; height: 36px; font-size: 12.5px; }
 .side { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--panel); border-right: 1px solid var(--line); }
 .side-h { display: flex; align-items: center; gap: 4px; min-height: 60px; padding: 12px 12px 4px 20px; }
+.demo-note { margin: 4px 12px 8px; padding: 7px 9px; border: 1px solid var(--line); border-radius: 9px; background: color-mix(in srgb, var(--warn) 12%, transparent); color: var(--warn); font-size: 11px; font-weight: 700; }
 .side-t { font-size: 20px; font-weight: 700; letter-spacing: -.01em; }
 .search { display: flex; align-items: center; gap: 8px; margin: 4px 12px 8px; padding: 0 12px; border-radius: 20px; background: var(--hover); color: var(--muted); border: 1.5px solid transparent; transition: border-color .15s, background .15s; }
 .search:focus-within { border-color: var(--accent); background: var(--panel); color: var(--accent); }

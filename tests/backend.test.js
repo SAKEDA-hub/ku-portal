@@ -3,6 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 const { studentQuestion, scoreQuestion } = require('../exam-sync/grading');
@@ -366,6 +367,61 @@ test('a teacher can schedule and grade only groups assigned by the operator', as
   app.cli('groups', teacher.id, own.group); // снятая группа пропадает и из списка студентов
   assert.ok(!(await listed()).includes(student.id));
   assert.equal((await app.request('/api/teacher/grades', { token, body: { studentId: student.id, subjectId: sub, score: 5 } })).status, 403);
+});
+
+test('332 synthetic campus accounts get linked course schedules, grades, chats, clubs, and planned exams', async t => {
+  const importDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ku-demo-users-'));
+  const importFile = path.join(importDir, 'users.json');
+  const app = installation(t, true, { KU_DEMO_USERS_FILE: importFile, KU_TEST_STARTUP_TIMEOUT_MS:'60000' });
+  const group = 'ИСУ-26-2-а';
+  const rows = [
+    { role:'teacher', login:'TCH0001', email:'teacher1@demo.invalid', initialPassword:'demo-passphrase-0000000001', displayName:'Ахметова Айгерим Сериковна', groups:[group] },
+    { role:'teacher', login:'TCH0002', email:'teacher2@demo.invalid', initialPassword:'demo-passphrase-0000000002', displayName:'Петров Сергей Викторович', groups:[group] },
+  ];
+  for (let i = 1; i <= 330; i++) rows.push({ role:'student', login:`STD${String(i).padStart(4,'0')}`,
+    email:`student${i}@demo.invalid`, initialPassword:`student-passphrase-${String(i).padStart(8,'0')}`,
+    displayName:i === 1 ? 'Студент 1' : `${i % 2 ? 'Иванова' : 'Нурланов'} ${i % 2 ? 'Аружан' : 'Данияр'} ${i % 2 ? 'Ермековна' : 'Серикович'}`, group });
+  fs.writeFileSync(importFile, JSON.stringify(rows));
+  t.after(() => fs.rmSync(importDir, { recursive:true, force:true }));
+  await app.start();
+  const studentRow = rows[2];
+  const login = async person => {
+    const r = await app.request('/api/auth/login', { body:{ email:person.email, password:person.initialPassword } });
+    assert.equal(r.status, 200, person.login); return r.value;
+  };
+  const student = await login(studentRow);
+  assert.match(student.user.fio, /^(?:Иванов|Петров|Сергеев|Садыков|Бекенов|Нурланова|Жумабекова|Ахметова|Сейткали|Каримова|Омарова|Ким) /);
+  assert.doesNotMatch(student.user.fio, /Студент\s*\d/i);
+  assert.equal(student.user.demo, true);
+  const schedule = await app.request('/api/schedule', { token:student.token });
+  const grades = await app.request('/api/grades', { token:student.token });
+  assert.equal(schedule.value.items.length, 4);
+  assert.equal(grades.value.items.length, 4);
+  assert.ok(grades.value.avg >= 68 && grades.value.avg <= 98);
+  const messages = await app.request('/api/message/list', { token:student.token });
+  assert.equal(messages.value.spaces.length, 4);
+  assert.equal(messages.value.contacts.length, 2);
+  assert.ok(messages.value.contacts.every(row => row.last && row.unread >= 1));
+  const clubs = await app.request('/api/clubs', { token:student.token });
+  assert.ok(clubs.value.activity.clubs.length >= 1);
+  assert.ok(clubs.value.activity.history.length >= 1);
+  const clubId = clubs.value.items.find(c => c.joined).id;
+  const clubChat = await app.request(`/api/clubs/chat?id=${clubId}`, { token:student.token });
+  assert.ok(clubChat.value.items.some(row => row.from === student.user.id));
+
+  const handoff = await app.request('/api/exam/handoff', { token:student.token, body:{} });
+  const examLogin = await app.request('/exam-sync/api/portal/redeem', { body:{ code:handoff.value.code } });
+  assert.equal(examLogin.status, 200);
+  const examState = await app.request('/exam-sync/api/state', { token:examLogin.value.token });
+  const planned = examState.value.db.rooms.filter(room => room.demoKey?.startsWith('demo-course-exam-v1:'));
+  assert.equal(planned.length, 4);
+  assert.ok(planned.every(room => room.groups.includes(group) && room.startAt > Date.now()));
+
+  const teacher = await login(rows[0]);
+  const teacherHandoff = await app.request('/api/exam/handoff', { token:teacher.token, body:{} });
+  const teacherExam = await app.request('/exam-sync/api/portal/redeem', { body:{ code:teacherHandoff.value.code } });
+  const teacherState = await app.request('/exam-sync/api/state', { token:teacherExam.value.token });
+  assert.equal(teacherState.value.db.rooms.filter(room => room.demoKey?.startsWith('demo-course-exam-v1:')).length, 4);
 });
 
 test('static pages are served gzip-compressed and exam sessions survive a restart', async t => {

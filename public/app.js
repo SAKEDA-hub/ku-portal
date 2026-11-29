@@ -339,6 +339,7 @@ function navHTML(active) {
 function headHTML() {
   const u = S.user;
   return `
+  ${u.demo ? `<div class="demo-notice" role="status">${t('Демо-режим: вымышленные данные, отдельно от рабочих аккаунтов.')}</div>` : ''}
   <div class="hrow">
     <div>
       <div class="hi">${t('Привет,')}</div>
