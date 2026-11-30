@@ -392,7 +392,7 @@ const portalExamUser = user => {
   const groups = user.role === 'teacher'
     ? [...new Set([...(groupsOf(user) || []), ...rows.map(row => row.group)])]
     : [];
-  return { id: user.id, fio: user.fio, login: user.login || '', email: user.email || '', role: user.role,
+  return { id: user.id, fio: user.fio, login: user.login || '', email: user.email || '', role: user.role, syntheticTestAccount: !!user.syntheticTestAccount,
     group: user.group || '', groups, courses };
 };
 function portalSessionForExam(sessionKey) {
@@ -454,7 +454,7 @@ const account = require('./server/account').createAccount({ getDB: () => db, sav
 const study = require('./server/study').createStudy({ getDB: () => db, saveDB, ok, bad, audit, nid, isOnline, settingsOf, pushInbox, subjName, teacherFio,
   avgOf, nextLesson, detectDiscipline, teacherHasGroup, teacherGroups, WEEKDAYS });
 const admin = require('./server/admin').createAdmin({ getDB: () => db, saveDB, nid, ok, bad, sec, audit, passError, reqToken, dropUserSessions, isOnline, DATA, help,
-  clearRotationBackups: () => store.clearBackups() });
+  clearRotationBackups: () => store.clearBackups(), seedTestExams: () => examSync.seedPortalTestExams?.(), getTeacherGroups: teacherGroups });
 const MUST_CHANGE_ALLOWED = new Set(['/api/auth/password', '/api/settings', '/api/sessions', '/api/inbox']);
 const publicAIRate = sec.createLimiter({ max: 30, windowMs: 60_000 });
 const handoffCodes = new Map(); // одноразовые коды перехода в KU Message: code → { uid, exp }

@@ -25,6 +25,16 @@ const ID_RE = /^[a-z]{2,5}_\d{1,9}$/;
 const PROVISION_DIR = 'portal-provision';
 const ROTATION_LEDGER = 'account-rotation-batches.json';
 const BATCH_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+function validTestAcademicSeed(task) {
+  return !!task && task.action === 'seed-test-academic-data' && BATCH_ID_RE.test(task.batchId || '');
+}
+function writeProvisionResult(DATA, batchId, result) {
+  const resultDir = path.join(DATA, 'portal-provision-results');
+  fs.mkdirSync(resultDir, { recursive:true, mode:0o700 });
+  const resultFile = path.join(resultDir, batchId + '.json');
+  fs.writeFileSync(resultFile + '.tmp', JSON.stringify(result), { mode:0o600 });
+  fs.renameSync(resultFile + '.tmp', resultFile);
+}
 function validTestAccountImport(task) {
   if (!task || task.action !== 'import-test-accounts' || !BATCH_ID_RE.test(task.batchId) ||
       !Array.isArray(task.accounts) || task.accounts.length !== 332) return false;
@@ -115,9 +125,10 @@ function applyNewPassword(user, hash, { reset2fa, dropUserSessions }) {
 }
 
 function createAdmin(ctx) {
-  const { getDB, saveDB, ok, bad, sec, audit, passError, reqToken, dropUserSessions, isOnline, DATA, help, clearRotationBackups, nid } = ctx;
+  const { getDB, saveDB, ok, bad, sec, audit, passError, reqToken, dropUserSessions, isOnline, DATA, help, clearRotationBackups, nid, seedTestExams } = ctx;
   const approveUser = ctx.approveUser || access.approve;
   const setTeacherGroups = ctx.setTeacherGroups || access.setGroups;
+  const getTeacherGroups = ctx.getTeacherGroups || access.groupsOf;
   const forgetUser = ctx.forgetUser || access.forget;
   const confirmed = new Map(); // токен сеанса (отпечаток) → до какого времени не спрашивать пароль
   const provisionDir = path.join(DATA, PROVISION_DIR);
@@ -342,6 +353,148 @@ function createAdmin(ctx) {
           fs.rmSync(file, { force:true });
           continue;
         }
+        if (task.action === 'seed-test-academic-data') {
+          if (!validTestAcademicSeed(task) || access.demo) throw new Error('Неверное поручение тестового учебного наполнения или включён DEMO-режим');
+          const db = getDB();
+          const marker = 'production-test-academic-seed-v1';
+          if (db[marker]) {
+            fs.rmSync(file, { force:true });
+            writeProvisionResult(DATA, task.batchId, { batchId:task.batchId, alreadySeeded:true, completedAt:new Date().toISOString() });
+            continue;
+          }
+          const students = ['STD0001', 'STD0002'].map(login => db.users.find(user => user.login === login && user.role === 'student' && user.syntheticTestAccount));
+          const teachers = ['TCH0001', 'TCH0002'].map(login => db.users.find(user => user.login === login && user.role === 'teacher' && user.syntheticTestAccount));
+          if (students.some(user => !user) || teachers.some(user => !user)) throw new Error('Не найдены импортированные тестовые аккаунты STD0001/2 и TCH0001/2');
+          if (students.some(user => !/^ТЕСТ-/.test(user.group || '')) || teachers.some(user => !(getTeacherGroups(user) || []).some(group => /^ТЕСТ-/.test(group)))) {
+            throw new Error('Тестовые аккаунты не привязаны к изолированным группам с префиксом ТЕСТ-');
+          }
+          const backupDir = path.join(DATA, 'backups');
+          fs.mkdirSync(backupDir, { recursive:true, mode:0o700 });
+          const backupFile = path.join(backupDir, `db-before-test-academic-${task.batchId}.json`);
+          writeStoreJson(backupFile, db);
+          const original = JSON.parse(JSON.stringify(db));
+          const groups = [...new Set(students.map(user => user.group))];
+          try {
+            db.chat = db.chat || {};
+            for (const key of ['msgs', 'materials', 'tasks']) if (!Array.isArray(db.chat[key])) db.chat[key] = [];
+            if (!Array.isArray(db.files)) db.files = [];
+            if (!Array.isArray(db.clubs)) db.clubs = [];
+            if (!db.clubReads) db.clubReads = {};
+            const now = Date.now(), DAY = 86400000;
+            for (const teacher of teachers) {
+              const assigned = [...new Set([...(getTeacherGroups(teacher) || []), ...groups])];
+              setTeacherGroups(teacher, assigned);
+            }
+            const catalogs = [
+              [
+                ['Академический английский', 'english', 'Практика'], ['Математика и статистика', 'math', 'Лекция'],
+                ['Основы программирования', 'python', 'Лабораторная'], ['Базы данных', 'databases', 'Практика'],
+                ['История Казахстана', 'politology', 'Лекция'],
+              ],
+              [
+                ['Академический английский', 'english', 'Практика'], ['Биохимия', 'biochem', 'Лекция'],
+                ['Микробиология', 'microbio', 'Лабораторная'], ['Биология клетки', 'other', 'Практика'],
+                ['Генетика', 'genetics', 'Лекция'],
+              ],
+            ];
+            const slots = [['08:30','09:50'],['10:00','11:20'],['11:30','12:50'],['13:00','14:20'],['14:30','15:50']];
+            const courseRows = [];
+            groups.forEach((group, gi) => catalogs[gi].forEach(([name, discipline, type], i) => {
+              const teacher = teachers[(i + gi) % teachers.length];
+              const courseKey = `${marker}:${group}:${discipline}`;
+              let subject = db.subjects.find(row => row.demoCourseKey === courseKey);
+              if (!subject) {
+                subject = { id:nid('sub'), name, teacherId:teacher.id, discipline, demoCourseKey:courseKey, syntheticTestCourse:true };
+                db.subjects.push(subject);
+              }
+              if (!db.schedule.some(row => row.demoCourseKey === courseKey)) {
+                db.schedule.push({ id:nid('sc'), subjectId:subject.id, teacherId:teacher.id, type, group,
+                  day:(i + gi) % 5, start:slots[i][0], end:slots[i][1], room:`Тестовый корпус ${gi + 1}, ауд. ${201 + i}`, demoCourseKey:courseKey });
+              }
+              courseRows.push({ subject, teacher, group, student:students[gi], discipline });
+            }));
+            for (const { subject, teacher, group, student, discipline } of courseRows) {
+              const gradeKey = `${marker}:${student.id}:${subject.id}:grade`;
+              if (!db.grades.some(row => row.demoKey === gradeKey)) {
+                const score = 76 + ((student.id.length + subject.id.length * 3) % 23);
+                db.grades.push({ id:nid('gr'), studentId:student.id, subjectId:subject.id, teacherId:teacher.id,
+                  score, date:new Date(now - (8 + (score % 6) * 5) * DAY).toISOString().slice(0,10), demoKey:gradeKey });
+              }
+              const channel = 's:' + subject.id;
+              const materials = [
+                ['lecture', 'Лекция 1 — конспект.txt', `Ключевые понятия курса «${subject.name}». Демонстрационный конспект для проверки загрузки материалов.`],
+                ['lecture', 'Лекция 2 — примеры.txt', `Примеры и вопросы для повторения по курсу «${subject.name}». Учебный тестовый файл.`],
+                ['practice', 'Практика 1 — задания.txt', `Практические задания по теме курса «${subject.name}». Данные тестовые.`],
+                ['practice', 'Практика 2 — самостоятельная.txt', `Самостоятельная работа по курсу «${subject.name}». Демонстрационный материал.`],
+              ];
+              materials.forEach(([kind, filename, text], index) => {
+                const key = `${marker}:${subject.id}:material:${index + 1}`;
+                if (db.chat.materials.some(row => row.demoKey === key)) return;
+                const content = Buffer.from(`KU Portal — ${filename}\nПредмет: ${subject.name}\n\n${text}\n`, 'utf8');
+                const fileId = crypto.createHash('sha256').update(key).digest('hex').slice(0,24);
+                const filePath = path.join(DATA, 'uploads', fileId);
+                fs.mkdirSync(path.dirname(filePath), { recursive:true, mode:0o700 });
+                if (fs.existsSync(filePath) && !fs.readFileSync(filePath).equals(content)) throw new Error('Конфликт файла тестового материала');
+                if (!fs.existsSync(filePath)) fs.writeFileSync(filePath, content, { flag:'wx', mode:0o600 });
+                const file = { id:fileId, name:filename, size:content.length, owner:teacher.id, at:now, demoKey:key };
+                db.files.push(file);
+                db.chat.materials.push({ id:nid('mat'), ch:channel, teacherId:teacher.id, kind, title:filename.replace(/\.txt$/,''),
+                  text, file:{ id:fileId, name:filename, size:content.length }, at:now - (4 - index) * DAY, pinned:false, demoKey:key });
+              });
+              const taskKey = `${marker}:${subject.id}:task`;
+              if (!db.chat.tasks.some(row => row.demoKey === taskKey)) db.chat.tasks.push({ id:nid('tsk'), ch:channel, teacherId:teacher.id,
+                title:`Практическая работа: ${subject.name}`, text:'Тестовое задание. Ответы не влияют на официальные оценки.',
+                due:new Date(now + 14 * DAY).toISOString().slice(0,10), file:null, at:now - 2 * DAY, demoKey:taskKey });
+              const discussion = [
+                [teacher.id, `Добрый день! Материалы по предмету «${subject.name}» опубликованы.`],
+                [student.id, 'Спасибо, материалы вижу. Начну с конспекта лекции.'],
+                [teacher.id, 'К практическому занятию выполните задания из приложенного файла.'],
+                [student.id, 'Понял(а), подготовлю решения к следующей паре.'],
+              ];
+              discussion.forEach(([from, text], index) => {
+                const key = `${marker}:${subject.id}:message:${index + 1}`;
+                if (!db.chat.msgs.some(row => row.demoKey === key)) db.chat.msgs.push({ id:nid('msg'), ch:channel, from, text, file:null, at:now - (4 - index) * DAY, demoKey:key });
+              });
+              const dm = 'd:' + [student.id, teacher.id].sort().join(':');
+              const direct = [[student.id,'Здравствуйте! Подскажите, пожалуйста, по заданию курса.'],[teacher.id,'Здравствуйте! Откройте инструкцию к практической работе и подготовьте вопросы.'],[student.id,'Спасибо, разберу материалы перед занятием.']];
+              direct.forEach(([from, text], index) => {
+                const key = `${marker}:${student.id}:${teacher.id}:${subject.id}:dm:${index + 1}`;
+                if (!db.chat.msgs.some(row => row.demoKey === key)) db.chat.msgs.push({ id:nid('msg'), ch:dm, from, text, file:null, at:now - (3 - index) * DAY, demoKey:key });
+              });
+            }
+            const clubId = 'test-student-activity';
+            let club = db.clubs.find(row => row.id === clubId);
+            if (!club) {
+              club = { id:clubId, name:'Тестовая группа KU', icon:'msg', desc:'Отдельный клуб для проверки тестовых аккаунтов и переписок.',
+                weekly:{ day:2, time:'16:00', place:'Онлайн', title:'Тестовая встреча', hours:1 }, members:[], since:{}, requests:{}, events:[], posts:[], chat:[] };
+              db.clubs.push(club);
+            }
+            club.members = [...new Set([...(club.members || []), ...students.map(user => user.id), ...teachers.map(user => user.id)])];
+            club.since = club.since || {};
+            for (const user of [...students, ...teachers]) club.since[user.id] = club.since[user.id] || now - 20 * DAY;
+            club.posts = club.posts || []; club.chat = club.chat || []; club.events = club.events || [];
+            const posts = ['Добро пожаловать в тестовую группу KU!','Обсудим расписание и материалы на этой неделе.','Напомню: тестовые задания доступны в предметных чатах.','Если заметили проблему в портале, напишите сюда.'];
+            const chats = ['Всем привет! Проверяю тестовый клуб.','Привет! Вижу расписание и предметы.','Материалы к практике уже открываются.','Отлично, продолжаем проверку портала.'];
+            posts.forEach((text,index) => { const key=`${marker}:club:post:${index+1}`; if (!club.posts.some(row=>row.demoKey===key)) club.posts.push({id:nid('cp'),by:[...students,...teachers][index%4].id,text,at:now-(4-index)*DAY,demoKey:key}); });
+            chats.forEach((text,index) => { const key=`${marker}:club:chat:${index+1}`; if (!club.chat.some(row=>row.demoKey===key)) club.chat.push({id:nid('cm'),from:[...students,...teachers][index%4].id,text,at:now-(4-index)*DAY,demoKey:key}); });
+            club.events = club.events.filter(row => !String(row.demoKey || '').startsWith(marker + ':club:event:'));
+            for (let i=0;i<3;i++) club.events.push({ id:nid('ev'), title:['Знакомство тестовой группы','Обсуждение учебных материалов','Проверка работы клуба'][i],
+              text:'Учебное тестовое событие клуба.', date:new Date(now-(14-i*5)*DAY).toISOString().slice(0,10), time:'16:00', endTime:'17:00', place:'Онлайн',
+              limit:0,hours:1,people:students.map(user=>user.id),absent:[],by:teachers[i%2].id,at:now-(14-i*5)*DAY,demoKey:`${marker}:club:event:${i+1}` });
+            db[marker] = { batchId:task.batchId, at:new Date().toISOString(), students:students.map(user=>user.login), teachers:teachers.map(user=>user.login),
+              groups, courses:courseRows.length };
+            saveDB();
+            if (typeof seedTestExams === 'function') seedTestExams();
+          } catch (error) {
+            for (const key of Object.keys(db)) delete db[key];
+            Object.assign(db, original);
+            throw error;
+          }
+          writeProvisionResult(DATA, task.batchId, { batchId:task.batchId, seededStudents:2, seededTeachers:2,
+            groups:groups.length, courses:10, materials:40, club:'test-student-activity', backup:path.basename(backupFile), completedAt:new Date().toISOString() });
+          fs.rmSync(file, { force:true });
+          continue;
+        }
         const user = getDB().users.find(x => x.id === task.userId);
         if (task.action === 'reset-password' && user && !user.demo && task.salt && task.passHash && task.passAlgo === 'scrypt') {
           applyNewPassword(user, task, { reset2fa: task.reset2fa === true, dropUserSessions });
@@ -350,7 +503,7 @@ function createAdmin(ctx) {
         } else { console.error('[admin] поручение пропущено (неизвестный пользователь или неверные данные):', name); keep(file); continue; }
       } catch (error) {
         console.error('[admin] поручение не применено:', name, error.message);
-        if (task?.action === 'import-test-accounts' && BATCH_ID_RE.test(task.batchId || '')) {
+        if (['import-test-accounts', 'seed-test-academic-data'].includes(task?.action) && BATCH_ID_RE.test(task.batchId || '')) {
           try {
             const resultDir = path.join(DATA, 'portal-provision-results');
             fs.mkdirSync(resultDir, { recursive:true, mode:0o700 });
@@ -369,4 +522,4 @@ function createAdmin(ctx) {
   return { handle, applyProvision };
 }
 
-module.exports = { createAdmin, stageBundledRotations, PROVISION_DIR, tempPassword, removeUploads, TEMP_PASSWORD_MS, validTestAccountImport };
+module.exports = { createAdmin, stageBundledRotations, PROVISION_DIR, tempPassword, removeUploads, TEMP_PASSWORD_MS, validTestAccountImport, validTestAcademicSeed };
