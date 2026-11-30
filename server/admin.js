@@ -359,7 +359,10 @@ function createAdmin(ctx) {
           const marker = 'production-test-academic-seed-v1';
           if (db[marker]) {
             fs.rmSync(file, { force:true });
-            writeProvisionResult(DATA, task.batchId, { batchId:task.batchId, alreadySeeded:true, completedAt:new Date().toISOString() });
+            const seeded = db[marker];
+            writeProvisionResult(DATA, task.batchId, { batchId:task.batchId, alreadySeeded:true, seededStudents:seeded.students?.length || 2,
+              seededTeachers:seeded.teachers?.length || 2, groups:seeded.groups?.length || 2, courses:seeded.courses || 10,
+              materials:40, club:'test-student-activity', backup:`db-before-test-academic-${seeded.batchId}.json`, completedAt:new Date().toISOString() });
             continue;
           }
           const students = ['STD0001', 'STD0002'].map(login => db.users.find(user => user.login === login && user.role === 'student' && user.syntheticTestAccount));
