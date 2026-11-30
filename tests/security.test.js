@@ -17,7 +17,7 @@ const { createConcurrencyLimiter } = require('../server/security');
 const { createExamSync } = require('../exam-sync/handler');
 const { collections } = require('../exam-sync/model');
 const { createResults } = require('../server/results');
-const { createAdmin, stageBundledRotations, validTestAccountImport } = require('../server/admin');
+const { createAdmin, stageBundledRotations, validTestAccountImport, validTestAcademicSeed } = require('../server/admin');
 
 const tmpDir = () => fs.mkdtempSync(path.join(os.tmpdir(), 'ku-test-'));
 const legacyHash = (pw, salt) => crypto.createHash('sha256').update(salt + pw).digest('hex');
@@ -343,6 +343,72 @@ test('production test-account import snapshots first, isolates groups, grants ac
       assert.ok(fs.existsSync(path.join(conflictDir, 'portal-provision-results', task.batchId + '.failed')));
     } finally { fs.rmSync(conflictDir, { recursive:true, force:true }); }
   } finally { fs.rmSync(dir, { recursive:true, force:true }); }
+});
+
+test('production academic seed adds linked schedules, grades, course materials, club activity, and exam seed only for first test accounts', () => {
+  const dir = tmpDir(), queue = path.join(dir, 'portal-provision');
+  const db = { users:[
+    {id:'std_1',login:'STD0001',role:'student',group:'ТЕСТ-ИСУ-26-1-а',syntheticTestAccount:true},
+    {id:'std_2',login:'STD0002',role:'student',group:'ТЕСТ-ИСУ-26-1-б',syntheticTestAccount:true},
+    {id:'tch_1',login:'TCH0001',role:'teacher',syntheticTestAccount:true},
+    {id:'tch_2',login:'TCH0002',role:'teacher',syntheticTestAccount:true},
+  ], subjects:[], schedule:[], grades:[], seq:{}, clubs:[], files:[] };
+  const groupMap = new Map([['tch_1',['ТЕСТ-ИСУ-26-1-а','ТЕСТ-ИСУ-26-1-б']],['tch_2',['ТЕСТ-ИСУ-26-1-а','ТЕСТ-ИСУ-26-1-б']]]);
+  const ids = {};
+  let saves = 0, exams = 0;
+  const task = { action:'seed-test-academic-data', batchId:crypto.randomUUID() };
+  assert.equal(validTestAcademicSeed(task), true);
+  const admin = createAdmin({ getDB:()=>db, saveDB:()=>saves++, nid:kind=>`${kind}_${ids[kind]=(ids[kind]||0)+1}`,
+    ok:()=>{}, bad:()=>{}, sec:{}, audit:()=>{}, passError:async()=>null, reqToken:()=>'', dropUserSessions:()=>{}, isOnline:()=>false, DATA:dir,
+    getTeacherGroups:user=>groupMap.get(user.id)||[], setTeacherGroups:(user,groups)=>groupMap.set(user.id,groups), seedTestExams:()=>exams++ });
+  try {
+    fs.mkdirSync(queue,{recursive:true,mode:0o700});
+    writeStoreJson(path.join(queue,task.batchId+'.json'),task);
+    admin.applyProvision();
+    assert.equal(db.schedule.length,10);
+    assert.equal(db.subjects.length,10);
+    assert.equal(db.grades.length,10);
+    assert.equal(db.chat.materials.length,40);
+    assert.equal(db.chat.tasks.length,10);
+    assert.equal(db.chat.msgs.filter(row=>row.ch.startsWith('s:')).length,40);
+    assert.equal(db.chat.msgs.filter(row=>row.ch.startsWith('d:')).length,30);
+    assert.equal(db.clubs[0].members.length,4);
+    assert.equal(db.clubs[0].posts.length,4);
+    assert.equal(db.clubs[0].chat.length,4);
+    assert.equal(db.clubs[0].events.length,3);
+    assert.equal(saves,1);
+    assert.equal(exams,1);
+    assert.ok(fs.existsSync(path.join(dir,'backups',`db-before-test-academic-${task.batchId}.json`)));
+    const result = JSON.parse(fs.readFileSync(path.join(dir,'portal-provision-results',task.batchId+'.json'),'utf8'));
+    assert.equal(result.seededStudents,2);
+    assert.equal(result.courses,10);
+    assert.equal(result.materials,40);
+    assert.equal(fs.readdirSync(path.join(dir,'uploads')).length,40);
+    assert.equal(db.schedule.some(row=>!row.group.startsWith('ТЕСТ-')),false);
+  } finally { fs.rmSync(dir,{recursive:true,force:true}); }
+});
+
+test('production exam seed creates planned rooms only for the first synthetic test accounts and isolated groups', () => {
+  const dir = tmpDir(), dataFile = path.join(dir,'exam-sync.json');
+  const courses = [1,2,3,4,5].map((number)=>({id:`sub_${number}`,name:`Предмет ${number}`,teacherId:'tch_1',groups:['ТЕСТ-ИСУ-26-1-а']}));
+  const accounts = [
+    {id:'std_1',login:'STD0001',role:'student',syntheticTestAccount:true,group:'ТЕСТ-ИСУ-26-1-а',courses},
+    {id:'std_2',login:'STD0002',role:'student',syntheticTestAccount:true,group:'ТЕСТ-ИСУ-26-1-б',courses:courses.map(course=>({...course,groups:['ТЕСТ-ИСУ-26-1-б']}))},
+    {id:'tch_1',login:'TCH0001',role:'teacher',syntheticTestAccount:true,courses:[]},
+    {id:'real_student',login:'REAL001',role:'student',syntheticTestAccount:false,group:'ИСУ-26-1-а',courses:[{...courses[0],groups:['ИСУ-26-1-а']} ]},
+  ];
+  const exam = createExamSync({dataFile,demo:false,getPortalAccounts:()=>accounts});
+  try {
+    exam.seedPortalTestExams();
+    const saved=JSON.parse(fs.readFileSync(dataFile,'utf8'));
+    const rooms=saved.db.rooms.map(([,room])=>room);
+    const tests=saved.db.tests.map(([,test])=>test);
+    assert.equal(rooms.length,10);
+    assert.equal(tests.length,10);
+    assert.ok(rooms.every(room=>room.groups.length===1 && room.groups[0].startsWith('ТЕСТ-')));
+    assert.ok(rooms.every(room=>room.demoKey.startsWith('demo-course-exam-v1:')));
+    assert.ok(tests.every(test=>test.ownerId==='tch_1' && test.questions.length===3));
+  } finally { fs.rmSync(dir,{recursive:true,force:true}); }
 });
 
 test('store returns empty db when there is no file yet', () => {

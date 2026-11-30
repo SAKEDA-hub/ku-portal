@@ -172,7 +172,8 @@ const canonicalGroup = value => {
   };
   const nextDb = () => Object.fromEntries(collections.map(c => [c, new Map(db[c])]));
   function seedDemoCourseExams(next, accounts) {
-    if (!demo) return;
+    const syntheticProduction = !demo && accounts.some(account => account?.syntheticTestAccount && /^STD000[12]$/.test(account.login || ''));
+    if (!demo && !syntheticProduction) return;
     const teachers = new Map(accounts.filter(a => a?.role === 'teacher').map(a => [a.id, a]));
     const questionBanks = {
       english: [['Choose the correct past form: “She ___ to class yesterday.”', ['went', 'goes', 'go', 'going'], 0],
@@ -200,9 +201,11 @@ const canonicalGroup = value => {
         ['Which organelle is the main site of cellular respiration?', ['Mitochondrion', 'Chloroplast', 'Lysosome', 'Vacuole'], 0],
         ['Which molecule is the main hereditary material in most cells?', ['DNA', 'Starch', 'Cellulose', 'Triglyceride'], 0]],
     };
+    const syntheticTeacherIds = new Set(accounts.filter(account => account?.syntheticTestAccount && /^TCH000[12]$/.test(account.login || '')).map(account => account.id));
     const courses = new Map();
     for (const account of accounts) for (const course of account?.courses || []) {
       if (!course?.id || !course.name || !teachers.has(course.teacherId)) continue;
+      if (!demo && (!account.syntheticTestAccount || !syntheticTeacherIds.has(course.teacherId) || !(course.groups || []).length || (course.groups || []).some(group => !/^ТЕСТ-/.test(group)))) continue;
       for (const group of course.groups || []) {
         const key = `${course.id}:${group}`;
         if (!courses.has(key)) courses.set(key, { ...course, group });
@@ -228,6 +231,12 @@ const canonicalGroup = value => {
         ownerId: course.teacherId, groups: [course.group], test: { on: true, testIds: [testId], max: 3 },
         open: false, startAt: startsAt, endAt: startsAt + 2 * 3600_000, createdAt: now, demoKey: key });
     }
+  }
+  function seedPortalTestExams() {
+    const next = nextDb();
+    const before = next.rooms.size + next.tests.size;
+    seedDemoCourseExams(next, getPortalAccounts());
+    if (next.rooms.size + next.tests.size !== before) persist(next);
   }
   const json = (res, value, status = 200) => {
     res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
@@ -383,6 +392,7 @@ const canonicalGroup = value => {
     if (!groups.length) return true;
     return groups.some(group => canonicalGroup(group) === canonicalGroup(user?.group));
   }).map(room => ({ id: room.id, title: room.title }));
+  handle.seedPortalTestExams = seedPortalTestExams;
   return handle;
 }
 

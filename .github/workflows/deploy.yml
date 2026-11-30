@@ -22,6 +22,11 @@ on:
         required: false
         type: boolean
         default: false
+      seed_test_activity:
+        description: Add isolated schedules, grades, course materials, messages, club activity, and exams for STD0001/2 and TCH0001/2
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -147,6 +152,77 @@ jobs:
             sleep 5
           done
           echo "::error::Timed out waiting for the production app to apply the test-account import. The queued file remains on the server."
+          exit 1
+
+      - name: Seed academic activity for the first two test students and teachers
+        if: ${{ inputs.seed_test_activity }}
+        env:
+          TASK_FILE: ${{ runner.temp }}/test-academic-seed.json
+          RESPONSE_FILE: ${{ runner.temp }}/test-academic-response.json
+          LOGIN_FILE: ${{ runner.temp }}/test-academic-logins.json
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y -qq sshpass > /dev/null
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          HOST="ssh-${ACCOUNT}.alwaysdata.net"
+          remote() { sshpass -e ssh -o StrictHostKeyChecking=yes -o ConnectTimeout=20 "${ACCOUNT}@${HOST}" "$@"; }
+          umask 077
+          trap 'rm -f "$TASK_FILE" "$RESPONSE_FILE" "$LOGIN_FILE"' EXIT
+          node scripts/create-test-academic-seed.js > "$TASK_FILE"
+          BATCH_ID=$(jq -r '.batchId' "$TASK_FILE")
+          remote 'mkdir -p ~/ku-portal/data/portal-provision ~/ku-portal/data/portal-provision-results && chmod 700 ~/ku-portal/data/portal-provision ~/ku-portal/data/portal-provision-results'
+          cat "$TASK_FILE" | remote "umask 077; cat > ~/ku-portal/data/portal-provision/${BATCH_ID}.json.tmp && mv ~/ku-portal/data/portal-provision/${BATCH_ID}.json.tmp ~/ku-portal/data/portal-provision/${BATCH_ID}.json"
+          rm -f "$TASK_FILE"
+          for attempt in $(seq 1 36); do
+            result=$(remote "cat ~/ku-portal/data/portal-provision-results/${BATCH_ID}.json 2>/dev/null || true")
+            if [ -n "$result" ]; then
+              printf '%s' "$result" > "$RESPONSE_FILE"
+              [ "$(jq -r '.seededStudents' "$RESPONSE_FILE")" = 2 ]
+              [ "$(jq -r '.seededTeachers' "$RESPONSE_FILE")" = 2 ]
+              [ "$(jq -r '.courses' "$RESPONSE_FILE")" = 10 ]
+              echo "Academic data seeded for STD0001/2 and TCH0001/2; private snapshot: $(jq -r '.backup' "$RESPONSE_FILE")"
+              node -e 'process.stdout.write(JSON.stringify(["STD0001","STD0002","TCH0001","TCH0002"].map(login => ({identifier:login,password:`KuTest-${login}-only-2026`}))))' > "$LOGIN_FILE"
+              for login in STD0001 STD0002 TCH0001 TCH0002; do
+                # Credentials are obtained from a runner-only temporary file and never printed.
+                password=$(jq -r ".[] | select(.identifier == \"$login\") | .password" "$LOGIN_FILE")
+                printf '{"identifier":"%s","password":"%s"}' "$login" "$password" | curl -fsS --max-time 20 -H 'Content-Type: application/json' --data-binary @- "https://${ACCOUNT}.alwaysdata.net/api/auth/login" -o "$RESPONSE_FILE"
+                token=$(jq -r '.token // empty' "$RESPONSE_FILE")
+                [ -n "$token" ] || { echo "::error::${login} production login failed"; exit 1; }
+                if [[ "$login" == STD* ]]; then
+                  curl -fsS --max-time 20 -H "Authorization: Bearer $token" "https://${ACCOUNT}.alwaysdata.net/api/schedule" -o "$RESPONSE_FILE"
+                  [ "$(jq '.items | length' "$RESPONSE_FILE")" = 5 ]
+                  curl -fsS --max-time 20 -H "Authorization: Bearer $token" "https://${ACCOUNT}.alwaysdata.net/api/grades" -o "$RESPONSE_FILE"
+                  [ "$(jq '.items | length' "$RESPONSE_FILE")" = 5 ]
+                  curl -fsS --max-time 20 -H "Authorization: Bearer $token" "https://${ACCOUNT}.alwaysdata.net/api/message/list" -o "$RESPONSE_FILE"
+                  [ "$(jq '.spaces | length' "$RESPONSE_FILE")" = 5 ]
+                  curl -fsS --max-time 20 -H "Authorization: Bearer $token" "https://${ACCOUNT}.alwaysdata.net/api/clubs" -o "$RESPONSE_FILE"
+                  [ "$(jq '[.items[] | select(.id == "test-student-activity" and .joined)] | length' "$RESPONSE_FILE")" = 1 ]
+                  curl -fsS --max-time 20 -H "Authorization: Bearer $token" -X POST -H 'Content-Type: application/json' --data '{}' "https://${ACCOUNT}.alwaysdata.net/api/exam/handoff" -o "$RESPONSE_FILE"
+                  exam_code=$(jq -r '.code // empty' "$RESPONSE_FILE")
+                  [ -n "$exam_code" ] || { echo '::error::Exam handoff failed'; exit 1; }
+                  printf '{"code":"%s"}' "$exam_code" | curl -fsS --max-time 20 -H 'Content-Type: application/json' --data-binary @- "https://${ACCOUNT}.alwaysdata.net/exam-sync/api/portal/redeem" -o "$RESPONSE_FILE"
+                  exam_token=$(jq -r '.token // empty' "$RESPONSE_FILE")
+                  [ -n "$exam_token" ] || { echo '::error::Exam login failed'; exit 1; }
+                  curl -fsS --max-time 20 -H "Authorization: Bearer $exam_token" "https://${ACCOUNT}.alwaysdata.net/exam-sync/api/state" -o "$RESPONSE_FILE"
+                  [ "$(jq '[.db.rooms[] | select(.demoKey | startswith("demo-course-exam-v1:"))] | length' "$RESPONSE_FILE")" = 5 ]
+                  exam_token=
+                  exam_code=
+                else
+                  curl -fsS --max-time 20 -H "Authorization: Bearer $token" "https://${ACCOUNT}.alwaysdata.net/api/teacher/subjects" -o "$RESPONSE_FILE"
+                  [ "$(jq '.items | length' "$RESPONSE_FILE")" -ge 5 ]
+                fi
+                curl -fsS --max-time 20 -X POST -H "Authorization: Bearer $token" "https://${ACCOUNT}.alwaysdata.net/api/auth/logout" -o /dev/null
+                unset token password
+              done
+              echo 'Live checks passed: both students have five courses, grades, Messenger spaces, club membership, and five planned exams; both teachers have courses; all four logins succeeded.'
+              exit 0
+            fi
+            failure=$(remote "cat ~/ku-portal/data/portal-provision-results/${BATCH_ID}.failed 2>/dev/null || true")
+            if [ -n "$failure" ]; then echo "::error::Academic seed failed: $(jq -r '.error' <<<"$failure")"; exit 1; fi
+            sleep 5
+          done
+          echo '::error::Timed out waiting for production to apply academic test data.'
           exit 1
 
       - name: Health check
