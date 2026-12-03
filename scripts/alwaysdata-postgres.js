@@ -123,6 +123,20 @@ async function configureAndRestart() {
   }
   const currentSite = await site();
   const environment = parseEnvironment(currentSite.environment);
+  const legacyMysqlUser = environment.get('KU_MYSQL_USER');
+  if (legacyMysqlUser) {
+    const users = records(await request('/database/user/'));
+    const legacyUser = users.find(item => item.name === legacyMysqlUser && String(item.type || '').toLowerCase() === 'mysql');
+    if (legacyUser?.id) {
+      await request(`/database/user/${encodeURIComponent(legacyUser.id)}/`, {
+        method: 'PATCH', body: { password: crypto.randomBytes(32).toString('base64url') },
+      });
+      process.stdout.write('Rotated the obsolete MySQL application credential.\n');
+    }
+  }
+  for (const key of [...environment.keys()]) {
+    if (key === 'KU_DB_DRIVER' || key === 'KU_DATA_ENCRYPTION_KEY' || key.startsWith('KU_MYSQL_')) environment.delete(key);
+  }
   for (const [key, value] of Object.entries({
     NODE_ENV: 'production',
     DEMO: '0',
