@@ -123,7 +123,7 @@ async function configureAndRestart() {
   }
   const currentSite = await site();
   const environment = parseEnvironment(currentSite.environment);
-  Object.assign(environment, {
+  for (const [key, value] of Object.entries({
     NODE_ENV: 'production',
     DEMO: '0',
     KU_PORTAL_DRIVER: 'postgres',
@@ -135,7 +135,7 @@ async function configureAndRestart() {
     KU_PG_POOL_MAX: '5',
     KU_DATA_DIR: dataDir,
     KU_FILE_STORAGE_DIR: filesDir,
-  });
+  })) environment.set(key, value);
   await request(`/site/${encodeURIComponent(siteId)}/`, {
     method: 'PATCH', body: { environment: [...environment].map(([key, value]) => `${key}=${value}`).join(' ') },
   });
