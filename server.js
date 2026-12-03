@@ -369,6 +369,9 @@ function serveStatic(req, res, url) {
     if (e) { res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }); res.end('404'); return; }
     const mime = MIME[path.extname(file).toLowerCase()] || 'application/octet-stream';
     if (mime.startsWith('text/html')) res.setHeader('Content-Security-Policy', sec.htmlPolicy(buf));
+    if (root === MESSAGE_DIR && mime.startsWith('text/html')) {
+      res.setHeader('Permissions-Policy', 'camera=(self), microphone=(self), display-capture=(self), fullscreen=(self), geolocation=(), payment=()');
+    }
     const noCache = /\.(html|js|css)$/i.test(file) ? { 'Cache-Control': 'no-cache' }
       : /\.woff2$/i.test(file) ? { 'Cache-Control': 'public, max-age=31536000, immutable' } : {};
     sendStatic(req, res, file, buf, Object.assign({ 'Content-Type': mime }, noCache));

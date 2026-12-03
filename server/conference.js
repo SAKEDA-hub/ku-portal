@@ -1,0 +1,535 @@
+'use strict';
+/*
+ * KU Message — видео- и аудиоконференции (/api/message/conf/*).
+ * Преподаватель создаёт конференцию (аудиолекция, практика или видеоконференция) по своему предмету;
+ * подключаются только преподаватель предмета и студенты закреплённых за предметом групп.
+ * Включает WebRTC-сигналинг (offer/answer/ice), управление микрофоном, необязательной камерой,
+ * демонстрацией экрана (преподаватель всегда + выдача/отзыв прав студентам), «поднять руку» и чат эфира.
+ */
+const crypto = require('node:crypto');
+
+const MODES = new Set(['audio_lecture', 'practice', 'video']);
+const SIGNAL_TYPES = new Set(['offer', 'answer', 'ice']);
+const REACTIONS = new Set(['👍', '👏', '❤️', '🔥', '❓']);
+const MAX_TITLE = 140;
+const MAX_CHAT = 800;
+const MAX_CHAT_HISTORY = 120;
+const MAX_CONF_HISTORY = 40;
+const MAX_SIGNAL_BYTES = 64 * 1024;
+const STALE_PEER_MS = 45_000;
+
+const ICE_SERVERS = [
+  { urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] }
+];
+
+const clip = (s, n) => String(s == null ? '' : s).trim().slice(0, n);
+
+function createConferences(ctx) {
+  const { ok, bad, access, spacesOf, notifySubject, subjName, teacherFio, getDB } = ctx;
+
+  // Активные конференции в памяти: id -> room object
+  const live = new Map();
+  // Завершённые конференции текущей сессии сервера (история)
+  const history = [];
+  // SSE-клиенты: Set<{ res, confId, userId, role }>
+  const streams = new Set();
+
+  function sendSse(res, event, data) {
+    try {
+      res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    } catch {}
+  }
+
+  function broadcast(confId, event, data, filterFn = null) {
+    for (const c of streams) {
+      if (c.confId !== confId) continue;
+      if (filterFn && !filterFn(c)) continue;
+      sendSse(c.res, event, data);
+    }
+  }
+
+  function peerPublic(p) {
+    return {
+      userId: p.userId,
+      fio: p.fio,
+      role: p.role,
+      group: p.group || '',
+      micOn: Boolean(p.micOn),
+      camOn: Boolean(p.camOn),
+      screenOn: Boolean(p.screenOn),
+      handRaised: Boolean(p.handRaised),
+      joinedAt: p.joinedAt
+    };
+  }
+
+  function roomSummary(r, viewer) {
+    const participants = [...r.peers.values()].map(peerPublic);
+    const isHost = Boolean(viewer && viewer.id === r.teacherId);
+    const canShareScreen = Boolean(
+      isHost ||
+      r.allowStudentScreen ||
+      (viewer && r.screenAllowedIds.has(viewer.id))
+    );
+    return {
+      id: r.id,
+      ch: r.ch,
+      subjectId: r.subjectId,
+      subjectTitle: r.subjectTitle,
+      groups: r.groups,
+      teacherId: r.teacherId,
+      teacherFio: r.teacherFio,
+      title: r.title,
+      mode: r.mode,
+      status: r.status,
+      allowStudentScreen: Boolean(r.allowStudentScreen),
+      screenAllowedIds: [...r.screenAllowedIds],
+      canShareScreen,
+      isHost,
+      createdAt: r.createdAt,
+      endedAt: r.endedAt || 0,
+      participantCount: participants.length,
+      peakParticipants: r.peakParticipants || participants.length,
+      participants,
+      screenSharerId: participants.find(p => p.screenOn)?.userId || ''
+    };
+  }
+
+  function roomFull(r, viewer) {
+    return {
+      ...roomSummary(r, viewer),
+      messages: r.messages.slice(-MAX_CHAT_HISTORY),
+      iceServers: ICE_SERVERS
+    };
+  }
+
+  function canAccessRoom(u, r) {
+    if (!u || !r) return false;
+    if (u.id === r.teacherId) return true;
+    const a = access(u, r.ch);
+    return Boolean(a && a.ok);
+  }
+
+  function canUserShareScreen(r, userId) {
+    if (!r || !userId) return false;
+    if (userId === r.teacherId) return true;
+    return Boolean(r.allowStudentScreen || r.screenAllowedIds.has(userId));
+  }
+
+  function removePeer(r, userId, reason = 'left') {
+    if (!r || !r.peers.has(userId)) return false;
+    r.peers.delete(userId);
+    for (const c of streams) {
+      if (c.confId === r.id && c.userId === userId) {
+        try { c.res.end(); } catch {}
+        streams.delete(c);
+      }
+    }
+    broadcast(r.id, 'peer_left', { confId: r.id, userId, reason, participantCount: r.peers.size });
+    return true;
+  }
+
+  function finishRoom(r, reason = 'host_ended') {
+    if (!r || r.status !== 'live') return r;
+    r.status = 'ended';
+    r.endedAt = Date.now();
+    const summary = {
+      id: r.id,
+      ch: r.ch,
+      subjectId: r.subjectId,
+      subjectTitle: r.subjectTitle,
+      groups: r.groups,
+      teacherId: r.teacherId,
+      teacherFio: r.teacherFio,
+      title: r.title,
+      mode: r.mode,
+      status: 'ended',
+      createdAt: r.createdAt,
+      endedAt: r.endedAt,
+      peakParticipants: r.peakParticipants || 0
+    };
+    broadcast(r.id, 'conf_ended', { confId: r.id, endedAt: r.endedAt, reason });
+    for (const c of [...streams]) {
+      if (c.confId === r.id) {
+        try { c.res.end(); } catch {}
+        streams.delete(c);
+      }
+    }
+    r.peers.clear();
+    live.delete(r.id);
+    history.unshift(summary);
+    if (history.length > MAX_CONF_HISTORY) history.length = MAX_CONF_HISTORY;
+    return summary;
+  }
+
+  // Пинг SSE и очистка «подвисших» участников без активного потока
+  const timer = setInterval(() => {
+    const now = Date.now();
+    for (const c of [...streams]) {
+      try {
+        c.res.write(': ping\n\n');
+        const r = live.get(c.confId);
+        const p = r && r.peers.get(c.userId);
+        if (p) p.lastSeen = now;
+      } catch {
+        streams.delete(c);
+      }
+    }
+    for (const r of live.values()) {
+      for (const [uid, p] of [...r.peers.entries()]) {
+        const hasStream = [...streams].some(c => c.confId === r.id && c.userId === uid);
+        if (!hasStream && now - (p.lastSeen || 0) > STALE_PEER_MS) {
+          removePeer(r, uid, 'timeout');
+        }
+      }
+    }
+  }, 15_000);
+  timer.unref();
+
+  async function handle(p, req, res, u, body, url) {
+    if (!p.startsWith('/api/message/conf')) return false;
+    if (u.role === 'staff') return bad(res, 403, 'Конференции доступны преподавателям и студентам');
+
+    // --- Список активных и завершённых конференций ---
+    if (p === '/api/message/conf/list' && req.method === 'GET') {
+      const mySpaces = spacesOf(u);
+      const allowedCh = new Set(mySpaces.map(s => s.id));
+      const activeList = [...live.values()]
+        .filter(r => r.teacherId === u.id || allowedCh.has(r.ch))
+        .sort((a, b) => b.createdAt - a.createdAt)
+        .map(r => roomSummary(r, u));
+      const historyList = history
+        .filter(r => r.teacherId === u.id || allowedCh.has(r.ch))
+        .slice(0, 20);
+      return ok(res, { active: activeList, history: historyList });
+    }
+
+    // --- Создание конференции (только преподаватель своего предмета) ---
+    if (p === '/api/message/conf/create' && req.method === 'POST') {
+      if (u.role !== 'teacher') return bad(res, 403, 'Создавать конференции может только преподаватель');
+      const ch = String(body.ch || '').trim();
+      const a = access(u, ch);
+      if (!a.ok || !a.manage || a.kind !== 'space') {
+        return bad(res, 403, 'Выберите свой предмет для создания конференции');
+      }
+      const mode = MODES.has(body.mode) ? body.mode : 'audio_lecture';
+      const defaultTitle = mode === 'audio_lecture'
+        ? `Аудиолекция: ${subjName(a.subject.id)}`
+        : mode === 'practice'
+          ? `Практика: ${subjName(a.subject.id)}`
+          : `Видеоконференция: ${subjName(a.subject.id)}`;
+      const title = clip(body.title, MAX_TITLE) || defaultTitle;
+      const space = spacesOf(u).find(s => s.id === ch);
+      const groups = space ? space.groups : [];
+      const id = 'conf-' + crypto.randomBytes(6).toString('hex');
+      const room = {
+        id,
+        ch,
+        subjectId: a.subject.id,
+        subjectTitle: subjName(a.subject.id),
+        groups,
+        teacherId: u.id,
+        teacherFio: teacherFio(u.id),
+        title,
+        mode,
+        status: 'live',
+        allowStudentScreen: Boolean(body.allowStudentScreen),
+        screenAllowedIds: new Set(),
+        createdAt: Date.now(),
+        endedAt: 0,
+        peakParticipants: 0,
+        peers: new Map(),
+        messages: []
+      };
+      live.set(id, room);
+      try {
+        notifySubject(a.subject, {
+          type: 'conf',
+          kind: mode,
+          title,
+          subj: room.subjectTitle,
+          from: u.fio,
+          confId: id
+        });
+      } catch {}
+      return ok(res, { room: roomFull(room, u) });
+    }
+
+    // --- Подключение к конференции ---
+    if (p === '/api/message/conf/join' && req.method === 'POST') {
+      const confId = String(body.confId || '').trim();
+      const r = live.get(confId);
+      if (!r || r.status !== 'live') return bad(res, 404, 'Конференция не найдена или уже завершена');
+      if (!canAccessRoom(u, r)) return bad(res, 403, 'Нет доступа к этой конференции');
+
+      const now = Date.now();
+      const isHost = u.id === r.teacherId;
+      const defaultMic = isHost ? true : (r.mode !== 'audio_lecture');
+      const micOn = typeof body.micOn === 'boolean' ? body.micOn : defaultMic;
+      const camOn = typeof body.camOn === 'boolean' ? body.camOn : false;
+      const existing = r.peers.get(u.id);
+      const peer = {
+        userId: u.id,
+        fio: u.fio,
+        role: u.role,
+        group: u.group || '',
+        micOn,
+        camOn,
+        screenOn: Boolean(existing && existing.screenOn && canUserShareScreen(r, u.id)),
+        handRaised: Boolean(existing && existing.handRaised),
+        joinedAt: existing ? existing.joinedAt : now,
+        lastSeen: now
+      };
+      r.peers.set(u.id, peer);
+      if (r.peers.size > r.peakParticipants) r.peakParticipants = r.peers.size;
+
+      broadcast(r.id, existing ? 'peer_state' : 'peer_joined', {
+        confId: r.id,
+        peer: peerPublic(peer),
+        participantCount: r.peers.size
+      }, c => c.userId !== u.id);
+
+      return ok(res, { room: roomFull(r, u), self: peerPublic(peer) });
+    }
+
+    // --- Выход из конференции ---
+    if (p === '/api/message/conf/leave' && req.method === 'POST') {
+      const confId = String(body.confId || '').trim();
+      const r = live.get(confId);
+      if (r) removePeer(r, u.id, 'left');
+      return ok(res, { ok: true });
+    }
+
+    // --- Обновление своего состояния (микрофон, камера, демонстрация экрана, поднятая рука) ---
+    if (p === '/api/message/conf/state' && req.method === 'POST') {
+      const confId = String(body.confId || '').trim();
+      const r = live.get(confId);
+      if (!r || r.status !== 'live') return bad(res, 404, 'Конференция не найдена или уже завершена');
+      const peer = r.peers.get(u.id);
+      if (!peer) return bad(res, 403, 'Вы не подключены к конференции');
+
+      if (typeof body.micOn === 'boolean') peer.micOn = body.micOn;
+      if (typeof body.camOn === 'boolean') peer.camOn = body.camOn;
+      if (typeof body.handRaised === 'boolean') peer.handRaised = body.handRaised;
+      if (typeof body.screenOn === 'boolean') {
+        if (body.screenOn && !canUserShareScreen(r, u.id)) {
+          return bad(res, 403, 'Демонстрация экрана для студентов сейчас отключена преподавателем');
+        }
+        // Если кто-то другой в этот момент демонстрирует экран и преподаватель запускает свой — приоритет преподавателю
+        if (body.screenOn) {
+          for (const other of r.peers.values()) {
+            if (other.userId !== u.id && other.screenOn) {
+              other.screenOn = false;
+              broadcast(r.id, 'force_stop_screen', { confId: r.id, by: u.fio }, c => c.userId === other.userId);
+              broadcast(r.id, 'peer_state', { confId: r.id, peer: peerPublic(other) });
+            }
+          }
+        }
+        peer.screenOn = body.screenOn;
+      }
+      peer.lastSeen = Date.now();
+      broadcast(r.id, 'peer_state', { confId: r.id, peer: peerPublic(peer) });
+      return ok(res, { self: peerPublic(peer) });
+    }
+
+    // --- Модерация конференции преподавателем (права экрана, выключение микрофонов) ---
+    if (p === '/api/message/conf/moderate' && req.method === 'POST') {
+      const confId = String(body.confId || '').trim();
+      const r = live.get(confId);
+      if (!r || r.status !== 'live') return bad(res, 404, 'Конференция не найдена или уже завершена');
+      if (u.id !== r.teacherId) return bad(res, 403, 'Управлять конференцией может только её преподаватель');
+
+      const action = String(body.action || '');
+      const targetId = String(body.targetId || '');
+
+      if (action === 'allow_student_screen') {
+        r.allowStudentScreen = Boolean(body.on);
+        if (!r.allowStudentScreen) {
+          for (const peer of r.peers.values()) {
+            if (peer.userId !== r.teacherId && peer.screenOn && !r.screenAllowedIds.has(peer.userId)) {
+              peer.screenOn = false;
+              broadcast(r.id, 'force_stop_screen', { confId: r.id, by: u.fio }, c => c.userId === peer.userId);
+              broadcast(r.id, 'peer_state', { confId: r.id, peer: peerPublic(peer) });
+            }
+          }
+        }
+      } else if (action === 'grant_screen') {
+        if (!targetId) return bad(res, 400, 'Укажите участника');
+        r.screenAllowedIds.add(targetId);
+      } else if (action === 'revoke_screen') {
+        if (!targetId) return bad(res, 400, 'Укажите участника');
+        r.screenAllowedIds.delete(targetId);
+        const peer = r.peers.get(targetId);
+        if (peer && peer.screenOn && !r.allowStudentScreen) {
+          peer.screenOn = false;
+          broadcast(r.id, 'force_stop_screen', { confId: r.id, by: u.fio }, c => c.userId === targetId);
+          broadcast(r.id, 'peer_state', { confId: r.id, peer: peerPublic(peer) });
+        }
+      } else if (action === 'mute_user') {
+        if (!targetId) return bad(res, 400, 'Укажите участника');
+        const peer = r.peers.get(targetId);
+        if (peer && peer.userId !== r.teacherId) {
+          peer.micOn = false;
+          broadcast(r.id, 'force_mute', { confId: r.id, by: u.fio }, c => c.userId === targetId);
+          broadcast(r.id, 'peer_state', { confId: r.id, peer: peerPublic(peer) });
+        }
+      } else if (action === 'mute_all') {
+        for (const peer of r.peers.values()) {
+          if (peer.userId !== r.teacherId && peer.micOn) {
+            peer.micOn = false;
+            broadcast(r.id, 'force_mute', { confId: r.id, by: u.fio }, c => c.userId === peer.userId);
+            broadcast(r.id, 'peer_state', { confId: r.id, peer: peerPublic(peer) });
+          }
+        }
+      } else if (action === 'lower_hand') {
+        const peer = r.peers.get(targetId);
+        if (peer) {
+          peer.handRaised = false;
+          broadcast(r.id, 'peer_state', { confId: r.id, peer: peerPublic(peer) });
+        }
+      } else {
+        return bad(res, 400, 'Неизвестное действие');
+      }
+
+      broadcast(r.id, 'conf_update', {
+        confId: r.id,
+        allowStudentScreen: r.allowStudentScreen,
+        screenAllowedIds: [...r.screenAllowedIds]
+      });
+      return ok(res, { room: roomSummary(r, u) });
+    }
+
+    // --- Завершение конференции преподавателем ---
+    if (p === '/api/message/conf/end' && req.method === 'POST') {
+      const confId = String(body.confId || '').trim();
+      const r = live.get(confId);
+      if (!r) return bad(res, 404, 'Конференция не найдена');
+      if (u.id !== r.teacherId) return bad(res, 403, 'Завершить конференцию может только преподаватель');
+      const summary = finishRoom(r, 'host_ended');
+      return ok(res, { summary });
+    }
+
+    // --- Чат внутри конференции ---
+    if (p === '/api/message/conf/chat' && req.method === 'POST') {
+      const confId = String(body.confId || '').trim();
+      const r = live.get(confId);
+      if (!r || r.status !== 'live') return bad(res, 404, 'Конференция не найдена или завершена');
+      if (!r.peers.has(u.id)) return bad(res, 403, 'Подключитесь к конференции, чтобы писать в чат');
+      const text = clip(body.text, MAX_CHAT);
+      if (!text) return bad(res, 400, 'Пустое сообщение');
+      const msg = {
+        id: 'cm-' + crypto.randomBytes(5).toString('hex'),
+        from: u.id,
+        fio: u.fio,
+        role: u.role,
+        text,
+        at: Date.now()
+      };
+      r.messages.push(msg);
+      if (r.messages.length > MAX_CHAT_HISTORY) r.messages.splice(0, r.messages.length - MAX_CHAT_HISTORY);
+      broadcast(r.id, 'conf_chat', { confId: r.id, message: msg });
+      return ok(res, { message: msg });
+    }
+
+    // --- Быстрые реакции в эфире (👍 👏 ❤️ 🔥 ❓) ---
+    if (p === '/api/message/conf/react' && req.method === 'POST') {
+      const confId = String(body.confId || '').trim();
+      const emoji = String(body.emoji || '').trim();
+      const r = live.get(confId);
+      if (!r || r.status !== 'live') return bad(res, 404, 'Конференция не найдена или завершена');
+      if (!r.peers.has(u.id)) return bad(res, 403, 'Подключитесь к конференции');
+      if (!REACTIONS.has(emoji)) return bad(res, 400, 'Недопустимая реакция');
+      const peer = r.peers.get(u.id);
+      if (peer) peer.lastSeen = Date.now();
+      broadcast(r.id, 'conf_reaction', { confId: r.id, userId: u.id, fio: u.fio, emoji, at: Date.now() });
+      return ok(res, { ok: true });
+    }
+
+    // --- WebRTC сигналинг (offer / answer / ice + метаданные треков cam/screen) ---
+    if (p === '/api/message/conf/signal' && req.method === 'POST') {
+      const confId = String(body.confId || '').trim();
+      const to = String(body.to || '').trim();
+      const type = String(body.type || '').trim();
+      const r = live.get(confId);
+      if (!r || r.status !== 'live') return bad(res, 404, 'Конференция не найдена или завершена');
+      if (!r.peers.has(u.id)) return bad(res, 403, 'Вы не подключены к конференции');
+      if (!to || to === u.id || !r.peers.has(to)) return bad(res, 404, 'Собеседник не в конференции');
+      if (!SIGNAL_TYPES.has(type) || !body.data || typeof body.data !== 'object') {
+        return bad(res, 400, 'Некорректный WebRTC-сигнал');
+      }
+      const meta = body.meta && typeof body.meta === 'object' ? body.meta : null;
+      const serialized = JSON.stringify({ data: body.data, meta });
+      if (serialized.length > MAX_SIGNAL_BYTES) return bad(res, 413, 'Слишком большой сигнал');
+      const peer = r.peers.get(u.id);
+      if (peer) peer.lastSeen = Date.now();
+      broadcast(r.id, 'signal', {
+        confId: r.id,
+        from: u.id,
+        type,
+        data: body.data,
+        ...(meta ? { meta } : {})
+      }, c => c.userId === to);
+      return ok(res, { ok: true });
+    }
+
+    // --- SSE-поток событий конференции (авторизация через Authorization: Bearer) ---
+    if (p === '/api/message/conf/events' && req.method === 'GET') {
+      const confId = String(url.searchParams.get('id') || '').trim();
+      const r = live.get(confId);
+      if (!r || r.status !== 'live') return bad(res, 404, 'Конференция не найдена или завершена');
+      if (!canAccessRoom(u, r)) return bad(res, 403, 'Нет доступа к этой конференции');
+
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'Connection': 'keep-alive',
+        'X-Accel-Buffering': 'no'
+      });
+
+      // Закрываем прежний дублирующийся поток того же пользователя в этой же комнате
+      for (const old of [...streams]) {
+        if (old.confId === confId && old.userId === u.id) {
+          try { old.res.end(); } catch {}
+          streams.delete(old);
+        }
+      }
+      const client = { res, confId, userId: u.id, role: u.role };
+      streams.add(client);
+      sendSse(res, 'connected', { room: roomFull(r, u) });
+
+      req.on('close', () => {
+        streams.delete(client);
+        const cur = live.get(confId);
+        if (!cur) return;
+        const stillConnected = [...streams].some(c => c.confId === confId && c.userId === u.id);
+        if (!stillConnected) {
+          const peer = cur.peers.get(u.id);
+          if (peer) peer.lastSeen = Date.now();
+        }
+      });
+      return true;
+    }
+
+    return bad(res, 404, 'Не найдено');
+  }
+
+  // Экспортируем и хелпер для списка конференций внутри /api/message/list (если понадобится)
+  handle.activeCountForUser = (u) => {
+    if (!u || u.role === 'staff') return 0;
+    const allowedCh = new Set(spacesOf(u).map(s => s.id));
+    let n = 0;
+    for (const r of live.values()) {
+      if (r.teacherId === u.id || allowedCh.has(r.ch)) n++;
+    }
+    return n;
+  };
+  handle.activeForSpace = (ch) => {
+    for (const r of live.values()) {
+      if (r.ch === ch && r.status === 'live') return r;
+    }
+    return null;
+  };
+
+  return handle;
+}
+
+module.exports = { createConferences };

@@ -42,7 +42,7 @@ jobs:
           package-manager-cache: false
       - name: Check JS syntax
         run: |
-          for f in server.js server/*.js scripts/*.js exam-sync/*.js public/*.js ku-message/*.js results/*.js admin/*.js; do
+          for f in server.js server/*.js scripts/*.js exam-sync/*.js exam-sync/proctor/*.js public/*.js ku-message/*.js results/*.js admin/*.js; do
             node --check "$f"
           done
       - name: Run backend tests

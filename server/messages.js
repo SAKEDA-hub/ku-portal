@@ -15,6 +15,7 @@ const MAX_TEXT = 2000;
 const MAX_FILE_BYTES = 10 * 1024 * 1024;
 const MIN_TASK_DAYS = 7; // обычные короткие задания не нужны — только работы с долгим сроком сдачи
 const { fileProblem, fileRef, extOf, IMAGE_MIME } = require('./files'); // какие вложения принимаются — server/files.js
+const { createConferences } = require('./conference'); // видео- и аудиоконференции KU Message (/api/message/conf/*)
 const MATERIAL_KINDS = ['lecture', 'practice', 'other'];
 const DAY_MS = 86400000;
 const DEMO_FILE_KEY = 'ku-portal-demo-course-file-v1';
@@ -151,16 +152,23 @@ function createMessages(ctx) {
   const pubTask = (t) => ({ id: t.id, title: t.title, text: t.text, due: t.due, file: t.file || null, at: t.at, edited: t.edited || null });
 
   /* ------------------------------ Ответы ------------------------------ */
+  const conferences = createConferences({ ok, bad, access, spacesOf, notifySubject, subjName, teacherFio, getDB });
+
   function listView(db, u) {
     const today = ymd(new Date());
-    const spaces = spacesOf(u).map((s) => Object.assign(s, lastAndUnread(u, s.id), {
-      nextDue: (db.chat.tasks.filter((t) => t.ch === s.id && t.due >= today).sort((a, b) => a.due.localeCompare(b.due))[0] || {}).due || null,
-    }));
+    const spaces = spacesOf(u).map((s) => {
+      const lc = conferences.activeForSpace(s.id);
+      return Object.assign(s, lastAndUnread(u, s.id), {
+        nextDue: (db.chat.tasks.filter((t) => t.ch === s.id && t.due >= today).sort((a, b) => a.due.localeCompare(b.due))[0] || {}).due || null,
+        liveConf: lc ? { id: lc.id, title: lc.title, mode: lc.mode, participantCount: lc.peers.size } : null,
+      });
+    });
     const contacts = contactsOf(u).map((x) => Object.assign(person(x), { ch: dmId(u.id, x.id) }, lastAndUnread(u, dmId(u.id, x.id))));
-    return { spaces, contacts };
+    return { spaces, contacts, liveConfCount: conferences.activeCountForUser(u) };
   }
   function spaceView(db, ch, a) {
     const sub = a.subject;
+    const lc = conferences.activeForSpace(ch);
     return {
       kind: 'space', manage: a.manage, title: sub.name, teacher: teacherFio(sub.teacherId),
       groups: [...new Set(db.schedule.filter((r) => r.subjectId === sub.id).map((r) => r.group))],
@@ -168,6 +176,7 @@ function createMessages(ctx) {
       materials: db.chat.materials.filter((m) => m.ch === ch).sort((x, y) => y.at - x.at).map(pubMaterial),
       tasks: db.chat.tasks.filter((t) => t.ch === ch).sort((x, y) => x.due.localeCompare(y.due)).map(pubTask),
       minDue: ymd(new Date(Date.now() + MIN_TASK_DAYS * DAY_MS)),
+      liveConf: lc ? { id: lc.id, title: lc.title, mode: lc.mode, participantCount: lc.peers.size } : null,
     };
   }
   /* Для портала: непрочитанное (значок у пункта меню) и ближайшие сроки сдачи студента */
@@ -496,6 +505,7 @@ function createMessages(ctx) {
   }
 
   const handle = async function handle(p, req, res, u, body, url) {
+    if (p.startsWith('/api/message/conf')) return conferences(p, req, res, u, body, url);
     if (p.startsWith('/api/message/')) return message(p, req, res, u, body, url);
     if (p.startsWith('/api/files')) return files(p, req, res, u, body, url);
     return false;

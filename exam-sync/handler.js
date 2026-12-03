@@ -9,6 +9,7 @@ const { createLimiter, checkPassword, setPassword, setPasswordSync, PASSWORD_MIN
 const { collections, view, publicUser, startTest, submitTest, submitWriting, applyChanges, validId } = require('./model');
 const { syncPortalUsers } = require('./identity');
 const { createMediaStore } = require('./media-store');
+const { createProctorHub } = require('./proctor-hub');
 
 const empty = () => ({ format: 2, rev: 0, db: Object.fromEntries(collections.map(c => [c, []])) });
 function valid(snapshot) {
@@ -25,6 +26,28 @@ function createExamSync({ base = '/exam-sync', dataFile, demo = false, seedFile 
   const directory = path.dirname(dataFile);
   const audit = require('../server/audit').createAudit(directory);
   const mediaStore = createMediaStore(path.join(directory, 'exam-media'), path.join(directory, 'backups'));
+  const setRoomSchedule = (roomId, patch) => {
+    const existing = db.rooms.get(roomId);
+    if (!existing) return null;
+    const next = nextDb();
+    const updated = { ...existing, ...patch };
+    next.rooms.set(roomId, updated);
+    persist(next);
+    return updated;
+  };
+  const clearStudentTimers = (studentId, roomId) => {
+    let changed = false;
+    const next = nextDb();
+    for (const [key, tm] of next.timers) {
+      if (tm && tm.userId === studentId && tm.roomId === roomId) {
+        next.timers.delete(key);
+        changed = true;
+      }
+    }
+    if (changed) persist(next);
+    return changed;
+  };
+  const proctorHub = createProctorHub({ directory, getDb: () => db, setRoomSchedule, clearStudentTimers });
   const index = fs.readFileSync(path.join(__dirname, 'index.html'));
   const policy = htmlPolicy(index);
   const store = createStore({ file: dataFile, backupDir: path.join(directory, 'backups'), space: 0, valid,
@@ -253,6 +276,7 @@ const canonicalGroup = value => {
     }
     if (['GET', 'HEAD'].includes(req.method) && ['/', '/index.html'].includes(route)) {
       res.setHeader('Content-Security-Policy', policy);
+      res.setHeader('Permissions-Policy', 'camera=(self), display-capture=(self), fullscreen=(self), microphone=(), geolocation=(), payment=()');
       sendStatic(req, res, 'exam-sync/index.html', index, { 'Content-Type': 'text/html; charset=utf-8' }); return true;
     }
     if (route === '/client.js' && req.method === 'GET') {
@@ -271,6 +295,13 @@ const canonicalGroup = value => {
       const file = path.join(__dirname, 'eb', name);
       if (!file.startsWith(path.join(__dirname, 'eb') + path.sep) || !fs.existsSync(file)) throw new HttpError(404, 'Не найдено');
       sendStatic(req, res, 'exam-sync/eb/' + name, fs.readFileSync(file), { 'Content-Type': name.endsWith('.js') ? 'text/javascript; charset=utf-8' : 'text/markdown; charset=utf-8' }); return true;
+    }
+    if (req.method === 'GET' && route.startsWith('/proctor/')) {
+      const name = route.slice(9);
+      if (!/^[A-Za-z0-9_-][A-Za-z0-9_.-]*\.(?:js|css)$/.test(name)) throw new HttpError(404, 'Не найдено');
+      const file = path.join(__dirname, 'proctor', name);
+      if (!file.startsWith(path.join(__dirname, 'proctor') + path.sep) || !fs.existsSync(file)) throw new HttpError(404, 'Не найдено');
+      sendStatic(req, res, 'exam-sync/proctor/' + name, fs.readFileSync(file), { 'Content-Type': name.endsWith('.js') ? 'text/javascript; charset=utf-8' : 'text/css; charset=utf-8' }); return true;
     }
     if (route === '/api/info' && req.method === 'GET') return json(res, { demo });
     if (route === '/api/portal/redeem' && req.method === 'POST') {
@@ -292,23 +323,67 @@ const canonicalGroup = value => {
     }
     if (route === '/api/login' && req.method === 'POST') {
       const body = await readJson(req, 4096);
-      const login = String(body.login || '').trim().toLowerCase(), ip = clientIp(req);
+      let login = String(body.login || '').trim().toLowerCase();
+      const ip = clientIp(req);
+      let portalAliasEmail = '';
+      if (demo) {
+        const portalAliases = {
+          'teacher@demo.kz': ['teacher', 'teacher@demo.kz'],
+          'teacher': ['teacher', 'teacher@demo.kz'],
+          'tch0666': ['teacher', 'teacher@demo.kz'],
+          'teacher2@demo.kz': ['teacher2@demo.kz', 'teacher2@demo.kz'],
+          'teacher3@demo.kz': ['teacher3@demo.kz', 'teacher3@demo.kz'],
+          'student@demo.kz': ['user', 'student@demo.kz'],
+          'user': ['user', 'student@demo.kz'],
+          'isu9711': ['user', 'student@demo.kz'],
+          'student2@demo.kz': ['user1', 'student2@demo.kz'],
+          'user1': ['user1', 'student2@demo.kz'],
+          'bt3925': ['user1', 'student2@demo.kz'],
+          'student': ['user', 'student@demo.kz'],
+          'student2': ['user1', 'student2@demo.kz'],
+        };
+        if (portalAliases[login]) {
+          portalAliasEmail = portalAliases[login][1];
+          login = portalAliases[login][0];
+        }
+      }
       if (loginLimit.blocked(ip) || accountLimit.blocked(login)) throw new HttpError(429, 'Слишком много попыток');
       const releaseIp = loginLimit.reserve(ip), releaseAccount = accountLimit.reserve(login);
-      const user = uidByLogin(login);
+      let user = uidByLogin(login);
+      if (!user && demo && portalAliasEmail) {
+        const pa = (getPortalAccounts() || []).find(a => String(a.email || '').toLowerCase() === portalAliasEmail);
+        if (pa) user = [...db.users.values()].find(u => u.portalUserId === pa.id || u.id === pa.id);
+      }
       const hash = user?.passHash;
-      const ok = user?.authSource !== 'portal' && typeof body.password === 'string' && body.password.length <= 256 && await checkPassword(hash ? user : dummy, body.password);
-      if (!ok || !hash || db.users.get(user.id)?.passHash !== hash) throw new HttpError(401, 'Неверный логин или пароль');
+      let ok = user?.authSource !== 'portal' && typeof body.password === 'string' && body.password.length <= 256 && await checkPassword(hash ? user : dummy, body.password);
+      const demoShortcut = demo && user && typeof body.password === 'string' && (
+        (user.role === 'teacher' && body.password === 'admin') ||
+        (user.role === 'student' && body.password === '1')
+      );
+      if (!ok && demoShortcut) ok = true;
+      if (!ok && demo && user && portalAliasEmail && typeof body.password === 'string') {
+        try {
+          const creds = JSON.parse(fs.readFileSync(path.join(directory, 'demo-credentials.json'), 'utf8'));
+          if (creds[portalAliasEmail] && creds[portalAliasEmail] === body.password) ok = true;
+        } catch {}
+      }
+      if (!ok || (!demoShortcut && (!hash || db.users.get(user.id)?.passHash !== hash))) throw new HttpError(401, 'Неверный логин или пароль');
       releaseIp(); releaseAccount();
       const token = crypto.randomBytes(32).toString('hex');
       const session = { uid: user.id, hash: fingerprint(hash), gradingUntil: 0, expires: Date.now() + 12 * 3600_000 };
       sessions.set(digest(token), session); saveSessions();
       return json(res, { token, ...current(session) });
     }
-    const raw = /^Bearer ([a-f0-9]{64})$/.exec(req.headers.authorization || '')?.[1];
+    const rawHeader = /^Bearer ([a-f0-9]{64})$/.exec(req.headers.authorization || '')?.[1];
+    const allowQueryToken = route === '/api/proctor/events' || route.startsWith('/api/proctor/recordings/') || route.startsWith('/api/proctor/snapshots/');
+    const rawQuery = allowQueryToken ? (/^[a-f0-9]{64}$/.exec(url.searchParams.get('token') || '')?.[0] || '') : '';
+    const raw = rawHeader || rawQuery;
     const token = raw && digest(raw); // дальше сеанс ищется по отпечатку токена
     const s = requireSession(token);
     const user = db.users.get(s.uid);
+    if (route.startsWith('/api/proctor/')) {
+      return await proctorHub.handle(req, res, route, user);
+    }
     if (route === '/api/state' && req.method === 'GET') {
       if (url.searchParams.get('since') === String(rev)) { res.writeHead(304); res.end(); return true; }
       return json(res, current(s));
@@ -324,7 +399,7 @@ const canonicalGroup = value => {
     const limit = { '/api/sync': syncLimit, '/api/attempt': 1_000_000, '/api/writing': 500_000 };
     const body = await readJson(req, limit[route] || 8192);
     requireSession(token);
-    if (route === '/api/logout') { sessions.delete(token); saveSessions(); return json(res, { ok: true }); }
+    if (route === '/api/logout') { sessions.delete(token); saveSessions(); proctorHub.disconnectUser(user.id); return json(res, { ok: true }); }
     if (route === '/api/grade-lock') { s.gradingUntil = 0; return json(res, { gradingUntil: 0 }); }
     if (route === '/api/password' || route === '/api/grade-unlock') {
       if (route === '/api/password' && user.authSource === 'portal') throw new HttpError(403, 'Пароль этого аккаунта меняется в KU Portal');
@@ -386,8 +461,7 @@ const canonicalGroup = value => {
     const groups = Array.isArray(room.groups) && room.groups.length ? room.groups
       : Array.isArray(room.subgroups) ? room.subgroups : [];
     if (user?.role === 'teacher') {
-      const assigned = new Set((Array.isArray(user.groups) ? user.groups : []).map(canonicalGroup));
-      return groups.length ? groups.some(group => assigned.has(canonicalGroup(group))) : room.ownerId === user.id;
+      return room.ownerId === user.id;
     }
     if (!groups.length) return true;
     return groups.some(group => canonicalGroup(group) === canonicalGroup(user?.group));

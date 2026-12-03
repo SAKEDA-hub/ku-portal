@@ -38,11 +38,11 @@ function viewLogin(msg) {
 /* ============================ Каркас ============================ */
 function railItems() {
   if (staff()) return [['clubs', 'flag', 'Клубы']];
-  const items = [['chats', 'chat', 'Чаты'], ['subjects', 'book', 'Предметы'], ['clubs', 'flag', 'Клубы']];
+  const items = [['chats', 'chat', 'Чаты'], ['subjects', 'book', 'Предметы'], ['confs', 'video', 'Конференции'], ['clubs', 'flag', 'Клубы']];
   if (teacher()) items.push(['students', 'users', 'Ученики']);
   return items;
 }
-const TAB_TITLE = { chats: 'Чаты', subjects: 'Предметы', clubs: 'Клубы', students: 'Ученики', settings: 'Настройки' };
+const TAB_TITLE = { chats: 'Чаты', subjects: 'Предметы', confs: 'Конференции', clubs: 'Клубы', students: 'Ученики', settings: 'Настройки' };
 function startApp() {
   const u = M.user;
   app.innerHTML = `<div class="km" id="km">
@@ -109,7 +109,8 @@ const clubUnread = (c) => (c.unread ? c.unread.channel + c.unread.chat : 0);
 function badges() {
   const d = M.list, c = M.clubs;
   const clubs = c ? myClubs().reduce((n, x) => n + clubUnread(x), 0) : 0;
-  return { chats: d ? sumUnread(d.contacts) : 0, subjects: d ? sumUnread(d.spaces) : 0, clubs, students: 0, settings: 0 };
+  const confs = (window.KUConf && KUConf.activeCount()) || (d && d.liveConfCount) || 0;
+  return { chats: d ? sumUnread(d.contacts) : 0, subjects: d ? sumUnread(d.spaces) : 0, confs, clubs, students: 0, settings: 0 };
 }
 /* Клубы, которые видны в мессенджере: те, которыми человек руководит, и те, где он участник */
 const myClubs = () => (M.clubs ? M.clubs.items.filter((c) => c.manage || c.joined) : []);
@@ -131,6 +132,9 @@ function paintRail() {
 function route() {
   if (T.open) { clearInterval(T.open); T.open = null; }
   const h = location.hash, km = document.getElementById('km');
+  const cf = /^#\/conf\/([\w-]+)$/.exec(h);
+  if (cf && !staff() && window.KUConf) { M.tab = 'confs'; M.ch = 'conf:' + cf[1]; km.classList.add('open'); paintRail(); paintList(); return KUConf.openConference(cf[1]); }
+  if (window.KUConf) KUConf.updateMiniBar();
   const st = /^#\/settings(?:\/(\w+))?$/.exec(h);
   if (st) { M.tab = 'settings'; M.ch = null; km.classList.toggle('open', !!st[1]); paintRail(); paintList(); return viewSettings(st[1] || ''); }
   const c = /^#\/c\/([\w-]+)(?:\/(chat))?$/.exec(h);
@@ -149,6 +153,7 @@ async function refreshList() {
   const [l, c] = await Promise.allSettled([api('/message/list'), api('/clubs')]);
   if (l.status === 'fulfilled') M.list = l.value;
   if (c.status === 'fulfilled') M.clubs = c.value;
+  if (window.KUConf) await KUConf.refreshConfs();
   paintRail(); paintList();
 }
 
@@ -178,8 +183,10 @@ function paintList() {
     html = d.spaces.filter((s) => q(tv(s.title))).map((s) => rowHTML(`#/s/${encodeURIComponent(s.id)}`, `<span class="sq" style="--h:${hue(s.id)}">${subjIcon(tv(s.title))}</span>`, tv(s.title),
       esc(teacher() ? s.groups.join(', ') : s.teacher),
       s.last ? esc(whenShort(s.last.at)) : '',
-      s.unread ? pill(s.unread) : s.nextDue ? `<span class="due-chip">${esc(t('до {d}', { d: fmtDay(s.nextDue) }))}</span>` : '',
+      s.liveConf ? `<span class="cf-live-chip"><i class="cf-dot"></i>${t('Эфир')}</span>` : s.unread ? pill(s.unread) : s.nextDue ? `<span class="due-chip">${esc(t('до {d}', { d: fmtDay(s.nextDue) }))}</span>` : '',
       M.ch === s.id, s.unread)).join('') || `<div class="empty-s">${t(teacher() ? 'Предметы появятся, когда администратор закрепит за вами группы.' : 'Предметы появятся, когда преподаватель добавит занятия вашей группе.')}</div>`;
+  } else if (M.tab === 'confs') {
+    html = window.KUConf ? KUConf.confsListHTML(q) : '';
   } else if (M.tab === 'chats') {
     const talks = d.contacts.filter((c) => c.last && q(c.fio)).sort((a, b) => b.last.at - a.last.at);
     html = talks.map((c) => rowHTML(`#/d/${encodeURIComponent(c.ch)}`, personIco(c), c.fio, lastText(c), esc(whenShort(c.last.at)), pill(c.unread), M.ch === c.ch, c.unread)).join('');
@@ -198,6 +205,7 @@ function paintList() {
     }).join('') || `<div class="empty-s">${t('Студенты появятся, когда администратор закрепит за вами группы.')}</div>`;
   }
   box.innerHTML = html;
+  if (M.tab === 'confs' && window.KUConf) KUConf.bindConfsList(box);
 }
 function clubRow(c) {
   const sub = c.last ? esc(c.last.text) : esc(t('участников: {n}', { n: c.members }));
@@ -249,19 +257,23 @@ function paintSpace(first) {
   if (first) { const firstNonEmpty = SPACE_TABS.find(([k]) => count(d, k)); V.tab = firstNonEmpty ? firstNonEmpty[0] : 'lecture'; }
   const tabs = SPACE_TABS.filter(([k]) => k !== 'other' || count(d, 'other') || d.manage);
   const pinned = d.materials.find((m) => m.pinned);
+  const liveConf = d.liveConf || (window.KUConf && KUConf.liveForSpace(M.ch)) || (M.list && (M.list.spaces.find((s) => s.id === M.ch) || {}).liveConf) || null;
   const pane = document.querySelector('.pane');
   pane.innerHTML = `
     <header class="pane-h space-h" style="--h:${hue(M.ch)}">
       <a class="ib only-m" href="#/">${svg('back')}</a>
       <span class="sq lg" style="--h:${hue(M.ch)}">${subjIcon(tv(d.title))}</span>
       <div class="pane-t"><b>${esc(tv(d.title))}</b><small>${esc(d.teacher)} · ${esc(d.groups.join(', '))}${d.officeHours ? ' · ' + esc(t('консультации: {v}', { v: d.officeHours })) : ''}</small></div>
+      ${d.manage && window.KUConf ? `<button type="button" class="btn sm pri cf-head-start" id="spaceStartConf" title="${t('Создать аудиолекцию, практику или видеоконференцию')}">${svg('video')}<span>${t('Конференция')}</span></button>` : ''}
     </header>
     <nav class="tabs">${tabs.map(([k, l]) => `<button data-k="${k}" class="${V.tab === k ? 'on' : ''}">${t(l)}<span>${count(d, k)}</span></button>`).join('')}
       ${d.manage ? `<span class="grow"></span><button class="btn pri sm" id="addBtn" title="${t(V.tab === 'task' ? 'Задание' : 'Добавить')}">${svg('plus')}<span>${t(V.tab === 'task' ? 'Задание' : 'Добавить')}</span></button>` : ''}</nav>
+    ${liveConf ? `<div class="cf-space-banner"><span class="cf-dot"></span><span class="cf-sb-t"><b>${esc(liveConf.title)}</b><small>${t('Конференция идёт сейчас')} · ${liveConf.participantCount} ${t('уч.')}</small></span><a class="btn pri sm" href="#/conf/${encodeURIComponent(liveConf.id)}">${svg('video')}<span>${t('Подключиться')}</span></a></div>` : ''}
     ${pinned ? `<div class="pinned material-pinned">${svg('pin')}<span><b>${t('Закреплённый материал')}</b><small>${esc(pinned.title)}</small></span>${pinned.file ? fileCard(pinned.file) : ''}</div>` : ''}
     <div class="pane-b feed"><div class="col">${V.tab === 'task' ? tasksHTML(d) : postsHTML(d, V.tab)}</div></div>`;
   pane.querySelector('.tabs').onclick = (e) => { const b = e.target.closest('[data-k]'); if (b) { V.tab = b.dataset.k; paintSpace(false); } };
   const add = pane.querySelector('#addBtn'); if (add) add.onclick = () => (V.tab === 'task' ? taskDlg() : materialDlg(V.tab));
+  const scBtn = pane.querySelector('#spaceStartConf'); if (scBtn && window.KUConf) scBtn.onclick = () => KUConf.openCreateConfDlg(M.ch);
   bindFiles(pane);
   pane.querySelectorAll('[data-edit]').forEach((b) => (b.onclick = () => { const k = b.dataset.kind; const x = (k === 'task' ? d.tasks : d.materials).find((r) => r.id === b.dataset.edit); k === 'task' ? taskDlg(x) : materialDlg(x.kind, x); }));
   pane.querySelectorAll('[data-del]').forEach((b) => (b.onclick = () => confirmDlg(t('Удалить?'), t('Публикация исчезнет у всех студентов.'), () => act(b.dataset.kind === 'task' ? '/message/task/delete' : '/message/material/delete', { id: b.dataset.del }, t('Удалено')))));

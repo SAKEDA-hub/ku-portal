@@ -26,3 +26,10 @@ data/demo/
 .env
 .env.*
 data/exam-sessions.json
+data/exam-media/
+data/proctor-recordings/
+data/proctor-snapshots/
+data/exam-proctor-violations.json
+data/exam-proctor-recordings.json
+data/exam-proctor-gates.json
+data/exam-proctor-annulled.json

@@ -1342,6 +1342,7 @@ body.wz-dragging,body.wz-dragging *{cursor:grabbing!important;user-select:none!i
 
 </style>
 <link rel="stylesheet" href="portal-refine.css">
+<link rel="stylesheet" href="proctor/proctor.css">
 </head>
 <body>
 <header id="topbar" class="topbar"></header>
@@ -1355,6 +1356,10 @@ body.wz-dragging,body.wz-dragging *{cursor:grabbing!important;user-select:none!i
 <!-- конструктор экзаменов: модель (остальные библиотеки eb/ грузятся по требованию) -->
 <script src="eb/model.js"></script>
 <script src="client.js"></script>
+<script src="proctor/sound.js"></script>
+<script src="proctor/guard.js"></script>
+<script src="proctor/panel.js"></script>
+<script src="proctor/session.js"></script>
 
 <script>
 "use strict";
@@ -1885,7 +1890,7 @@ const avatarOf = (u, cls = '') => `<span class="avatar uav ${cls}" style="--av:$
 const roleName = u => u.role === 'teacher' ? L('Преподаватель', 'Teacher', 'Оқытушы') : u.role === 'staff' ? L('Сотрудник', 'Staff', 'Қызметкер') : L('Студент', 'Student', 'Студент');
 
 // незавершённое прохождение теста — своё у каждого пользователя
-function saveRun(){ try{ if(S.run && ME) localStorage.setItem(RUN_KEY + ME.id, JSON.stringify(S.run.kind === 'exam' ? Object.assign({}, S.run, { test:Object.assign({}, S.run.test, { exam:null }) }) : S.run)); }catch(e){} }
+function saveRun(){ try{ if(S.run && ME) localStorage.setItem(RUN_KEY + ME.id, JSON.stringify(S.run.kind === 'exam' ? Object.assign({}, S.run, { test:Object.assign({}, S.run.test, { exam:null }) }) : S.run)); }catch(e){} if(window.KUProctor) window.KUProctor.onRunAnswer(); }
 function dropRunSave(){ try{ if(ME) localStorage.removeItem(RUN_KEY + ME.id); }catch(e){} }
 function loadRun(){ try{ const r = JSON.parse(localStorage.getItem(RUN_KEY + ME.id) || 'null'); if(!(r && r.test && Array.isArray(r.order))) return null;
   if(r.kind === 'exam'){ const t = testById(r.test.id); if(!isExamT(t) || !XM) return null; r.test = Object.assign(clone(t), { passPercent:r.test.passPercent, timeLimit:r.test.timeLimit }); r.test.exam = XM.normalize(r.test.exam); r.secs = (r.secs || []).filter(k => r.test.exam.sections[k]); }
@@ -1987,12 +1992,18 @@ const roomStartTs = r => Number.isFinite(r.startAt) ? r.startAt : NaN;
 const roomEndTs = r => Number.isFinite(r.endAt) ? r.endAt : NaN;
 function roomWindow(r, now = Date.now()){
   const start = roomStartTs(r), end = roomEndTs(r), hasStart = !isNaN(start), hasEnd = !isNaN(end);
+  if(r && r.closedEarly) return { state:'ended', start, end: Number.isFinite(r.endedAt) ? r.endedAt : (hasEnd ? end : now - 1000), hasStart, hasEnd:true };
   if(!hasStart && !hasEnd) return { state:'always', start, end, hasStart, hasEnd };
   if(hasStart && now < start) return { state:'soon', start, end, hasStart, hasEnd };
   if(hasEnd && now >= end) return { state:'ended', start, end, hasStart, hasEnd };
   return { state:'open', start, end, hasStart, hasEnd };
 }
 function roomAccess(r){ const s = roomWindow(r).state; return s === 'always' || s === 'open'; }
+function isRoomEnded(r){
+  if(!r) return false;
+  const gates = window.KUProctor && typeof window.KUProctor.getGates === 'function' ? window.KUProctor.getGates() : {};
+  return Boolean(r.closedEarly || (gates[r.id] && gates[r.id].phase === 'ended') || roomWindow(r).state === 'ended');
+}
 // цвет оставшегося времени: больше часа — цвет темы, меньше часа — предупреждение, меньше 10 минут — красный
 function leftCls(ms){ return ms >= 3600000 ? 'ac' : ms >= 600000 ? 'mid' : 'low'; }
 const roomStateCls = r => { const w = roomWindow(r); return w.state === 'open' && w.hasEnd ? leftCls(w.end - Date.now()) : w.state === 'open' || w.state === 'always' ? 'ac' : w.state === 'soon' ? '' : 'low'; };
@@ -2312,10 +2323,10 @@ function withGradeAuth(fn){
 
 /* ---------- навигация (History API: работает системная кнопка «Назад») ---------- */
 const app = document.getElementById('app');
-const NAV_S = [['exam','tests','Экзамен','Exam','Емтихан'],['results','chart','Мои результаты','My results','Нәтижелерім']];
-const NAV_T = [['exam','users','Задания для студентов','Student assignments','Студенттерге тапсырмалар'],['publish','door','Опубликовать экзамен','Publish exam','Емтиханды жариялау'],['xbList','doc','Редактор','Editor','Редактор'],['scores','table','Баллы','Scores','Ұпайлар']];
-const NAV_OF = { exam:'exam', room:'exam', run:'exam', grade:'exam', results:'results', publish:'publish', editorList:'publish', roomEditor:'publish', editor:'xbList', builder:'xbList', scores:'scores', xbList:'xbList', xbEditor:'xbList', xbImport:'xbList', xbPreview:'xbList' };
-const TEACHER_ONLY = { publish:1, editorList:1, editor:1, builder:1, roomEditor:1, scores:1, grade:1, xbList:1, xbEditor:1, xbImport:1, xbPreview:1 };
+const NAV_S = [['exam','tests','Экзамен','Exam','Емтихан'],['session','cal','Сессия','Session','Сессия'],['results','chart','Мои результаты','My results','Нәтижелерім']];
+const NAV_T = [['exam','users','Задания для студентов','Student assignments','Студенттерге тапсырмалар'],['proctor','eye','Контроль','Proctoring','Бақылау'],['session','cal','Сессия','Session','Сессия'],['publish','door','Опубликовать экзамен','Publish exam','Емтиханды жариялау'],['xbList','doc','Редактор','Editor','Редактор'],['scores','table','Баллы','Scores','Ұпайлар']];
+const NAV_OF = { exam:'exam', proctor:'proctor', session:'session', room:'exam', run:'exam', grade:'exam', results:'results', publish:'publish', editorList:'publish', roomEditor:'publish', editor:'xbList', builder:'xbList', scores:'scores', xbList:'xbList', xbEditor:'xbList', xbImport:'xbList', xbPreview:'xbList' };
+const TEACHER_ONLY = { proctor:1, publish:1, editorList:1, editor:1, builder:1, roomEditor:1, scores:1, grade:1, xbList:1, xbEditor:1, xbImport:1, xbPreview:1 };
 const STUDENT_ONLY = { run:1, results:1 };
 let HIST = true;
 const curDepth = () => { try{ return (history.state && history.state.depth) || 0; }catch(e){ return 0; } };
@@ -2399,7 +2410,7 @@ function render(){
   if(!S.xdraft) S.wiz = null;
   if(ME && ((TEACHER_ONLY[S.view] && !isT()) || (STUDENT_ONLY[S.view] && isT()))){ S.view = 'exam'; S.params = {}; }
   tmPresence(false);
-  const V = { login:vLogin, exam: () => isT() ? vExamT() : vExamS(), room: () => isT() ? vRoomT() : vRoomS(), run:vRun, result:vResult, results:vResults, editorList:vPublish, publish:vPublish, editor:vEditor, builder:vXbList, roomEditor:vRoomEditor, scores:vScores, grade:vGrade, xbList:vXbList, xbEditor:vXbEditor, xbImport:vXbImport, xbPreview:vXbPreview }[S.view] || (() => isT() ? vExamT() : vExamS());
+  const V = { login:vLogin, exam: () => isT() ? vExamT() : vExamS(), proctor: () => window.KUProctor ? window.KUProctor.vProctor() : '', session: () => window.KUSession ? window.KUSession.vSession() : '', room: () => isT() ? vRoomT() : vRoomS(), run:vRun, result:vResult, results:vResults, editorList:vPublish, publish:vPublish, editor:vEditor, builder:vXbList, roomEditor:vRoomEditor, scores:vScores, grade:vGrade, xbList:vXbList, xbEditor:vXbEditor, xbImport:vXbImport, xbPreview:vXbPreview }[S.view] || (() => isT() ? vExamT() : vExamS());
   app.innerHTML = V(); FX.clear();
   app.className = 'v-' + S.view; document.body.dataset.view = S.view; document.body.dataset.role = ME ? ME.role : '';
   document.body.classList.toggle('has-dock', !!app.querySelector('.dock'));
@@ -2413,6 +2424,7 @@ function render(){
   if(S.view === 'exam' && isT()) filterIssued();
   if(S.view === 'publish') filterPublished();
   S.syncPending = false;
+  if(window.KUProctor) window.KUProctor.onRender();
 }
 function animateMeters(){
   const key = S.view + ':' + (S.params.id || '');
@@ -2425,6 +2437,15 @@ function animateMeters(){
 function tick(){
   const now = Date.now();
   if(D && ME){ tmExpire();
+    if(ME.role === 'student' && S.view === 'room' && S.params && S.params.id){
+      const rm = roomById(S.params.id);
+      if(rm && Number.isFinite(rm.endAt) && rm.endAt <= now){
+        const hasUnsentEssay = rm.writing && rm.writing.on && !writingFor(rm.id, ME.id) && (draftGet(rm.id).trim() || timerOf(rm.id, ME.id, 'writing'));
+        if(hasUnsentEssay) annulCurrentSession(rm.id, L('Время сессии истекло — несданная письменная работа закрыта и аннулирована.', 'Session time expired — unsubmitted writing work was closed and annulled.', 'Сессия уақыты бітті — тапсырылмаған жазбаша жұмыс жабылып, жойылды.'));
+        else go('session', {}, { force:true, replace:true });
+        return;
+      }
+    }
     document.querySelectorAll('[data-tm]').forEach(el => { const t = tmById(el.dataset.tm); if(!t) return; const left = tmLeft(t, now);
       el.textContent = fmtT(Math.max(0, left)); el.classList.toggle('over', left < 60000); }); }
   document.querySelectorAll('[data-live]').forEach(el => {
@@ -2516,6 +2537,7 @@ async function doLogin(){
   }catch(e){ err.textContent = e.message; }
 }
 async function doLogout(){
+  if(window.KUProctor) window.KUProctor.onLogout();
   tmPresence(true);
   try{ await examCommand('logout', {}); }catch(e){ if(ME){ toast(e.message); return; } }
   examSignedOut();
@@ -2722,6 +2744,10 @@ async function startTest(id, o = {}){
   if(!room.test.testIds.includes(id)){ toast(L('Тест не входит в этот экзамен', 'This test is not part of the exam', 'Бұл тест осы емтиханға кірмейді')); return; }
   if(attemptFor(room.id, ME.id, id)){ toast(L('Этот тест уже сдан', 'This test is already submitted', 'Бұл тест тапсырылып қойған')); return; }
   if(progress(room, ME.id).firstLock){ toast(L('Сначала сдайте спикинг', 'Finish speaking first', 'Алдымен спикингті тапсырыңыз')); return; }
+  if(ME.role === 'student' && window.KUProctorGuard){
+    const ready = await window.KUProctorGuard.ensureReady({ roomId:room.id, testId:id, examTitle:src.title || room.title });
+    if(!ready) return;
+  }
   if(isExamT(src)) return xStartRun(src, room); // экзамен из конструктора: разделы теста, чтения и аудирования
   let source = src, serverTimer = null;
   if(ME.role === 'student'){
@@ -2748,8 +2774,13 @@ async function startTest(id, o = {}){
   saveRun(); startTimer();
   go('run', {id, room:room.id}, {force:true});
 }
-function resumeRun(){
+async function resumeRun(){
   const r = S.pendingRun; if(!r) return;
+  if(ME.role === 'student' && window.KUProctorGuard){
+    const room = roomById(r.roomId);
+    const ready = await window.KUProctorGuard.ensureReady({ roomId:r.roomId, testId:r.test && r.test.id, examTitle:(r.test && r.test.title) || (room && room.title) || '' });
+    if(!ready) return;
+  }
   S.pendingRun = null; r.qStart = Date.now(); r.msel = null; S.run = r;
   const tm = tmById(r.timerId); if(tm) r.startedAt = tm.startedAt;
   if(tm && tmLeft(tm) <= 0){ finish(true); return; } // время вышло, пока студент был вне теста
@@ -2769,15 +2800,60 @@ function isAnswered(q, a){
 }
 const answeredCount = r => r.kind === 'exam' ? xRunAnswered(r) : r.order.filter(k => isAnswered(r.test.questions[k], r.answers[k])).length;
 const runElapsed = r => { const t = tmById(r.timerId); return t ? tmElapsed(t) : Date.now() - r.startedAt; };
+function annulCurrentSession(roomId, msg){
+  if(!ME || ME.role !== 'student') return;
+  const targetRoom = roomId || (S.run && S.run.roomId) || (S.pendingRun && S.pendingRun.roomId) || '';
+  let hadWork = false, part = 'test', title = '';
+  const rm = targetRoom ? roomById(targetRoom) : null;
+  if(rm) title = rm.title || '';
+  if(S.run && (!targetRoom || S.run.roomId === targetRoom)){
+    hadWork = true;
+    part = S.run.kind === 'exam' ? 'exam' : 'test';
+    title = (S.run.test && S.run.test.title) || title;
+    closeOverlays(); stopTimer();
+    S.run = null; S.rhud = null; dropRunSave();
+    if(window.KUProctorGuard && window.KUProctorGuard.isActive()) window.KUProctorGuard.stop('annulled');
+  }
+  if(S.pendingRun && (!targetRoom || S.pendingRun.roomId === targetRoom)){
+    hadWork = true; S.pendingRun = null; dropRunSave();
+  }
+  if(targetRoom && draftGet(targetRoom).trim() && !writingFor(targetRoom, ME.id)){
+    hadWork = true; part = 'writing'; draftSet(targetRoom, '');
+  }
+  if(hadWork && targetRoom && SYNC && SYNC.token){
+    fetch('api/proctor/annul', {
+      method: 'POST',
+      headers: { 'Content-Type':'application/json', 'Authorization':'Bearer ' + SYNC.token },
+      cache: 'no-store',
+      body: JSON.stringify({ roomId:targetRoom, part, examTitle:title, reason:'session_expired' })
+    }).catch(() => {});
+  }
+  const onTarget = (S.view === 'run') || (S.view === 'room' && S.params && S.params.id === targetRoom);
+  if(hadWork || onTarget){
+    toast(msg || L('Время сессии вышло — несданная часть работы закрыта и аннулирована.', 'Session ended — unsubmitted work was closed and annulled.', 'Сессия уақыты бітті — тапсырылмаған бөлім жойылды.'));
+    go('session', {}, { force:true, replace:true });
+  } else if(S.view === 'session' || S.view === 'exam'){
+    render();
+  }
+}
 function updateTimer(){
   const r = S.run; if(!r) return;
+  const rm = roomById(r.roomId);
+  if(ME && ME.role === 'student' && rm && Number.isFinite(rm.endAt) && Date.now() >= rm.endAt){
+    annulCurrentSession(rm.id);
+    return;
+  }
   const el = runElapsed(r), lim = r.test.timeLimit * 60000;
+  const roomLeft = rm && Number.isFinite(rm.endAt) ? (rm.endAt - Date.now()) : Infinity;
   if(lim > 0 && lim - el <= 0){ finish(true); return; }
   const tm = document.getElementById('tm'); if(!tm) return;
-  if(lim > 0){
-    const left = lim - el, low = left < Math.min(60000, lim * .2);
+  if(lim > 0 || Number.isFinite(roomLeft)){
+    const testLeft = lim > 0 ? (lim - el) : Infinity;
+    const left = Math.max(0, Math.min(testLeft, roomLeft));
+    const refLim = lim > 0 ? lim : Math.max(1, roomLeft);
+    const low = left < Math.min(60000, refLim * .2);
     tm.querySelector('b').textContent = fmtT(left); tm.classList.toggle('low', low); tm.classList.toggle('hid', !SHOW_TIMER && left > 60000);
-    const tl = document.getElementById('tline'); if(tl){ tl.firstElementChild.style.width = (left / lim * 100) + '%'; tl.classList.toggle('low', low); }
+    const tl = document.getElementById('tline'); if(tl && lim > 0){ tl.firstElementChild.style.width = (Math.min(1, left / lim) * 100) + '%'; tl.classList.toggle('low', low); }
   } else { tm.querySelector('b').textContent = fmtT(el); tm.classList.toggle('hid', !SHOW_TIMER); }
 }
 function answerUI(q, i, a, aux){
@@ -2848,11 +2924,18 @@ async function finish(auto){
     try{
       const body = r.kind === 'exam'
         ? { roomId:r.roomId, testId:t.id, answers:r.answers, exam:true, auto:!!auto }
-        : { roomId:r.roomId, testId:t.id, answers:t.questions.map((_, i) => r.answers[i] ?? null), times:t.questions.map((_, i) => r.qTime[i] || 0), auto:!!auto };
+        : { roomId:r.roomId, testId:t.id, answers:t.questions.map((q, i) => {
+            const a = r.answers[i];
+            if(a == null) return null;
+            if(q.type === 'match' && a.map && Array.isArray(q.pairs)) return q.pairs.map((_, j) => a.map[j] ?? null);
+            if(q.type === 'order' && Array.isArray(a) && r.aux && r.aux[i] && Array.isArray(r.aux[i].pool)) return a.map(p => r.aux[i].pool[p] ?? p);
+            return a;
+          }), times:t.questions.map((_, i) => r.qTime[i] || 0), auto:!!auto };
       await examCommand('attempt', body);
       const att = attemptFor(r.roomId, ME.id, t.id);
       if(!att) throw new Error(L('Не удалось сохранить результат', 'Could not save the result', 'Нәтижені сақтау мүмкін болмады'));
       S.run = null; dropRunSave(); S.rvTab = 'all';
+      if(window.KUProctor) window.KUProctor.onRunEnd();
       if(auto) toast(L('Время вышло — тест завершён автоматически', 'Time’s up — the test was finished automatically', 'Уақыт бітті — тест автоматты түрде аяқталды'));
       if(S.view === 'run') go('result', {id:att.id, tab:r.tab, fresh:1}, {force:true, replace:true}); else render();
     }catch(e){ toast(e.message); if(S.view === 'run') startTimer(); }
@@ -2939,8 +3022,10 @@ function roomTileS(r){
   return examTile(r, `<span class="xt-go${done ? ' done' : ''}">${done ? ico('check') + L('Сдано', 'Submitted', 'Тапсырылды') : L('Выполнить', 'Start', 'Орындау')}</span>`, { tap:'openRoom' });
 }
 function vExamS(){
-  const doneRooms = D.rooms.filter(r => roomForUser(r, ME) && xFlow(r) && rrDone(r, ME.id));
-  const rooms = D.rooms.filter(r => studentSees(r, ME) && !(xFlow(r) && rrDone(r, ME.id))).sort((a, b) => (roomEndTs(a) || Infinity) - (roomEndTs(b) || Infinity) || (a.createdAt || 0) - (b.createdAt || 0));
+  const gates = window.KUProctor && typeof window.KUProctor.getGates === 'function' ? window.KUProctor.getGates() : {};
+  const isGateEnded = r => !!(gates[r.id] && gates[r.id].phase === 'ended');
+  const doneRooms = D.rooms.filter(r => roomForUser(r, ME) && xFlow(r) && rrDone(r, ME.id) && !isGateEnded(r) && roomWindow(r).state !== 'ended');
+  const rooms = D.rooms.filter(r => studentSees(r, ME) && !isGateEnded(r) && !(xFlow(r) && rrDone(r, ME.id))).sort((a, b) => (roomEndTs(a) || Infinity) - (roomEndTs(b) || Infinity) || (a.createdAt || 0) - (b.createdAt || 0));
   // вкладки по предметам: у каждого предмета своя табличка экзаменов
   const tabs = SUBJECTS.concat(rooms.some(r => roomSubj(r) === 'other') ? [SUBJ_OTHER] : []);
   const cnt = id => rooms.filter(r => roomSubj(r) === id).length;
@@ -3143,6 +3228,10 @@ function rrStartAsk(id){
 async function rrStart(room){
   let rec = rrExamOf(room); if(!rec) return;
   const secs = rrSkills(room); if(!secs.length){ toast(L('В тесте нет заданий', 'The test has no tasks', 'Тестте тапсырма жоқ')); return; }
+  if(ME.role === 'student' && window.KUProctorGuard){
+    const ready = await window.KUProctorGuard.ensureReady({ roomId:room.id, testId:rec.id, examTitle:room.title || rec.title });
+    if(!ready) return;
+  }
   let startState; try{ startState = await examCommand('start', { roomId:room.id, testId:rec.id }); rec = startState.test; }catch(e){ toast(e.message); return; }
   const r = xRunState(rec, { roomId:room.id }), lim = rrLimit(room);
   r.mode = 'room'; r.secs = secs; r.sec = 0; r.reach = 0; r.test.timeLimit = lim;
@@ -3241,6 +3330,7 @@ async function finishRoom(auto){
       }
     }catch(e){ toast(e.message); if(S.view === 'run') startTimer(); return; }
     S.run = null; S.rhud = null; dropRunSave();
+    if(window.KUProctor) window.KUProctor.onRunEnd();
     toast(auto ? L('Время вышло — тест сдан автоматически', 'Time is up — the test was submitted automatically', 'Уақыт бітті — тест автоматты түрде тапсырылды') : L('Тест сдан', 'Test submitted', 'Тест тапсырылды'));
     go('room', { id:room.id }, { force:true, replace:true }); return;
   }
@@ -3329,10 +3419,11 @@ function roomCardT(r){
   const st = roomStudents(r), prs = st.map(u => progress(r, u.id));
   const started = prs.filter(p => p.started).length, sub = prs.filter(p => p.submitted).length, toGrade = prs.reduce((s, p) => s + p.toGrade, 0);
   const qn = D.queue.filter(q => q.roomId === r.id && q.status !== 'done').length;
+  const ended = roomWindow(r).state === 'ended' || Boolean(r.closedEarly);
   // плитка в том же виде, что у студента (цветная шапка с названием и серая полоса); под ней — кому, срок и ход сдачи
-  return `<div class="xpub">${examTile(r, `<span class="xt-go">${ico('eye')}${L('Открыть', 'Open', 'Ашу')}</span>`, { tap:'openRoom' })}
+  return `<div class="xpub">${examTile(r, `<span class="xt-go${ended ? ' done' : ''}">${ico(ended ? 'check' : 'eye')}${ended ? L('История', 'History', 'Тарих') : L('Открыть', 'Open', 'Ашу')}</span>`, { tap:'openRoom' })}
     <div class="meta">${L('Начали', 'Started', 'Бастағандар')}: ${started}/${st.length}<span class="dot">·</span>${L('Сдали всё', 'Fully submitted', 'Толық тапсырғандар')}: ${sub}</div>
-    <div class="chips">${roomCountdown(r)}${roomTimeShort(r) ? `<span class="chip ${roomStateCls(r)}">${ico('clock')}${roomTimeLabel(r)}</span>` : `<span class="chip">${ico('clock')}${L('бессрочно', 'no deadline', 'мерзімсіз')}</span>`}<span class="chip">${ico('users')}${esc(audienceText(r))}</span>${toGrade ? `<span class="chip mid">${ico('pen')}${L('Проверить', 'To grade', 'Тексеру')}: ${toGrade}</span>` : ''}${qn ? `<span class="chip ac">${ico('users')}${L('Очередь', 'Queue', 'Кезек')}: ${qn}</span>` : ''}</div></div>`;
+    <div class="chips">${ended ? `<span class="chip ac">${ico('check')}${r.closedEarly ? L('Завершена досрочно · в истории', 'Ended early · in history', 'Мерзімінен бұрын аяқталды') : L('Завершена · в истории', 'Finished · in history', 'Аяқталды · тарихта')}</span>` : roomCountdown(r)}${roomTimeShort(r) ? `<span class="chip ${roomStateCls(r)}">${ico('clock')}${roomTimeLabel(r)}</span>` : `<span class="chip">${ico('clock')}${L('бессрочно', 'no deadline', 'мерзімсіз')}</span>`}<span class="chip">${ico('users')}${esc(audienceText(r))}</span>${toGrade ? `<span class="chip mid">${ico('pen')}${L('Проверить', 'To grade', 'Тексеру')}: ${toGrade}</span>` : ''}${qn ? `<span class="chip ac">${ico('users')}${L('Очередь', 'Queue', 'Кезек')}: ${qn}</span>` : ''}</div></div>`;
 }
 const qRank = { live:0, called:1, waiting:2 };
 function queueItem(q, showRoom){
@@ -3367,12 +3458,18 @@ function awayWidget(roomId){
     { right:`<span class="chip mid">${list.length}</span>`, cls:'awaywidget' });
 }
 function vExamT(){
-  const rooms = myRooms();
+  const allMine = myRooms();
+  const rooms = allMine.filter(r => !isRoomEnded(r));
+  const finishedCount = allMine.length - rooms.length;
   const list = rooms.length ? `<div class="xtiles" id="issuedTiles">${rooms.map(r => `<div data-room-groups="${esc(r.subgroups.length ? r.subgroups.join(' ') : 'все все студенты all students')}">${roomCardT(r)}</div>`).join('')}</div>`
-    : emptyBox('door', L('Пока ничего не выдано', 'Nothing assigned yet', 'Әзірге ештеңе берілмеген'), L('Опубликованные экзамены появятся здесь: кому, на какой срок и сколько уже сдали.', 'Published exams appear here: to whom, for how long and how many have submitted.', 'Жарияланған емтихандар осында шығады: кімге, қандай мерзімге және қаншасы тапсырды.'));
+    : emptyBox('door', L('Активных заданий сейчас нет', 'No active assignments right now', 'Қазір белсенді тапсырмалар жоқ'),
+        finishedCount
+          ? L(`Завершённые задания (${finishedCount}) перенесены в раздел «Опубликовать экзамен → Опубликованные».`, `Finished assignments (${finishedCount}) are archived in “Publish exam → Published”.`, `Аяқталған тапсырмалар (${finishedCount}) «Емтиханды жариялау → Жарияланғандар» бөлімінде.`)
+          : L('Опубликованные экзамены появятся здесь: кому, на какой срок и сколько уже сдали.', 'Published exams appear here: to whom, for how long and how many have submitted.', 'Жарияланған емтихандар осында шығады: кімге, қандай мерзімге және қаншасы тапсырды.'),
+        finishedCount ? `<button class="btn sec" data-act="tab" data-v="publish">${ico('door')}${L('Открыть завершённые', 'Open finished', 'Аяқталғандарды ашу')} (${finishedCount})</button>` : '');
   const waiting = D.queue.filter(q => q.status !== 'done' && ownedByMe(roomById(q.roomId))).length;
-  return header(L('Задания для студентов', 'Student assignments', 'Студенттерге тапсырмалар'), { sub:`${subjName(ME.subject)} · ${L('Выдано экзаменов', 'Exams assigned', 'Берілген емтихандар')}: ${rooms.length} · ${L('в очереди', 'in queue', 'кезекте')}: ${waiting}` }) +
-    cols(awayWidget(null) + W(L('Кому и на какой срок выдано', 'Who has what and until when', 'Кімге және қандай мерзімге берілді'), `<div class="search">${ico('search')}<input class="field" type="search" data-inp="issuedQ" value="${esc(S.issuedQ)}" placeholder="${L('Подгруппа, например ИСУ-24-1', 'Subgroup, e.g. ISU-24-1', 'Топша, мысалы ИСУ-24-1')}" aria-label="${L('Поиск по подгруппе', 'Search by subgroup', 'Топша бойынша іздеу')}"></div><div class="fhint" id="issuedCount" role="status"></div>` + list), queueWidget(null));
+  return header(L('Задания для студентов', 'Student assignments', 'Студенттерге тапсырмалар'), { sub:`${subjName(ME.subject)} · ${L('Активных заданий', 'Active assignments', 'Белсенді тапсырмалар')}: ${rooms.length}${finishedCount ? ` · ${L('завершённых в истории', 'finished in history', 'тарихта аяқталған')}: ${finishedCount}` : ''} · ${L('в очереди', 'in queue', 'кезекте')}: ${waiting}` }) +
+    cols(awayWidget(null) + W(L('Текущие задания для выполнения', 'Active assignments for students', 'Орындауға арналған ағымдағы тапсырмалар'), `<div class="search">${ico('search')}<input class="field" type="search" data-inp="issuedQ" value="${esc(S.issuedQ)}" placeholder="${L('Подгруппа, например ИСУ-24-1', 'Subgroup, e.g. ISU-24-1', 'Топша, мысалы ИСУ-24-1')}" aria-label="${L('Поиск по подгруппе', 'Search by subgroup', 'Топша бойынша іздеу')}"></div><div class="fhint" id="issuedCount" role="status"></div>` + list), queueWidget(null));
 }
 
 /* --- комната (преподаватель): прогресс студентов + очередь --- */
@@ -3404,8 +3501,9 @@ function vRoomT(){
     parts.map(k => `<div class="sumrow"><span class="sico sm">${ico(partIcon(k))}</span><span class="grow">${partName(k)}<small>${
       k === 'test' ? roomTests(r).map(t => esc(t.title)).join(', ') : ONLINE_SKILLS.includes(k) ? L('в онлайн-тесте', 'in the online test', 'онлайн тестте') : k === 'writing' ? `${L('минимум', 'minimum', 'кемінде')} ${wordsTxt(r.writing.minWords)}${+r.writing.minutes > 0 ? ` · ${r.writing.minutes} ${L('мин', 'min', 'мин')}` : ''}` : `${r.speaking.minutes} ${L('мин на ответ', 'min per answer', 'мин жауапқа')} · ${spOrderName(spOrder(r))}`}</small></span><b class="num">${fmtN(r[k].max)}</b></div>`).join('') +
     `<div class="sumtotal"><span class="grow">${L('Максимум', 'Maximum', 'Максимум')}</span><b class="num">${fmtN(roomMax(r))}</b></div>
-    <div class="btns col"><button class="btn sec" data-act="editRoom" data-id="${r.id}">${ico('edit')}${L('Редактировать', 'Edit', 'Өңдеу')}</button></div>`);
-  return header(r.title, { back:'exam', sub:`<span class="chip ${roomStateCls(r)}">${ico('clock')}${roomTimeLabel(r)}</span>${roomCountdown(r)}` }) +
+    <div class="btns col">${roomWindow(r).state !== 'ended' && !r.closedEarly ? `<button class="btn danger" data-act="endSessionEarly" data-id="${r.id}">${ico('stop')}${L('Завершить сессию досрочно', 'End session early', 'Сессияны мерзімінен бұрын аяқтау')}</button>` : `<div class="statebox done">${ico('check')}<div><b>${r.closedEarly ? L('Завершена досрочно · в истории', 'Ended early · in history', 'Мерзімінен бұрын аяқталды · тарихта') : L('Сессия завершена · в истории', 'Session finished · in history', 'Сессия аяқталды · тарихта')}</b><div class="sub">${L('Скрыта у студентов. Все сданные работы доступны выше для проверки.', 'Hidden from students. All submitted works stay available above for grading.', 'Студенттерден жасырылған. Тапсырылған жұмыстар жоғарыда сақталған.')}</div></div></div>`}<button class="btn sec" data-act="editRoom" data-id="${r.id}">${ico('edit')}${L('Редактировать', 'Edit', 'Өңдеу')}</button></div>`);
+  const endedHead = roomWindow(r).state === 'ended' || Boolean(r.closedEarly);
+  return header(r.title, { back:'exam', sub:`<span class="chip ${endedHead ? 'ac' : roomStateCls(r)}">${ico(endedHead ? 'check' : 'clock')}${endedHead ? (r.closedEarly ? L('Завершена досрочно · в истории', 'Ended early · in history', 'Мерзімінен бұрын аяқталды') : L('Завершена · в истории', 'Finished · in history', 'Аяқталды · тарихта')) : roomTimeLabel(r)}</span>${endedHead ? '' : roomCountdown(r)}` }) +
     awayWidget(r.id) + W(L('Прогресс студентов', 'Student progress', 'Студенттердің үлгерімі'), table) + `<div class="below">${queueWidget(r.id)}${info}</div>`;
 }
 
@@ -3657,22 +3755,27 @@ function vPublish(){
   const ex = xReady() ? examRecords() : [];
   // готовые экзамены — компактный листаемый список без картинок; плашка в цвете предмета преподавателя
   const pick = ex.length ? `<div class="xlist" style="--sc:${subjOf(ME.subject).color}">${ex.map(t => { const used = xRoomsUsing(t.id).length;
-      return `<div class="xrow"><div class="grow"><b class="ell">${esc(t.title)}</b><small class="ell">${nQ(xAllTasks(t.exam))} · ${timeTxt(t)}${used ? ` · ${L('опубликован', 'published', 'жарияланған')}: ${used}` : ''}</small></div>
+      return `<div class="xrow"><div class="grow"><b class="ell">${esc(t.title)}${t.examType === 'session' ? ` <span class="chip ac" style="margin-left:6px">🎓 ${L('Сессия', 'Session', 'Сессия')}</span>` : ''}</b><small class="ell">${nQ(xAllTasks(t.exam))} · ${timeTxt(t)}${used ? ` · ${L('опубликован', 'published', 'жарияланған')}: ${used}` : ''}</small></div>
         <button type="button" class="xr-ed" data-act="pubEdit" data-id="${t.id}" aria-label="${L('Изменить задания', 'Edit tasks', 'Тапсырмаларды өзгерту')}" title="${L('Изменить задания', 'Edit tasks', 'Тапсырмаларды өзгерту')}">${ico('edit')}</button><button type="button" class="xr-go" data-act="pubExam" data-id="${t.id}">${L('Опубликовать', 'Publish', 'Жариялау')}</button></div>`; }).join('')}</div>`
     : emptyBox('doc', L('Готовых экзаменов нет', 'No ready exams', 'Дайын емтихандар жоқ'), L('Создайте экзамен или загрузите документ Word во вкладке «Редактор» — он появится здесь.', 'Create an exam or upload a Word document in the Editor tab — it will appear here.', '«Редактор» қойындысында емтихан жасаңыз немесе Word құжатын жүктеңіз — ол осында шығады.'), `<button class="btn" data-act="tab" data-v="xbList">${ico('doc')}${L('Открыть редактор', 'Open the editor', 'Редакторды ашу')}</button>`);
-  const mine = myRooms();
-  // опубликованные — в том же виде, что у студента (цветная шапка с названием и серая полоса), под плиткой — кому и на какой срок
-  const pubs = mine.length ? `<div class="xtiles" id="publishedTiles">${mine.map(r => { const qn = D.queue.filter(q => q.roomId === r.id && q.status !== 'done').length;
-    return `<div class="xpub" data-room-title="${esc(r.title.toLocaleLowerCase())}">${examTile(r, `<span class="xt-go">${ico('users')}${L('Очередь', 'Queue', 'Кезек')}${qn ? ` · ${qn}` : ''}</span><button type="button" class="xt-more" data-act="editRoom" data-id="${r.id}" aria-label="${L('Изменить', 'Edit', 'Өзгерту')}" title="${L('Изменить', 'Edit', 'Өзгерту')}">${ico('edit')}</button><button type="button" class="xt-more" data-act="roomMenu" data-id="${r.id}" aria-label="${L('Действия', 'Actions', 'Әрекеттер')}">${ico('more')}</button>`, { tap:'openRoom' })}
-      <div class="meta">${L('максимум', 'max', 'максимум')} ${pts(roomMax(r))}<span class="dot">·</span>${roomSkills(r).map(k => partShort(k) + ' ' + fmtN(r[k].max)).join(', ')}</div>
-      <div class="chips"><span class="chip ${roomStateCls(r)}">${ico('clock')}${roomTimeShort(r) ? roomTimeLabel(r) : L('бессрочно', 'no deadline', 'мерзімсіз')}</span><span class="chip">${ico('users')}${esc(audienceText(r))}</span></div></div>`; }).join('')}</div>`
-    : `<div class="cal-empty">${L('Опубликованных экзаменов пока нет.', 'No published exams yet.', 'Әзірге жарияланған емтихандар жоқ.')}</div>`;
+  const mine = myRooms().filter(r => isRoomEnded(r)).sort((a, b) => (b.endedAt || b.endAt || b.createdAt || 0) - (a.endedAt || a.endAt || a.createdAt || 0));
+  const activeCount = myRooms().length - mine.length;
+  // в «Опубликованные» попадают уже завершённые задания и сессии (история); текущие активные находятся в «Задания для студентов»
+  const pubs = mine.length ? `<div class="xtiles" id="publishedTiles">${mine.map(r => {
+    const st = roomStudents(r), prs = st.map(u => progress(r, u.id));
+    const sub = prs.filter(p => p.submitted).length, toGrade = prs.reduce((s, p) => s + p.toGrade, 0);
+    return `<div class="xpub" data-room-title="${esc(r.title.toLocaleLowerCase())}">${examTile(r, `<span class="xt-go done">${ico('check')}${L('История', 'History', 'Тарих')}</span><button type="button" class="xt-more" data-act="roomMenu" data-id="${r.id}" aria-label="${L('Действия', 'Actions', 'Әрекеттер')}">${ico('more')}</button>`, { tap:'openRoom' })}
+      <div class="meta">${L('Сдали', 'Submitted', 'Тапсырды')}: ${sub}/${st.length}<span class="dot">·</span>${L('максимум', 'max', 'максимум')} ${pts(roomMax(r))}</div>
+      <div class="chips"><span class="chip ac">${ico('check')}${r.closedEarly ? L('Завершена досрочно', 'Ended early', 'Мерзімінен бұрын аяқталды') : L('Завершена', 'Finished', 'Аяқталды')}</span><span class="chip">${ico('clock')}${roomTimeLabel(r)}</span><span class="chip">${ico('users')}${esc(audienceText(r))}</span>${toGrade ? `<span class="chip mid">${ico('pen')}${L('Проверить', 'To grade', 'Тексеру')}: ${toGrade}</span>` : ''}</div></div>`; }).join('')}</div>`
+    : `<div class="cal-empty">${activeCount
+        ? L(`Завершённых заданий пока нет. Текущие активные (${activeCount}) находятся в разделе «Задания для студентов».`, `No finished assignments yet. Active ones (${activeCount}) are in “Student assignments”.`, `Аяқталған тапсырмалар әлі жоқ. Белсенділері (${activeCount}) «Студенттерге тапсырмалар» бөлімінде.`)
+        : L('Завершённых опубликованных экзаменов пока нет.', 'No finished published exams yet.', 'Әзірге аяқталған жарияланған емтихандар жоқ.')}</div>`;
   const how = W(L('Как опубликовать', 'How to publish', 'Қалай жариялау керек'), `<button type="button" class="btn block pub-big" data-act="newRoom">${ico('plus')}${L('Опубликовать экзамен', 'Publish an exam', 'Емтиханды жариялау')}</button><ol class="steps">
     <li><b>${L('Кому и когда', 'Who and when', 'Кімге және қашан')}</b><span>${L('Группы, название и описание, какой тест, длительность и дата публикации.', 'Groups, title and description, which test, duration and publication date.', 'Топтар, атауы мен сипаттама, қай тест, ұзақтығы және жариялау күні.')}</span></li>
     <li><b>${L('Порядок, баллы и время', 'Order, points and time', 'Рет, ұпай және уақыт')}</b><span>${L('Как в последнем кружке редактора: навыки перетаскиваются, баллы и время задаются для каждого. Студент проходит навыки в этом порядке.', 'As in the last editor step: drag skills, set points and time for each. Students take the skills in this order.', 'Редактордың соңғы қадамындағыдай: дағдыларды сүйреп, әрқайсысына ұпай мен уақыт беріңіз. Студент дағдыларды осы ретпен өтеді.')}</span></li>
     <li><b>${L('Очередь на спикинг', 'Speaking queue', 'Спикинг кезегі')}</b><span>${L('Нажмите на опубликованный экзамен — откроется очередь: вызов, «подошёл», таймер и баллы с пояснением.', 'Click a published exam to open its queue: call, “arrived”, timer and score with a comment.', 'Жарияланған емтиханды басыңыз — кезек ашылады: шақыру, «келді», таймер және түсіндірмесі бар ұпай.')}</span></li></ol>`);
   return header(L('Опубликовать экзамен', 'Publish exam', 'Емтиханды жариялау'), { sub:subjName(ME.subject) + ' · ' + L('готовый экзамен → аудитория, срок, баллы и порядок навыков', 'a ready exam → audience, duration, points and skill order', 'дайын емтихан → аудитория, мерзім, ұпай және дағдылар реті') }) +
-    cols(W(L('Готовые экзамены', 'Ready exams', 'Дайын емтихандар'), pick, { right:`<span class="chip">${ex.length}</span>` }) + W(L('Опубликованные', 'Published', 'Жарияланғандар'), `<div class="search">${ico('search')}<input class="field" type="search" data-inp="publishedQ" value="${esc(S.publishedQ)}" placeholder="${L('Найти экзамен по названию', 'Find exam by title', 'Емтихан атауы бойынша іздеу')}" aria-label="${L('Поиск опубликованного экзамена', 'Search published exams', 'Жарияланған емтиханды іздеу')}"></div><div class="fhint" id="publishedCount" role="status"></div>` + pubs, { right:`<span class="chip">${mine.length}</span>` }), how);
+    cols(W(L('Готовые экзамены', 'Ready exams', 'Дайын емтихандар'), pick, { right:`<span class="chip">${ex.length}</span>` }) + W(L('Опубликованные (завершённые)', 'Published (finished)', 'Жарияланған (аяқталғандар)'), `<div class="search">${ico('search')}<input class="field" type="search" data-inp="publishedQ" value="${esc(S.publishedQ)}" placeholder="${L('Найти завершённый экзамен по названию', 'Find finished exam by title', 'Аяқталған емтиханды атауы бойынша іздеу')}" aria-label="${L('Поиск опубликованного экзамена', 'Search published exams', 'Жарияланған емтиханды іздеу')}"></div><div class="fhint" id="publishedCount" role="status"></div>` + pubs, { right:`<span class="chip">${mine.length}</span>` }), how);
 }
 /* ---------- мастер публикации: те же кружки внизу, что и в редакторе ----------
    1-й кружок (два человечка) — кому, название, обложка и описание, экзамен, длительность и дата публикации;
@@ -3703,9 +3806,12 @@ function pubWhoStep(d, xe){
       <div class="presets dur" role="radiogroup" aria-label="${L('Когда опубликовать', 'When to publish', 'Қашан жариялау')}"><button type="button" role="radio" aria-checked="${when === 'now'}" class="${when === 'now' ? 'on' : ''}" data-act="pubWhen" data-v="now">${L('Сейчас', 'Now', 'Қазір')}</button><button type="button" role="radio" aria-checked="${when === 'at'}" class="${when === 'at' ? 'on' : ''}" data-act="pubWhen" data-v="at">${L('Назначить дату и время', 'Schedule date and time', 'Күні мен уақытын белгілеу')}</button></div>
       ${when === 'at' ? `<label class="f" for="rf-examStart">${L('Дата и время публикации', 'Publication date and time', 'Жариялау күні мен уақыты')}</label><input class="field" id="rf-examStart" type="datetime-local" value="${esc(d.examStart || '')}" data-rpath="examStart">`
         : `<div class="fhint">${L('Студенты увидят экзамен сразу после публикации.', 'Students see the exam right after publishing.', 'Студенттер емтиханды жариялағаннан кейін бірден көреді.')}</div>`}`;
-  const pick = exams.length ? `<div class="picklist">${exams.map(t => `<label class="pick"><input type="radio" name="roomExam" data-chg="roomExam" data-id="${t.id}" ${xe && xe.id === t.id ? 'checked' : ''}><span class="grow"><b>${esc(t.title)}</b><small>${nQ(xAllTasks(t.exam))} · ${XM.activeSections(t.exam).map(k => xSecLabel(k)).join(', ') || '—'}</small></span></label>`).join('')}</div>`
+  const pick = exams.length ? `<div class="picklist">${exams.map(t => `<label class="pick"><input type="radio" name="roomExam" data-chg="roomExam" data-id="${t.id}" ${xe && xe.id === t.id ? 'checked' : ''}><span class="grow"><b>${esc(t.title)}${t.examType === 'session' ? ` <span class="chip ac" style="margin-left:6px">🎓 ${L('Сессия', 'Session', 'Сессия')}</span>` : ''}</b><small>${nQ(xAllTasks(t.exam))} · ${XM.activeSections(t.exam).map(k => xSecLabel(k)).join(', ') || '—'}</small></span></label>`).join('')}</div>`
     : `<div class="note">${ico('alert')}<span>${L('Готовых экзаменов нет — создайте их во вкладке «Редактор».', 'No ready exams — create them in the Editor tab.', 'Дайын емтихандар жоқ — оларды «Редактор» қойындысында жасаңыз.')}</span></div>`;
-  return `<div class="card"><div class="card-h"><h3>${L('Кому', 'Who', 'Кімге')}</h3></div>${audienceField(d)}</div>
+  const isSes = d.forSession !== undefined ? !!d.forSession : !!(xe && xe.examType === 'session');
+  return `<div class="card"><div class="card-h"><h3>${L('Формат проведения', 'Format', 'Өткізу форматы')}</h3><span class="chip ${isSes ? 'ac' : ''}">${isSes ? '🎓 ' + L('Экзаменационная сессия', 'Exam session', 'Емтихан сессиясы') : L('Обычное задание', 'Regular exam', 'Қалыпты тапсырма')}</span></div>
+      ${examTypePickerHTML(isSes, 'pubExamType')}</div>
+    <div class="card"><div class="card-h"><h3>${L('Кому', 'Who', 'Кімге')}</h3></div>${audienceField(d)}</div>
     <div class="card"><div class="card-h"><h3>${L('Для студентов', 'For students', 'Студенттерге')}</h3></div>
       <label class="f" for="rf-title" style="margin-top:0">${L('Название для студентов', 'Title for students', 'Студенттерге арналған атау')}</label><input class="field" id="rf-title" value="${esc(d.title)}" data-rpath="title" placeholder="${L('Например: Итоговый экзамен', 'e.g. Final exam', 'Мысалы: Қорытынды емтихан')}">
       <label class="f" for="rf-description">${L('Описание', 'Description', 'Сипаттама')}</label><textarea class="field pub-desc" id="rf-description" data-rpath="description" rows="5" placeholder="${L('Что ждёт студента: темы, правила, что взять с собой…', 'What awaits the student: topics, rules, what to bring…', 'Студентті не күтеді: тақырыптар, ережелер…')}">${esc(d.description || '')}</textarea></div>
@@ -3752,6 +3858,7 @@ function pubFinish(){
   roomSkills(d).forEach(k => { if(+rec.exam.settings.skillPoints[k] > 0) d[k].max = +rec.exam.settings.skillPoints[k]; });
   d.speaking.minutes = +rec.exam.settings.skillTime.speaking > 0 ? +rec.exam.settings.skillTime.speaking : (+keepMin || 5);
   d.speaking.order = 'any'; d.xorder = wzSkills(rec.exam); d.xmode = 1; // порядок навыков для прохождения студентом
+  d.forSession = d.forSession !== undefined ? !!d.forSession : rec.examType === 'session';
   if(pubWhen(d) === 'now' && !roomById(d.id)) d.examStart = '';
   { const wp = xPartFrom(XM.normalize(clone(rec.exam)), 'writing'); if(wp) d.writing.minWords = wp.minWords || 0; }
   if(d.writing.on && !String(d.writing.prompt || '').trim()) d.writing.prompt = xSecName(rec.exam, 'writing');
@@ -4211,9 +4318,29 @@ function wzLive(){
   wzSkills(e).forEach(k => set('wzTp-' + k, fmtN(wzTaskPts(e, k))));
 }
 
+function examTypePickerHTML(isSes, act){
+  return `<div class="pr-type-grid" role="radiogroup" aria-label="${L('Тип задания', 'Task type', 'Тапсырма түрі')}">
+    <button type="button" role="radio" aria-checked="${!isSes}" class="pr-type-card ${!isSes ? 'on' : ''}" data-act="${act}" data-v="regular">
+      <span class="pr-type-ico">📝</span>
+      <span class="pr-type-body">
+        <b>${L('Обычное задание / тест', 'Regular assignment / test', 'Қалыпты тапсырма / тест')}</b>
+        <small>${L('Текущий контроль, рубежная или практическая работа.', 'Regular quiz, practice, or mid-term check.', 'Ағымдағы бақылау немесе практикалық жұмыс.')}</small>
+      </span>
+      <span class="pr-type-check">${ico('check')}</span>
+    </button>
+    <button type="button" role="radio" aria-checked="${isSes}" class="pr-type-card ${isSes ? 'on' : ''}" data-act="${act}" data-v="session">
+      <span class="pr-type-ico">🎓</span>
+      <span class="pr-type-body">
+        <b>${L('Задание для сессии', 'Exam session task', 'Сессияға арналған тапсырма')}</b>
+        <small>${L('Попадает в раздел «Сессия»: зал ожидания, камера, весь экран и допуск опоздавших.', 'Listed in Session: waiting room, mandatory camera, full screen, latecomer approval.', '«Сессия» бөлімінде: күту залы, камера, бүкіл экран және кешіккендерге рұқсат.')}</small>
+      </span>
+      <span class="pr-type-check">${ico('check')}</span>
+    </button>
+  </div>`;
+}
 /* --- содержимое шагов --- */
 function wzSkillsStep(rec){
-  const e = rec.exam, st = e.settings, w = S.wiz;
+  const e = rec.exam, st = e.settings, w = S.wiz, isSes = rec.examType === 'session';
   const tiles = XM.SECTION_TYPES.map(k => { const on = !!st.enabled[k], c = xGraded(e, k).length;
     return `<button type="button" class="wz-sk ${on ? 'on' : ''}" data-act="wzSkill" data-k="${k}" aria-pressed="${on}">
       <span class="wz-sk-c">${wzIco(k)}</span><b>${esc(xSecLabel(k))}</b><small>${c ? nQ(c) : xDest(k)}</small><span class="wz-sk-ok">${ico('check')}</span></button>`; }).join('');
@@ -4221,6 +4348,8 @@ function wzSkillsStep(rec){
       <input class="field tb-title" value="${esc(e.title)}" data-xp="exam.title" placeholder="${L('Название, например: Итоговая работа по английскому', 'Title, e.g. English final test', 'Атауы, мысалы: Ағылшын тілінен қорытынды жұмыс')}" aria-label="${L('Название экзамена', 'Exam title', 'Емтихан атауы')}">
       ${xIn('exam.subtitle', e.subtitle, L('Подзаголовок (группа, вариант)', 'Subtitle (group, version)', 'Тақырыпша (топ, нұсқа)'))}
       ${xTa('exam.instructions', e.instructions, L('Общая инструкция', 'General instructions', 'Жалпы нұсқау'), { rows:2 })}</div>
+    <div class="card"><div class="card-h"><h3>${L('Тип задания', 'Task type', 'Тапсырма түрі')}</h3><span class="chip ${isSes ? 'ac' : ''}">${isSes ? '🎓 ' + L('Для сессии', 'For session', 'Сессия үшін') : L('Обычное', 'Regular', 'Қалыпты')}</span></div>
+      ${examTypePickerHTML(isSes, 'wzExamType')}</div>
     <div class="card"><div class="card-h"><h3>${L('Какие навыки проверяет экзамен', 'Which skills the exam checks', 'Емтихан қандай дағдыларды тексереді')}</h3><span class="chip ac">${wzSkills(e).length} / 5</span></div>
       <div class="wz-sks">${tiles}</div>
       <div class="fhint">${w.phase === 'prep' ? L('Отметьте навыки и нажмите стрелку справа — для каждого навыка появится свой шаг.', 'Tick the skills and press the right arrow — each skill gets its own step.', 'Дағдыларды белгілеп, оң жақтағы көрсеткіні басыңыз — әр дағдыға жеке қадам шығады.')
@@ -4309,7 +4438,7 @@ document.addEventListener('click', e => { if(!e.target.closest('.wz-tab')) docum
 /* --- стартовый экран редактора: две большие кнопки и список созданных экзаменов --- */
 function vXbHome(){
   const list = examRecords(), sc = subjOf(ME.subject).color;
-  const rows = list.length ? `<div class="xlist xh-list" style="--sc:${sc}">${list.map(t => `<div class="xrow"><div class="grow"><b class="ell">${esc(t.title || L('Без названия', 'Untitled', 'Атаусыз'))}</b><small class="ell">${nQ(xAllTasks(t.exam))} · ${timeTxt(t)} · ${XM.activeSections(t.exam).map(k => xSecLabel(k)).join(', ') || '—'}</small></div>
+  const rows = list.length ? `<div class="xlist xh-list" style="--sc:${sc}">${list.map(t => `<div class="xrow"><div class="grow"><b class="ell">${esc(t.title || L('Без названия', 'Untitled', 'Атаусыз'))}${t.examType === 'session' ? ` <span class="chip ac" style="margin-left:6px">🎓 ${L('Сессия', 'Session', 'Сессия')}</span>` : ''}</b><small class="ell">${nQ(xAllTasks(t.exam))} · ${timeTxt(t)} · ${XM.activeSections(t.exam).map(k => xSecLabel(k)).join(', ') || '—'}</small></div>
       <button type="button" class="xr-ib" data-act="xEdit" data-id="${t.id}" title="${L('Редактировать', 'Edit', 'Өңдеу')}" aria-label="${L('Редактировать', 'Edit', 'Өңдеу')}: ${esc(t.title)}">${ico('edit')}</button>
       <button type="button" class="xr-ib" data-act="xListExport" data-id="${t.id}" title="${L('Выгрузить в Word', 'Export to Word', 'Word-қа шығару')}" aria-label="${L('Выгрузить в Word', 'Export to Word', 'Word-қа шығару')}: ${esc(t.title)}">${ico('up')}</button>
       <button type="button" class="xr-ib" data-act="xListDel" data-id="${t.id}" title="${L('Удалить', 'Delete', 'Жою')}" aria-label="${L('Удалить', 'Delete', 'Жою')}: ${esc(t.title)}">${ico('x')}</button></div>`).join('')}</div>`
@@ -4683,7 +4812,7 @@ function xRoomFrom(rec){
   const e = XM.normalize(rec.exam), keyless = xOnlineTasks(e).filter(t => !xKeyed(t)).length;
   if(!xOnlineTasks(e).length && !xHasPart(e, 'writing') && !xHasPart(e, 'speaking')){ toast(L('В экзамене нет заданий для комнаты', 'The exam has no tasks for a room', 'Емтиханда бөлмеге арналған тапсырмалар жоқ')); return; }
   const doIt = () => { const d = newRoom(); d.title = ''; xFillRoom(d, rec, true, 100);
-    d.subject = rec.subject || d.subject; d.ownerId = rec.ownerId || d.ownerId;
+    d.subject = rec.subject || d.subject; d.ownerId = rec.ownerId || d.ownerId; d.forSession = rec.examType === 'session';
     d.cover = ''; // обложки больше не используются
     S.rdraft = d; S.rdraftBase = ''; S.errors = [];
     go('roomEditor', { id:d.id, isNew:true }, { force:true });
@@ -4714,6 +4843,8 @@ const XACT = {
   wzPrev: () => { if(S.wiz) wzGo(S.wiz.step - 1); },
   wzGo: el => wzGo(+el.dataset.i),
   wzSkill: el => wzSkill(el.dataset.k),
+  wzExamType: el => { if(S.xdraft){ S.xdraft.examType = el.dataset.v === 'session' ? 'session' : 'regular'; xChanged(); } },
+  pubExamType: el => { if(S.rdraft){ S.rdraft.forSession = el.dataset.v === 'session'; render(); } },
   wzExit: () => wzLeave(false),
   rrStart: el => rrStartAsk(el.dataset.id),
   rrGo: el => rrGo(+el.dataset.i),
@@ -4932,6 +5063,20 @@ const ACT = {
   // комнаты и студенты
   newRoom: () => newRoomDraft(),
   editRoom: el => openRoomEditor(el.dataset.id),
+  endSessionEarly: el => {
+    const id = el.dataset.id; if(!id) return;
+    ask(
+      L('Завершить сессию досрочно?', 'End session early?', 'Сессияны мерзімінен бұрын аяқтау керек пе?'),
+      L('Сессия сразу исчезнет у студентов и останется у вас в истории как завершённая. Сданные работы сохранятся, а незавершённые части аннулируются.', 'The session will disappear for students and stay in your history as finished. Submitted works are kept; unsubmitted parts will be annulled.', 'Сессия студенттерден бірден жоғалады және тарихыңызда сақталады. Тапсырылған жұмыстар сақталады, аяқталмаған бөлімдер жойылады.'),
+      L('Завершить досрочно', 'End early', 'Аяқтау'),
+      () => {
+        if(window.KUProctor && typeof window.KUProctor.manageLobby === 'function'){
+          window.KUProctor.manageLobby(id, 'end_session');
+        }
+      },
+      { danger:true }
+    );
+  },
   roomMenu: el => roomMenu(el.dataset.id),
   audPick: () => audPicker(),
   audDel: el => { const d = S.rdraft; if(!d) return; const pre = el.dataset.c + '-'; d.subgroups = d.subgroups.filter(g => !g.startsWith(pre)); d.courses = d.courses.filter(c => c !== el.dataset.c); render(); },
@@ -5104,7 +5249,7 @@ document.addEventListener('change', e => {
   if(el.dataset.xa && el.tagName === 'SELECT') xAnswerInput(el);
   if(el.dataset.ximp === 'seg') xImpRebuild(+el.dataset.i, el.value);
   if(el.dataset.chg === 'roomExam' && S.rdraft){ const t = testById(el.dataset.id), d = S.rdraft, prev = xRoomExam(d);
-    if(isExamT(t)){ if(prev && d.title === prev.title) d.title = ''; xFillRoom(d, t, true, roomMax(d) || 100); render(); } }
+    if(isExamT(t)){ if(prev && d.title === prev.title) d.title = ''; d.forSession = t.examType === 'session'; xFillRoom(d, t, true, roomMax(d) || 100); render(); } }
   if(el.dataset.chg === 'roomTest' && S.rdraft){ const ids = S.rdraft.test.testIds, id = el.dataset.id;
     S.rdraft.test.testIds = el.checked ? (ids.includes(id) ? ids : ids.concat(id)) : ids.filter(x => x !== id); render(); }
 });
@@ -5240,6 +5385,7 @@ document.addEventListener('keydown', e => {
   const el = e.target;
   if((e.key === 'Enter' || e.key === ' ') && el.getAttribute && el.getAttribute('role') === 'button' && el.dataset.act){ e.preventDefault(); el.click(); return; }
   if(S.view !== 'run' || !S.run) return;
+  if(window.KUProctorGuard && window.KUProctorGuard.isBlocked()) return;
   if(S.run.kind === 'exam'){ // экзамен: Enter в пропуске — к следующему пропуску, остальные сочетания не перехватываются
     if(e.key === 'Enter' && el.classList && el.classList.contains('gapin')){ e.preventDefault(); const all = [...app.querySelectorAll('.gapin')], nx = all[all.indexOf(el) + 1]; if(nx) nx.focus(); }
     return; }
@@ -5257,7 +5403,7 @@ document.addEventListener('keydown', e => {
 });
 
 /* ---------- синхронизация между вкладками ---------- */
-const LIVE = { publish:1, exam:1, room:1, grade:1, scores:1, results:1, editorList:1, builder:1, result:1, xbList:1 };
+const LIVE = { publish:1, exam:1, proctor:1, session:1, room:1, grade:1, scores:1, results:1, editorList:1, builder:1, result:1, xbList:1 };
 const fieldFocused = () => { const a = document.activeElement; return !!a && app.contains(a) && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName) && a.type !== 'checkbox' && a.type !== 'radio'; };
 window.addEventListener('storage', e => {
   if(e.key === THEME_KEY || e.key === MODE_KEY){ COLOR = colorOf(lsGet(THEME_KEY)); const m = lsGet(MODE_KEY); MODE = MODES.includes(m) ? m : 'auto'; applyTheme(); render(); refreshSettings(); }
@@ -5274,14 +5420,23 @@ window.addEventListener('pagehide', () => { try{ tmPresence(true); }catch(e){} }
   if(ME) applyTheme(); // настройки пользователя (размер текста, контраст, анимация)
   if(ME){ const pr = loadRun(); S.pendingRun = pr && testById(pr.test.id) ? pr : null; }
   let hs = null; try{ hs = history.state; }catch(e){}
-  const VIEWS = ['publish','exam','room','result','results','editorList','editor','builder','roomEditor','scores','grade','xbList','xbEditor','xbImport','xbPreview'];
+  const VIEWS = ['publish','exam','proctor','session','room','result','results','editorList','editor','builder','roomEditor','scores','grade','xbList','xbEditor','xbImport','xbPreview'];
   if(ME && hs && VIEWS.includes(hs.view)){ S.view = hs.view; S.params = hs.params || {}; render(); return; }
   S.view = 'login';
   try{ history.replaceState({view:S.view, params:{}, depth:(hs && hs.depth) || 0}, ''); }catch(e){ HIST = false; }
   render();
 })();
 syncStart().catch(e => { console.error('[exam-sync] session restore:', e); render(); });
-// доступ для автотестов
+// мост для внешних модулей proctor/ и автотестов
+Object.defineProperties(window, {
+  ME: { get(){ return ME; }, configurable:true },
+  D: { get(){ return D; }, configurable:true },
+  S: { get(){ return S; }, configurable:true },
+  SYNC: { get(){ return SYNC; }, configurable:true }
+});
+window.esc = esc; window.L = L; window.toast = toast; window.go = go; window.finish = finish; window.ask = ask; window.render = render;
+window.roomWindow = roomWindow; window.syncPush = syncPush; window.isAnswered = isAnswered; window.xAnswered = xAnswered;
+window.roomStudents = roomStudents; window.progress = progress; window.floorHalf = floorHalf; window.annulCurrentSession = annulCurrentSession;
 window.__edu = { S, get D(){ return D; }, get ME(){ return ME; }, grade, validateTest, validateRoom, progress, startTest, fmtT, quality, go, GA_TTL, xb:{ xGradeRun, xFillRoom, xPartFrom, xRunState, xOnlineTasks, xMaxOf } };
 
 </script>

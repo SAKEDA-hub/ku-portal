@@ -15,10 +15,18 @@ function studentQuestion(q) {
   const out = { id: q.id, type: q.type, text: q.text, points: q.points };
   if (Array.isArray(q.media)) out.media = q.media.map(({ kind, name, src }) => ({ kind, name, src }));
   if (q.type === 'single' || q.type === 'multi') out.options = q.options;
-  if (q.type === 'order') out.items = sorted(q.items);
+  if (q.type === 'tf' && q.labels) out.labels = q.labels;
+  if (q.type === 'order') {
+    out.items = sorted(q.items);
+    if (q.unit) out.unit = q.unit;
+  }
+  if (q.type === 'gaps') {
+    out.body = String(q.body || '').replace(/\[([^\[\]]*)\]/g, '[]');
+  }
   if (q.type === 'match') {
     const rights = sorted(q.pairs.map(p => p.right));
     out.pairs = q.pairs.map((p, i) => ({ label: p.label, img: p.img, right: rights[i] }));
+    if (q.left) out.left = q.left;
   }
   return out;
 }
@@ -61,7 +69,11 @@ function scoreQuestion(q, answer) {
     }
     case 'match': {
       const rights = sorted(q.pairs.map(p => p.right));
-      const selected = Array.isArray(answer) ? answer : [];
+      const selected = Array.isArray(answer)
+        ? answer
+        : (answer && typeof answer === 'object' && answer.map && typeof answer.map === 'object'
+          ? q.pairs.map((_, i) => answer.map[i] ?? answer.map[String(i)])
+          : []);
       const pairs = [], expected = [], used = new Set();
       let hits = 0;
       q.pairs.forEach((p, i) => {
@@ -73,6 +85,31 @@ function scoreQuestion(q, answer) {
       });
       corr = expected.join('; '); if (!empty) user = pairs.join('; ');
       fraction = q.partial ? hits / q.pairs.length : Number(hits === q.pairs.length);
+      break;
+    }
+    case 'gaps': {
+      const bodyStr = String(q.body || '');
+      const gaps = [];
+      const re = /\[([^\[\]]*)\]/g;
+      let m;
+      while ((m = re.exec(bodyStr))) {
+        gaps.push(m[1].split('/').map(x => x.trim()).filter(Boolean));
+      }
+      const vals = Array.isArray(answer) ? answer.map(v => String(v ?? '').trim().slice(0, 500)) : [];
+      const filled = (list) => {
+        let k = 0;
+        return bodyStr.replace(/\[([^\[\]]*)\]/g, () => '«' + (list[k++] || '…') + '»').replace(/\s+/g, ' ').trim();
+      };
+      corr = filled(gaps.map(g => g[0] || ''));
+      if (vals.some(Boolean)) {
+        empty = false;
+        user = filled(vals);
+        let hits = 0;
+        gaps.forEach((allowed, k) => {
+          if (vals[k] && allowed.some(a => normalized(a, q.caseSensitive) === normalized(vals[k], q.caseSensitive))) hits++;
+        });
+        fraction = !gaps.length ? 0 : q.partial ? hits / gaps.length : Number(hits === gaps.length);
+      }
       break;
     }
     case 'order': {

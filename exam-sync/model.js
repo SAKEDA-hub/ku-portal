@@ -15,7 +15,9 @@ const failing = (status, reason) => { throw new HttpError(status, reason); };
 const deny = () => failing(403, 'Нет доступа к этой операции');
 const invalid = () => failing(400, 'Некорректные данные экзамена');
 const publicUser = u => ({ id: u.id, login: u.login, name: u.name, role: u.role,
-  ...(u.authSource === 'portal' ? { authSource: 'portal', group: u.portalGroup || '', groups: Array.isArray(u.groups) ? u.groups : [] } : {}) });
+  ...(u.authSource === 'portal'
+    ? { authSource: 'portal', group: u.portalGroup || '', groups: Array.isArray(u.groups) ? u.groups : [] }
+    : { ...(u.group ? { group: u.group } : {}), ...(Array.isArray(u.groups) && u.groups.length ? { groups: u.groups } : {}) }) });
 const publicTimer = ({ examTest, ...timer }) => timer;
 const timerId = (room, user, part, test = '') => ['tm', room, user, part, test].join('|');
 const findWork = (map, uid, room, test) => values(map).find(r => r.userId === uid && r.roomId === room && (!test || r.testId === test));
@@ -69,12 +71,14 @@ function view(db, user) {
     const data = Object.fromEntries(collections.map(c => [c, values(db[c])]));
     const groups = new Set((Array.isArray(user.groups) ? user.groups : []).map(groupCode));
     const visibleIds = new Set(data.users.filter(u => u.role === 'student' && studentGroup(u) && groups.has(studentGroup(u))).map(u => u.id));
-    const scopedRoom = room => [...db.attempts.values(), ...db.writings.values(), ...db.queue.values(), ...db.grades.values(), ...db.timers.values()]
-      .some(row => row.roomId === room.id && visibleIds.has(row.userId) && roomHasStudentGroup(room, db.users.get(row.userId)));
     data.users = data.users.filter(u => u.id === user.id || visibleIds.has(u.id)).map(publicUser);
+    // Преподаватель видит только свои комнаты, сессии и работы (без чужих предметов и коллег);
+    // для синтетических демо-комнат (demoKey) сохраняется прежнее поведение базового теста.
     const visibleRooms = new Set(data.rooms.filter(room => {
+      if (room.ownerId === user.id) return true;
+      if (!room.demoKey) return false;
       const assigned = roomGroups(room).map(groupCode).filter(Boolean);
-      return room.ownerId === user.id || (assigned.length ? assigned.some(group => groups.has(group)) : scopedRoom(room));
+      return assigned.some(group => groups.has(group));
     }).map(room => room.id));
     const visibleWork = row => {
       const student = db.users.get(row.userId), room = db.rooms.get(row.roomId);
@@ -281,6 +285,7 @@ function validateTest(t) {
       case 'input': if (!strings(q.answers)) invalid(); break;
       case 'order': if (!strings(q.items)) invalid(); break;
       case 'match': if (!Array.isArray(q.pairs) || !q.pairs.length || q.pairs.length > 200 || !q.pairs.every(p => p && typeof p.right === 'string')) invalid(); break;
+      case 'gaps': if (typeof q.body !== 'string' || !/\[[^\[\]]+\]/.test(q.body)) invalid(); break;
       default: invalid();
     }
   }
@@ -289,11 +294,7 @@ function validateTest(t) {
 function teacherWrite(db, col, row, session, now) {
   const teacher = db.users.get(session.uid);
   const assignedGroups = new Set((Array.isArray(teacher?.groups) ? teacher.groups : []).map(groupCode));
-  const teacherCanAccessRoom = room => {
-    if (!room) return false;
-    if (room.ownerId === session.uid) return true;
-    return roomGroups(room).some(group => assignedGroups.has(groupCode(group)));
-  };
+  const teacherCanAccessRoom = room => !!room && room.ownerId === session.uid;
   const studentInScope = userId => {
     const student = db.users.get(userId);
     return student?.role === 'student' && !!studentGroup(student) && assignedGroups.has(studentGroup(student));
@@ -350,8 +351,7 @@ function applyChanges(db, user, session, changes, now) {
       if (user.role === 'teacher' && ['attempts', 'writings', 'queue', 'grades', 'timers'].includes(col)) {
         const row = db[col].get(key), student = row && db.users.get(row.userId), room = row && db.rooms.get(row.roomId);
         if (row && (student?.role !== 'student' || !teacherGroups.has(studentGroup(student)) || !room ||
-            !(room.ownerId === user.id || roomGroups(room).some(group => teacherGroups.has(groupCode(group)))) ||
-            !roomHasStudentGroup(room, student))) deny();
+            room.ownerId !== user.id || !roomHasStudentGroup(room, student))) deny();
       }
       if (user.role === 'teacher' && ['tests', 'rooms'].includes(col)) {
         const old = db[col].get(key); if (old && old.ownerId !== user.id) deny();

@@ -54,6 +54,20 @@ const I = {
   chev: '<path d="M9.5 5.5 16 12l-6.5 6.5"/>',
   shield: '<path d="M12 3.5 5 6.3v5.2c0 4.3 3 7.6 7 9 4-1.4 7-4.7 7-9V6.3z"/>',
   lock: '<rect x="5" y="10.5" width="14" height="10" rx="2.2"/><path d="M8.3 10.5V7.8a3.7 3.7 0 0 1 7.4 0v2.7"/>',
+  video: '<rect x="3" y="6.2" width="13.5" height="11.6" rx="2.2"/><path d="m16.5 10.2 4.5-2.7v9l-4.5-2.7z"/>',
+  videoOff: '<path d="M10.5 6.2H14.3a2.2 2.2 0 0 1 2.2 2.2v3.3M16.5 10.2l4.5-2.7v9l-3.6-2.2M15.8 17.8H5.2A2.2 2.2 0 0 1 3 15.6V8.4c0-.9.5-1.6 1.2-2M3 3l18 18"/>',
+  mic: '<rect x="9" y="3.5" width="6" height="10.5" rx="3"/><path d="M5.5 11.2a6.5 6.5 0 0 0 13 0M12 17.7V21M8.8 21h6.4"/>',
+  micOff: '<path d="M9 9.2V6.5a3 3 0 0 1 5.9-.8M15 11v.2M18.3 12.6a6.5 6.5 0 0 1-1.3 2.8M14.8 17a6.5 6.5 0 0 1-9.3-5.8M12 17.7V21M8.8 21h6.4M3 3l18 18"/>',
+  screen: '<rect x="3" y="4.5" width="18" height="12" rx="2"/><path d="M8.5 20.5h7M12 16.5v4M9.5 10.5 12 8l2.5 2.5M12 8v5.5"/>',
+  screenOff: '<rect x="3" y="4.5" width="18" height="12" rx="2"/><path d="M8.5 20.5h7M12 16.5v4M9.5 8.5l5 5M14.5 8.5l-5 5"/>',
+  hand: '<path d="M18 11.5V6.8a1.3 1.3 0 0 0-2.6 0V11M15.4 10.5V5.2a1.3 1.3 0 0 0-2.6 0v5.3M12.8 10.5V5.8a1.3 1.3 0 0 0-2.6 0v5.7M10.2 11.5V8a1.3 1.3 0 0 0-2.6 0v6.2c0 3.3 2.5 5.8 5.6 5.8h.4c2.8 0 4.8-2.2 4.8-5.1v-3.4a1.3 1.3 0 0 0-2.4-.7"/>',
+  phoneOff: '<path d="M3.5 14.5c4.8-3.8 12.2-3.8 17 0l-1.9 3.1a1.5 1.5 0 0 1-2 .5l-2.4-1.2a1.5 1.5 0 0 1-.8-1.3v-1.2a11 11 0 0 0-2.8 0v1.2a1.5 1.5 0 0 1-.8 1.3l-2.4 1.2a1.5 1.5 0 0 1-2-.5z"/>',
+  expand: '<path d="M4.5 9.5V4.5h5M19.5 9.5V4.5h-5M4.5 14.5v5h5M19.5 14.5v5h-5"/>',
+  headphones: '<path d="M4 13v-1a8 8 0 1 1 16 0v1"/><rect x="3.5" y="13" width="3.5" height="6.5" rx="1.5"/><rect x="17" y="13" width="3.5" height="6.5" rx="1.5"/>',
+  smile: '<circle cx="12" cy="12" r="8.5"/><path d="M8.7 14.3a3.7 3.7 0 0 0 6.6 0"/><circle cx="9.2" cy="10" r=".9" fill="currentColor"/><circle cx="14.8" cy="10" r=".9" fill="currentColor"/>',
+  grid: '<rect x="3.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.5"/>',
+  minimize: '<path d="M14 10h5.5V4.5M19.5 4.5 13.5 10.5M10 14H4.5v5.5M4.5 19.5l6-6"/>',
+  sliders: '<path d="M4 7h16M4 17h16M9 4.5v5M15 14.5v5"/>',
 };
 function svg(name) { return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">${I[name] || ''}</svg>`; }
 
@@ -203,6 +217,7 @@ function notifText(n) {
   if (n.type === 'material') return [t('Новый материал'), `${tv(n.subject)} — ${n.title}`];
   if (n.type === 'club') return [t(n.accepted ? 'Заявка принята' : 'Заявка отклонена'), n.accepted ? t('Вы в клубе «{c}» — канал и чат открыты', { c: tv(n.club) }) : tv(n.club)];
   if (n.type === 'task') return [n.moved ? t('Срок задания изменён') : t('Новое задание'), `${tv(n.subject)} — ${n.title}${n.due ? ' · ' + t('до {d}', { d: fmtDay(n.due) }) : ''}`];
+  if (n.type === 'conf') return [t('Конференция началась'), `${tv(n.subj || '')} — ${n.title || ''}`];
   return null;
 }
 let audioCtx = null;
@@ -255,6 +270,7 @@ function readLaunchParams() {
   return h.get('code');
 }
 function signOut(expired) {
+  if (window.KUConf && typeof window.KUConf.leave === 'function') window.KUConf.leave(true);
   try { localStorage.removeItem('kum_token'); } catch { }
   M.token = null; M.user = null;
   if (NOTIF.timer) clearInterval(NOTIF.timer);

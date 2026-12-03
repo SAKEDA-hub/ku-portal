@@ -113,6 +113,7 @@ function examCommand(route, body) {
 }
 
 function examSignedOut() {
+  if (window.KUProctor) window.KUProctor.onLogout();
   rememberToken(''); SYNC.rev = -1; SYNC.last = {}; SYNC.gradingUntil = 0;
   stopTimer(); S.run = null; S.pendingRun = null; S.draft = null; S.rdraft = null; S.quiz = null; S.fc = null;
   ME = null; D = normDB({}); applyTheme(); go('login', {}, { force: true, replace: true });

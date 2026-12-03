@@ -162,7 +162,8 @@
               "partial": false,
               "points": 2
             }
-          ]
+          ],
+          "ownerId": "u-teacher"
         }
       ],
       [
@@ -249,7 +250,8 @@
               "correct": false,
               "points": 1
             }
-          ]
+          ],
+          "ownerId": "u-teacher"
         }
       ]
     ],
@@ -261,6 +263,7 @@
           "title": "Пробный экзамен по английскому",
           "description": "Тест, эссе и устная часть. Спикинг откроется после теста и письменной работы.",
           "open": true,
+          "forSession": true,
           "createdAt": 1794473224371,
           "test": {
             "on": true,
@@ -281,36 +284,9 @@
             "prompt": "Part 1. Tell me about yourself: your studies and hobbies.\nPart 2. Describe a skill you learned recently. How did you learn it? Why was it useful?\nPart 3. Does technology make learning easier? Why or why not?",
             "minutes": 5,
             "max": 30
-          }
-        }
-      ],
-      [
-        "aat1qae2ecj",
-        {
-          "id": "aat1qae2ecj",
-          "title": "экзамен",
-          "description": "",
-          "open": true,
-          "createdAt": 1794473292835,
-          "test": {
-            "on": true,
-            "testIds": [
-              "t-grammar"
-            ],
-            "max": 40
           },
-          "writing": {
-            "on": true,
-            "prompt": "эссе",
-            "minWords": 120,
-            "max": 30
-          },
-          "speaking": {
-            "on": true,
-            "prompt": "писька",
-            "minutes": 5,
-            "max": 30
-          }
+          "ownerId": "u-teacher",
+          "groups": []
         }
       ]
     ],
