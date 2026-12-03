@@ -483,7 +483,7 @@ test('roles: teachers teach, club leads run only their clubs, managers run all c
   const day = new Date(Date.now() + 3 * 86400_000).toISOString().slice(0, 10);
   const event = (token, clubId) => app.request('/api/clubs/event', { token, body: { clubId, title: 'Встреча', date: day, time: '10:00', endTime: '11:00' } });
   const teacher = await sign('teacher2@demo.kz');
-  assert.deepEqual(teacher.user.perms, { clubs: [], dorm: false, results: false, admin: false });
+  assert.deepEqual(teacher.user.perms, { clubs: [], dorm: false, results: false, admin: false, groupAdminGroups: [] });
   assert.equal((await event(teacher.token, 'chess')).status, 403);
   assert.equal((await app.request('/api/clubs', { token: teacher.token })).value.canCreate, false);
   assert.equal((await app.request('/api/dorm', { token: teacher.token })).value.staff, false);
@@ -527,7 +527,7 @@ test('staff members can register and wait for operator approval', async t => {
   assert.match(user.id, /^stf_/);
   app.cli('approve', user.id); app.cli('role', user.id, 'manager');
   const login = await app.request('/api/auth/login', { body: staffUser });
-  assert.deepEqual(login.value.user.perms, { clubs: ['*'], dorm: true, results: true, admin: false });
+  assert.deepEqual(login.value.user.perms, { clubs: ['*'], dorm: true, results: true, admin: false, groupAdminGroups: [] });
   assert.equal((await app.request('/api/auth/register', { body: { ...staffUser, email: 'x@example.test', role: 'admin' } })).status, 400);
 });
 

@@ -73,7 +73,7 @@ test('admin panel: approve with groups, reset password once confirmed, permissio
 
   // права: руководитель клуба, неизвестные клубы отбрасываются
   const perms = await call('/api/admin/perms', { token: admin, body: { id: tid, perms: { clubs: ['football', '../x'], dorm: true } } });
-  assert.deepEqual(perms.value.user.perms, { clubs: ['football'], dorm: true, results: false, admin: false });
+  assert.deepEqual(perms.value.user.perms, { clubs: ['football'], dorm: true, results: false, admin: false, groupAdminGroups: [] });
 
   // другого администратора панель не меняет
   assert.equal((await call('/api/admin/perms', { token: admin, body: { id: tid, perms: { admin: true } } })).status, 200);
