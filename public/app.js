@@ -100,12 +100,13 @@ const PROGRAMS = {
 };
 const programOf = (u) => PROGRAMS[(u && u.program) || 'ku'] || PROGRAMS.ku;
 /* Роль и служебные права (назначает администратор): руководство клубами ('*' — все), общежитие */
-const permsOf = (u) => (u && u.perms) || { clubs: [], dorm: false, results: false };
+const permsOf = (u) => (u && u.perms) || { clubs: [], dorm: false, results: false, admin: false, groupAdminGroups: [] };
 const leadsClubs = (u) => permsOf(u).clubs.length > 0;
 function roleLabel(u) {
   if (u.role === 'teacher') return t('Преподаватель');
   if (u.role === 'student') return t('Студент');
   const p = permsOf(u);
+  if (p.groupAdminGroups?.length) return t('Администратор группы');
   return t(p.clubs.includes('*') ? 'Менеджер' : p.clubs.length ? 'Руководитель клуба' : p.dorm ? 'Администрация общежития' : 'Сотрудник');
 }
 /* Служебные плитки на главной: клубы — руководителям, общежитие — администрации (студентам — всегда),
@@ -113,7 +114,7 @@ function roleLabel(u) {
 const seesResults = (u) => !!permsOf(u).results;
 function serviceTiles(u) {
   const p = permsOf(u), out = [];
-  if (p.admin) out.push(['Администрирование', 'shield', '#/admin']);
+  if (p.admin || p.groupAdminGroups?.length) out.push([p.admin ? 'Администрирование' : 'Администратор группы', 'shield', '#/admin']);
   if (seesResults(u)) out.push(['Учебная база', 'chart', '#/results']);
   if (u.role === 'student' || p.clubs.length) out.push(['Клубы', 'ball', '#/clubs']);
   if (u.role === 'student' || p.dorm) out.push(['Общежитие', 'building', '#/dorm']);
@@ -674,7 +675,7 @@ function route() {
     case 'profile': return viewProfile(parts[1]);
     case 'settings': return viewProfile(parts[1]); // старые адреса настроек — теперь это личный кабинет
     case 'admin': // админ-панель — отдельная страница (admin/), вход по сеансу портала
-      if (!permsOf(S.user).admin) return viewHome();
+      if (!permsOf(S.user).admin && !permsOf(S.user).groupAdminGroups?.length) return viewHome();
       location.href = (window.KU_BASE_PATH || '') + '/admin/'; return;
     case 'results': // учебная база — отдельная страница, вход в неё по сеансу портала
       if (!seesResults(S.user)) return viewHome();

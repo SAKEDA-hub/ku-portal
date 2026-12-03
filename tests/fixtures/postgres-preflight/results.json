@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "users": [{ "id": "STG_RESULT_STD_001", "username": "STD0001", "role": "student" }],
+  "tests": [{ "id": "STG_RESULT_TEST_001", "title": "Synthetic results test" }],
+  "components": [{ "id": "STG_RESULT_COMPONENT_001", "testId": "STG_RESULT_TEST_001", "skill": "writing", "maxPoints": 100 }],
+  "results": [{ "id": "STG_RESULT_001", "userId": "STG_RESULT_STD_001", "testId": "STG_RESULT_TEST_001", "totalScore": 90 }],
+  "scores": [{ "resultId": "STG_RESULT_001", "componentId": "STG_RESULT_COMPONENT_001", "points": 90 }]
+}

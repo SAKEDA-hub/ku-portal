@@ -70,7 +70,8 @@ async function sensitive(path, body) {
 
 async function load() {
   try {
-    [data, { items: help }] = await Promise.all([api('users'), api('help').catch(error => { toast('Обращения не загрузились: ' + error.message, true); return { items: [] }; })]);
+    data = await api('users');
+    help = data.globalAdmin ? (await api('help').catch(error => { toast('Обращения не загрузились: ' + error.message, true); return { items: [] }; })).items : [];
     render();
   } catch (error) {
     if (error.status === 401 || !token) { app.innerHTML = `<section class="card"><h1>Нужен вход</h1><div class="notice">Войдите в KU Portal, затем откройте админ-панель снова.</div><p><a href="${window.KU_BASE_PATH || ''}/">Перейти к входу →</a></p></section>`; return; }
@@ -102,7 +103,7 @@ function userRow(u) {
   ].join('');
   const act = (name, label, cls = 'secondary') => `<button class="${cls}" data-act="${name}" data-id="${esc(u.id)}">${label}</button>`;
   // другого администратора панель не меняет — только команды на сервере (защита от захвата одним аккаунтом)
-  const otherAdmin = !me && u.perms.admin;
+  const otherAdmin = !me && (u.perms.admin || u.perms.groupAdminGroups?.length);
   const actions = otherAdmin ? '<span class="muted" style="font-size:13px">Администратор — изменения только командой на сервере</span>' : [
     u.access ? (me ? '' : act('revoke', 'Закрыть доступ')) : act('approve', 'Подтвердить', ''),
     u.role === 'teacher' ? act('groups', 'Группы') : '',
@@ -122,28 +123,31 @@ function paintList() {
 function render() {
   const items = data.items, pending = items.filter(u => !u.access).length;
   const count = role => items.filter(u => u.role === role).length;
+  const globalAdmin = data.globalAdmin;
+  const tabs = globalAdmin ? TABS : TABS.slice(0, 2);
+  if (!globalAdmin && !['pending', 'all'].includes(tab)) tab = 'pending';
   app.innerHTML = `
-    <section class="card"><h1>Администрирование портала</h1>
+    <section class="card"><h1>${globalAdmin ? 'Администрирование портала' : 'Допуск студентов группы'}</h1>
       <div class="stats">
         <div class="stat"><b>${items.length}</b><span class="muted">пользователей</span></div>
         <div class="stat"><b>${pending}</b><span class="muted">ждут подтверждения</span></div>
-        <div class="stat"><b>${count('student')}</b><span class="muted">студентов</span></div>
-        <div class="stat"><b>${count('teacher')}</b><span class="muted">преподавателей</span></div>
+        ${globalAdmin ? `<div class="stat"><b>${count('student')}</b><span class="muted">студентов</span></div>
+        <div class="stat"><b>${count('teacher')}</b><span class="muted">преподавателей</span></div>` : `<div class="stat"><b>${count('student')}</b><span class="muted">студентов в ваших группах</span></div>`}
       </div>
-      <div class="toolbar" style="margin-top:14px"><button class="secondary" id="backup">Скачать копию базы</button><button class="secondary" id="reload">Обновить</button></div>
+      <div class="toolbar" style="margin-top:14px">${globalAdmin ? '<button class="secondary" id="backup">Скачать копию базы</button>' : ''}<button class="secondary" id="reload">Обновить</button></div>
     </section>
     <section class="card">
       <div class="toolbar"><input type="search" id="q" placeholder="Поиск: ФИО, email, логин, группа, ID" value="${esc(query)}"></div>
-      <div class="tabs">${TABS.map(([id, label]) => `<button data-tab="${id}" class="${id === tab ? 'on' : ''}">${label}${id === 'pending' && pending ? ` (${pending})` : ''}</button>`).join('')}</div>
+      <div class="tabs">${tabs.map(([id, label]) => `<button data-tab="${id}" class="${id === tab ? 'on' : ''}">${globalAdmin ? label : (id === 'pending' ? 'Ждут подтверждения' : 'Все студенты')}${id === 'pending' && pending ? ` (${pending})` : ''}</button>`).join('')}</div>
       <div id="list"></div>
     </section>
-    <section class="card" id="help"></section>`;
+    ${globalAdmin ? '<section class="card" id="help"></section>' : ''}`;
   paintList();
   paintHelp();
   document.getElementById('q').addEventListener('input', event => { query = event.target.value.trim().toLowerCase(); paintList(); });
   app.querySelectorAll('[data-tab]').forEach(b => b.addEventListener('click', () => { tab = b.dataset.tab; history.replaceState(null, '', '#' + tab); render(); }));
   document.getElementById('reload').addEventListener('click', load);
-  document.getElementById('backup').addEventListener('click', downloadBackup);
+  if (globalAdmin) document.getElementById('backup').addEventListener('click', downloadBackup);
 }
 /* Обращения преподавателей (server/help.js): новые и в работе — сверху, ответ — диалогом со статусом */
 function paintHelp() {
@@ -182,9 +186,11 @@ async function downloadBackup() {
   try { blob = await sensitive('backup', {}); } catch (error) { toast(error.message, true); return; }
   if (!blob) return;
   const link = document.createElement('a');
-  link.href = URL.createObjectURL(blob); link.download = `ku-portal-backup-${new Date().toISOString().slice(0, 10)}.json`;
+  const suffix = blob.type === 'application/vnd.postgresql.custom' ? 'dump' : 'json';
+  link.href = URL.createObjectURL(blob); link.download = `ku-portal-backup-${new Date().toISOString().slice(0, 10)}.${suffix}`;
   document.body.appendChild(link); link.click(); link.remove(); setTimeout(() => URL.revokeObjectURL(link.href), 1000);
-  toast('Копия скачана. Храните файл в надёжном месте: в нём хеши паролей и переписка.');
+  toast(suffix === 'dump' ? 'Дамп PostgreSQL скачан. Храните его вместе с резервной копией файлов в закрытом месте.'
+    : 'Копия скачана. Храните файл в надёжном месте: в нём хеши паролей и переписка.');
 }
 
 /* Группы преподавателя — галочками: справочник (направление → год набора → 3 группы, server/groups.js)

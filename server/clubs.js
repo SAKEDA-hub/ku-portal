@@ -212,7 +212,7 @@ function createClubs(ctx) {
   }
   /* Регулярная встреча клуба: ближайшая дата по дню недели — создаётся, когда прошлая прошла */
   function ensureWeekly(c) {
-    if (!c.weekly) return false;
+    if (!c.weekly || !Number.isInteger(c.weekly.day) || c.weekly.day < 0 || c.weekly.day > 6 || !isTime(c.weekly.time)) return false;
     const today = ymd(new Date());
     if (c.events.some((e) => e.weekly && e.date >= today)) return false;
     const d = new Date();

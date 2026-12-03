@@ -1,0 +1,17 @@
+{
+  "format": 2,
+  "rev": 1,
+  "db": {
+    "users": [
+      ["STG_STD_0001", { "id": "STG_STD_0001", "login": "STD0001", "name": "Daniyar Example", "role": "student", "passHash": "SYNTHETIC_ONLY", "passAlgo": "synthetic" }],
+      ["STG_TCH_0001", { "id": "STG_TCH_0001", "login": "TCH0001", "name": "Aida Example", "role": "teacher", "passHash": "SYNTHETIC_ONLY", "passAlgo": "synthetic" }]
+    ],
+    "tests": [["STG_EXAM_001", { "id": "STG_EXAM_001", "ownerId": "STG_TCH_0001", "title": "Synthetic exam", "kind": "test", "questions": [{ "id": "q1", "type": "single" }], "updatedAt": 1768118400000 }]],
+    "rooms": [["STG_ROOM_001", { "id": "STG_ROOM_001", "ownerId": "STG_TCH_0001", "title": "Synthetic room", "startAt": 1772352000000, "endAt": 1772359200000, "groups": ["TEST-ISU-2026-01"], "test": { "testIds": ["STG_EXAM_001"] } }]],
+    "attempts": [["STG_ATTEMPT_001", { "id": "STG_ATTEMPT_001", "userId": "STG_STD_0001", "roomId": "STG_ROOM_001", "testId": "STG_EXAM_001", "startedAt": 1772352100000, "finishedAt": 1772353300000, "score": 8, "maxScore": 10, "percentage": 80, "details": [{ "question": "synthetic", "earned": 8, "max": 10 }] }]],
+    "writings": [["STG_WRITING_001", { "id": "STG_WRITING_001", "userId": "STG_STD_0001", "roomId": "STG_ROOM_001", "text": "Synthetic writing", "wordCount": 2, "submittedAt": 1772353400000 }]],
+    "queue": [["STG_QUEUE_001", { "id": "STG_QUEUE_001", "userId": "STG_STD_0001", "roomId": "STG_ROOM_001", "status": "done", "addedAt": 1772353500000 }]],
+    "grades": [["STG_ROOM_001|STG_STD_0001|speaking", { "userId": "STG_STD_0001", "roomId": "STG_ROOM_001", "part": "speaking", "score": 7, "maxScore": 10, "comment": "Synthetic", "gradedAt": 1772440000000, "gradedBy": "STG_TCH_0001" }]],
+    "timers": [["STG_TIMER_001", { "id": "STG_TIMER_001", "userId": "STG_STD_0001", "roomId": "STG_ROOM_001", "part": "test", "testId": "STG_EXAM_001", "startedAt": 1772352100000, "limit": 60, "pauseMs": 0, "frozen": false }]]
+  }
+}

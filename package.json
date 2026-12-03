@@ -5,9 +5,22 @@
   "description": "Kozybayev University portal — студенческий/преподавательский портал с локальным AI-помощником",
   "scripts": {
     "start": "node server.js",
-    "test": "node --test"
+    "test": "node -e \"process.env.NODE_ENV='test'; const {spawnSync}=require('node:child_process'); const r=spawnSync(process.execPath,['--test'],{stdio:'inherit',env:process.env}); process.exitCode=r.status ?? 1;\"",
+    "db:pg:migrate": "node scripts/postgres-migrate.js",
+    "db:pg:migrate:apply": "node scripts/postgres-migrate.js --apply",
+    "db:pg:bootstrap": "node scripts/postgres-bootstrap-staging.js",
+    "db:pg:seed": "node scripts/postgres-seed-synthetic.js",
+    "db:pg:seed:apply": "node scripts/postgres-seed-synthetic.js --apply",
+    "db:pg:preflight": "node scripts/postgres-json-preflight.js",
+    "db:pg:import": "node scripts/postgres-json-import.js",
+    "db:pg:import:apply": "node scripts/postgres-json-import.js --apply",
+    "db:pg:files": "node scripts/postgres-file-copy.js",
+    "db:pg:files:apply": "node scripts/postgres-file-copy.js --apply"
   },
   "engines": {
     "node": ">=18"
+  },
+  "dependencies": {
+    "pg": "^8.23.1"
   }
 }

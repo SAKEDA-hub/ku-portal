@@ -26,9 +26,9 @@ const isDate = (s) => /^\d{4}-\d{2}-\d{2}$/.test(String(s || ''));
 const clip = (s, n) => String(s == null ? '' : s).trim().slice(0, n);
 
 function createMessages(ctx) {
-  const { getDB, saveDB, markDirty, nid, ok, bad, isOnline, settingsOf, pushInbox, subjName, teacherFio, DATA, permsOf } = ctx;
+  const { getDB, saveDB, markDirty, nid, ok, bad, isOnline, settingsOf, pushInbox, subjName, teacherFio, DATA, FILE_STORAGE, permsOf } = ctx;
   const assigned = ctx.teacherGroups || (() => []); // группы, закреплённые за преподавателем в админ-панели
-  const UPLOADS = path.join(DATA, 'uploads');
+  const UPLOADS = path.join(FILE_STORAGE || DATA, 'uploads');
   if (!fs.existsSync(UPLOADS)) fs.mkdirSync(UPLOADS, { recursive: true, mode: 0o700 });
 
   function store() {
@@ -243,7 +243,7 @@ function createMessages(ctx) {
   }
 
   /* One private TXT file and one pinned post per active subject channel. Markers keep this idempotent. */
-  function seedDemoMaterials() {
+  async function seedDemoMaterials() {
     const db = store();
     const subjects = db.subjects.filter((sub) => sub && sub.id && sub.teacherId && subjectGroups(sub).length);
     if (!subjects.length) return 0;
@@ -402,7 +402,7 @@ function createMessages(ctx) {
       }
     }
     if (registryChanged) db.chat.demoCourseMaterialSeededSubjects = [...seededSubjects];
-    if (created || fileChanged || registryChanged) saveDB();
+    if (created || fileChanged || registryChanged) await saveDB();
     if (created) console.log('[messages] seeded demo course content and chats:', created);
     return created;
   }
@@ -477,7 +477,7 @@ function createMessages(ctx) {
       fs.writeFileSync(target, buf, { flag: 'wx', mode: 0o600 });
       const files = store().files;
       files.push({ id, name, size: buf.length, owner: u.id, at: Date.now() });
-      try { saveDB(); } catch (error) { files.pop(); fs.unlinkSync(target); throw error; }
+      try { await saveDB(); } catch (error) { files.pop(); fs.unlinkSync(target); throw error; }
       return ok(res, { id, name, size: buf.length });
     }
     const m = /^\/api\/files\/([a-f0-9]{24})$/.exec(p);

@@ -26,6 +26,7 @@ document.documentElement.lang = LANG;
 const I18N = {
   'Учебная база': ['Results database', 'Оқу базасы'],
   'Администрирование': ['Administration', 'Әкімшілік'],
+  'Администратор группы': ['Group administrator', 'Топ әкімшісі'],
   'Забыли пароль?': ['Forgot password?', 'Құпиясөзді ұмыттыңыз ба?'],
   'Все пользователи': ['All users', 'Барлық пайдаланушылар'],
   'Новый опрос': ['New poll', 'Жаңа сауалнама'],

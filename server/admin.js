@@ -1,16 +1,17 @@
 'use strict';
 /*
- * Админ-панель портала (/admin/, API /api/admin/*) — для пользователей с правом admin (node scripts/access.js role <ID> admin).
+ * Админ-панель портала (/admin/, API /api/admin/*) — для глобальных и групповых администраторов.
  * Пользователи и заявки на регистрацию, допуск (approve/revoke), группы преподавателей, служебные права,
  * сброс пароля (временный пароль показывается один раз), удаление пользователя, копия базы.
  * Любое изменение (допуск, группы, права, сброс пароля, удаление) и копия базы требуют повторного ввода пароля
  * администратора раз в час (confirm): украденного токена сеанса недостаточно, чтобы выдать себе права.
  * Другого администратора панель не меняет (только команды на хосте) — один взломанный админ не захватит остальных.
  *
- * Сброс пароля с хоста без панели: node scripts/access.js reset-password <ID> — команда кладёт поручение
- * в data/portal-provision/, сервер применяет его в течение ~5 секунд (applyProvision) или при запуске.
+ * Команды оператора без панели записывают проверяемые задания в PostgreSQL; JSON-очередь оставлена
+ * только для изолированного тестового и демо-режима.
  */
 const crypto = require('crypto');
+const { spawn } = require('node:child_process');
 const fs = require('fs');
 const path = require('path');
 const access = require('./access');
@@ -75,11 +76,12 @@ function rotationLedger(DATA) {
     throw error;
   }
 }
-function stageBundledRotations({ DATA, bundleDir }) {
+function stageBundledRotations({ DATA, bundleDir, enqueueProvisionJob }) {
   if (!encryptionKey()) throw new Error('Для пакетной смены паролей требуется KU_DATA_ENCRYPTION_KEY');
   const provisionDir = path.join(DATA, PROVISION_DIR);
-  const applied = new Set(rotationLedger(DATA).applied);
+  const applied = new Set(enqueueProvisionJob ? [] : rotationLedger(DATA).applied);
   let staged = 0;
+  const queued = [];
   for (const name of fs.readdirSync(bundleDir).filter(name => name.endsWith('.json.enc')).sort()) {
     const file = path.join(bundleDir, name), stat = fs.lstatSync(file);
     if (!stat.isFile() || (stat.mode & 0o077)) throw new Error('Файл пакета должен быть обычным и доступным только владельцу: ' + name);
@@ -88,12 +90,14 @@ function stageBundledRotations({ DATA, bundleDir }) {
     const task = readStoreJson(file);
     if (!validRotation(task) || name !== task.batchId + '.json.enc') throw new Error('Неверный пакет смены паролей: ' + name);
     if (applied.has(task.batchId)) continue;
+    if (enqueueProvisionJob) { queued.push(task); staged++; continue; }
     fs.mkdirSync(provisionDir, { recursive: true, mode: 0o700 });
     const target = path.join(provisionDir, task.batchId + '.json');
     if (fs.existsSync(target)) {
       if (JSON.stringify(readStoreJson(target)) !== JSON.stringify(task)) throw new Error('Пакет с этим UUID уже находится в очереди и отличается: ' + name);
     } else { writeStoreJson(target, task); staged++; }
   }
+  if (enqueueProvisionJob) return Promise.all(queued.map(task => enqueueProvisionJob('portal', task))).then(() => staged);
   return staged;
 }
 // временный пароль: без похожих символов (0/O, 1/l/I), удобно продиктовать
@@ -105,10 +109,10 @@ function tempPassword(length = 12) {
 }
 
 /* Удалить вложения пользователя с диска: ID только из базы, но проверяется формат, ошибка не прерывает запрос */
-function removeUploads(dataDir, ids) {
+function removeUploads(fileStorageDir, ids) {
   for (const id of ids) {
     if (!FILE_ID_RE.test(String(id))) { console.error('[admin] пропущено вложение с неверным ID'); continue; }
-    try { fs.rmSync(path.join(dataDir, 'uploads', id), { force: true }); } catch (error) { console.error('[admin] вложение не удалено:', id, error.code); }
+    try { fs.rmSync(path.join(fileStorageDir, 'uploads', id), { force: true }); } catch (error) { console.error('[admin] вложение не удалено:', id, error.code); }
   }
 }
 
@@ -125,15 +129,18 @@ function applyNewPassword(user, hash, { reset2fa, dropUserSessions }) {
 }
 
 function createAdmin(ctx) {
-  const { getDB, saveDB, ok, bad, sec, audit, passError, reqToken, dropUserSessions, isOnline, DATA, help, clearRotationBackups, nid, seedTestExams } = ctx;
+  const { getDB, saveDB, ok, bad, sec, audit, passError, reqToken, dropUserSessions, isOnline, DATA, FILE_STORAGE = DATA, allowDocumentSnapshots = true, help, clearRotationBackups, nid, seedTestExams } = ctx;
   const approveUser = ctx.approveUser || access.approve;
   const setTeacherGroups = ctx.setTeacherGroups || access.setGroups;
   const getTeacherGroups = ctx.getTeacherGroups || access.groupsOf;
   const forgetUser = ctx.forgetUser || access.forget;
+  const provisionQueue = ctx.provisionQueue;
   const confirmed = new Map(); // токен сеанса (отпечаток) → до какого времени не спрашивать пароль
   const provisionDir = path.join(DATA, PROVISION_DIR);
 
-  const isAdmin = u => !!u && !u.demo && !!access.grantOf(u) && access.permsOf(u).admin;
+  const isGlobalAdmin = u => !!u && !u.demo && !!access.grantOf(u) && access.permsOf(u).admin;
+  const groupAdminGroups = u => access.permsOf(u).groupAdminGroups || [];
+  const isAdmin = u => isGlobalAdmin(u) || (!!u && !u.demo && !!access.grantOf(u) && groupAdminGroups(u).length > 0);
   const userById = id => (typeof id === 'string' && ID_RE.test(id) ? getDB().users.find(x => x.id === id) : null);
   const view = x => ({
     id: x.id, role: x.role, fio: x.fio, email: x.email, login: x.login || '', group: x.group || '', createdAt: x.createdAt || null,
@@ -160,6 +167,40 @@ function createAdmin(ctx) {
     try { for (const f of fs.readdirSync(accessDir)) if (f.endsWith('.json')) accessFiles[f] = readJson(path.join('access', f)); } catch { /* каталога ещё нет */ }
     return { createdAt: new Date().toISOString(), db: getDB(), results: readJson('results.json'), examSync: readJson('exam-sync.json'), access: accessFiles };
   }
+  function streamPostgresBackup(res) {
+    const dsn = String(process.env.KU_PG_RUNTIME_URL || '').trim();
+    if (!dsn) return bad(res, 503, 'Не настроено подключение к PostgreSQL');
+    let uri;
+    try { uri = new URL(dsn); } catch { return bad(res, 503, 'Некорректная строка подключения PostgreSQL'); }
+    const env = { ...process.env };
+    if (uri.hostname) env.PGHOST = uri.hostname;
+    if (uri.port) env.PGPORT = uri.port;
+    if (uri.username) env.PGUSER = decodeURIComponent(uri.username);
+    if (uri.password) env.PGPASSWORD = decodeURIComponent(uri.password);
+    if (uri.searchParams.has('sslmode')) env.PGSSLMODE = uri.searchParams.get('sslmode');
+    const database = decodeURIComponent(uri.pathname.replace(/^\//, ''));
+    if (!database) return bad(res, 503, 'В строке подключения не указана база PostgreSQL');
+    return new Promise(resolve => {
+      const child = spawn(process.env.PG_DUMP_BIN || 'pg_dump', ['--no-password','--no-owner','--format=custom',`--dbname=${database}`], { env, stdio:['ignore','pipe','pipe'] });
+      let stderr = '';
+      child.stderr.setEncoding('utf8'); child.stderr.on('data', part => { stderr = (stderr + part).slice(-2000); });
+      child.once('error', error => {
+        console.error('[admin] pg_dump не запущен:', error.message);
+        if (!res.headersSent) bad(res, 503, 'На сервере не найден pg_dump'); else res.destroy();
+        resolve();
+      });
+      child.once('close', code => {
+        if (code !== 0) {
+          console.error('[admin] pg_dump завершился с ошибкой:', stderr.trim() || code);
+          if (!res.headersSent) bad(res, 500, 'Не удалось создать копию PostgreSQL'); else res.destroy();
+        }
+        resolve();
+      });
+      res.writeHead(200, { 'Content-Type':'application/vnd.postgresql.custom', 'Cache-Control':'no-store',
+        'Content-Disposition':`attachment; filename="ku-portal-backup-${new Date().toISOString().slice(0,10)}.dump"` });
+      child.stdout.pipe(res);
+    });
+  }
 
   async function handle(p, req, res, u, body) {
     if (!p.startsWith('/api/admin/')) return false;
@@ -167,15 +208,20 @@ function createAdmin(ctx) {
     const db = getDB();
 
     if (p === '/api/admin/users' && req.method === 'GET') {
-      const items = db.users.map(view).sort((a, b) => (a.access - b.access) || (b.createdAt || 0) - (a.createdAt || 0));
+      const scopes = groupAdminGroups(u);
+      const visibleUsers = isGlobalAdmin(u) ? db.users : db.users.filter(x => x.role === 'student' && scopes.includes(String(x.group || '')));
+      const items = visibleUsers.map(view).sort((a, b) => (a.access - b.access) || (b.createdAt || 0) - (a.createdAt || 0));
       // группы для выбора: справочник (server/groups.js) и прежние группы студентов, которых в нём нет
       const catalog = GROUP_CATALOG;
-      const groups = [...new Set(db.users.filter(x => x.role === 'student' && x.group).map(x => x.group))].filter(g => !catalog.includes(g)).sort();
-      const clubs = (db.clubs || []).map(c => ({ id: c.id, name: c.name }));
-      return ok(res, { items, groups, catalog, clubs, me: u.id, confirmed: isConfirmed(req) });
+      const groups = isGlobalAdmin(u) ? [...new Set(db.users.filter(x => x.role === 'student' && x.group).map(x => x.group))].filter(g => !catalog.includes(g)).sort() : [];
+      const clubs = isGlobalAdmin(u) ? (db.clubs || []).map(c => ({ id: c.id, name: c.name })) : [];
+      return ok(res, { items, groups, catalog: isGlobalAdmin(u) ? catalog : [], clubs, me: u.id, confirmed: isConfirmed(req), globalAdmin: isGlobalAdmin(u) });
     }
     // обращения преподавателей (server/help.js): список — без пароля, ответ — как любое изменение, после подтверждения
-    if (p === '/api/admin/help' && req.method === 'GET') return ok(res, { items: help ? help.listAll() : [] });
+    if (p === '/api/admin/help' && req.method === 'GET') {
+      if (!isGlobalAdmin(u)) return bad(res, 403, 'Групповому администратору недоступны обращения');
+      return ok(res, { items: help ? help.listAll() : [] });
+    }
     if (req.method !== 'POST') return bad(res, 404, 'Не найдено');
 
     if (p === '/api/admin/confirm') {
@@ -185,8 +231,10 @@ function createAdmin(ctx) {
       return ok(res, { confirmed: true });
     }
     if (p === '/api/admin/backup') {
+      if (!isGlobalAdmin(u)) return bad(res, 403, 'Групповому администратору недоступна копия базы');
       if (!isConfirmed(req)) return needConfirm(res);
       audit('admin.backup', u.id, u.id);
+      if (process.env.KU_PORTAL_DRIVER === 'postgres' || (!process.env.KU_PORTAL_DRIVER && process.env.NODE_ENV !== 'test' && !access.demo)) return streamPostgresBackup(res);
       res.writeHead(200, {
         'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store',
         'Content-Disposition': `attachment; filename="ku-portal-backup-${new Date().toISOString().slice(0, 10)}.json"`,
@@ -205,17 +253,26 @@ function createAdmin(ctx) {
     const target = userById(body.id);
     if (!target) return bad(res, 404, 'Пользователь не найден');
     const self = target.id === u.id;
-    if (!self && access.permsOf(target).admin) return bad(res, 403, 'Другого администратора можно изменить только командой на сервере (scripts/access.js)');
+    const targetPerms = access.permsOf(target);
+    if (!isGlobalAdmin(u)) {
+      const scopes = groupAdminGroups(u);
+      if (!['/api/admin/approve', '/api/admin/revoke'].includes(p) || target.role !== 'student' || !scopes.includes(String(target.group || '')) || targetPerms.admin || targetPerms.groupAdminGroups.length) {
+        return bad(res, 403, 'Групповой администратор может менять допуск только студентам своей группы');
+      }
+    }
+    if (!self && (targetPerms.admin || targetPerms.groupAdminGroups.length)) return bad(res, 403, 'Другого администратора можно изменить только командой на сервере (scripts/access.js)');
 
     if (p === '/api/admin/approve') {
       if (target.demo) return bad(res, 400, 'Демо-аккаунт нельзя подтвердить');
       access.approve(target);
+      await saveDB();
       audit('portal.approve', u.id, target.id);
       return ok(res, { user: view(target) });
     }
     if (p === '/api/admin/revoke') {
       if (self) return bad(res, 400, 'Нельзя закрыть доступ самому себе');
       access.revoke(target); dropUserSessions(target.id);
+      await saveDB();
       audit('portal.revoke', u.id, target.id);
       return ok(res, { user: view(target) });
     }
@@ -224,6 +281,7 @@ function createAdmin(ctx) {
       const list = Array.isArray(body.groups) ? body.groups : String(body.groups || '').split(',');
       if (list.length > 50) return bad(res, 400, 'Слишком много групп');
       access.setGroups(target, access.normalizeGroups(list));
+      await saveDB();
       audit('portal.groups', u.id, target.id);
       return ok(res, { user: view(target) });
     }
@@ -232,6 +290,7 @@ function createAdmin(ctx) {
       if (self && perms.admin !== true) return bad(res, 400, 'Нельзя снять право администратора с самого себя');
       if (Array.isArray(perms.clubs) && perms.clubs.length > 100) return bad(res, 400, 'Слишком много клубов');
       access.setPerms(target, perms);
+      await saveDB();
       audit('portal.role', u.id, target.id);
       return ok(res, { user: view(target) });
     }
@@ -242,7 +301,7 @@ function createAdmin(ctx) {
       await sec.setPassword(hash, password);
       if (!getDB().users.includes(target)) return bad(res, 404, 'Пользователь не найден');
       applyNewPassword(target, hash, { reset2fa: body.reset2fa === true, dropUserSessions });
-      saveDB();
+      await saveDB();
       audit('portal.password.reset', u.id, target.id);
       return ok(res, { password, user: view(target) });
     }
@@ -252,9 +311,9 @@ function createAdmin(ctx) {
       dropUserSessions(target.id);
       access.forget(target);
       const files = scrubUsers(db, [target.id], { keepTeaching: true });
-      saveDB();
+      await saveDB();
       audit('portal.delete', u.id, target.id);
-      removeUploads(DATA, files);
+      removeUploads(FILE_STORAGE, files);
       return ok(res);
     }
     return bad(res, 404, 'Не найдено');
@@ -263,38 +322,64 @@ function createAdmin(ctx) {
   /* Поручения оператора с хоста (scripts/access.js reset-password): новый хеш пароля для пользователя */
   // неприменимое поручение откладывается (*.failed) — оператор видит его, а не теряет молча
   const keep = file => { try { fs.renameSync(file, file + '.failed'); } catch (error) { console.error('[admin] не удалось отложить поручение:', path.basename(file), error.code); } };
-  function applyProvision() {
-    let names;
-    try { names = fs.readdirSync(provisionDir).filter(f => f.endsWith('.json')).sort(); } catch (error) {
-      if (error.code !== 'ENOENT') console.error('[admin] поручения не прочитаны:', error.code);
-      return;
+  async function applyProvision() {
+    let jobs;
+    if (provisionQueue) jobs = (await provisionQueue.claimProvisionJobs('portal')).map(job => ({ ...job, name:job.id, file:null }));
+    else {
+      let names;
+      try { names = fs.readdirSync(provisionDir).filter(f => f.endsWith('.json')).sort(); } catch (error) {
+        if (error.code !== 'ENOENT') console.error('[admin] поручения не прочитаны:', error.code);
+        return;
+      }
+      jobs = names.map(name => ({ name, file:path.join(provisionDir,name), payload:null }));
     }
+    if (!jobs.length) return;
+    const finish = (job, result) => provisionQueue ? provisionQueue.completeProvisionJob(job.id,result) : fs.rmSync(job.file,{force:true});
+    const fail = (job,error) => provisionQueue ? provisionQueue.failProvisionJob(job.id,error) : keep(job.file);
     let changed = false;
-    for (const name of names) {
-      const file = path.join(provisionDir, name);
+    for (const job of jobs) {
+      const { name, file } = job;
       let task = null;
       try {
-        task = readStoreJson(file);
+        task = job.payload || readStoreJson(file);
+        if (task.action === 'portal-access') {
+          const user = getDB().users.find(row => row.id === task.userId);
+          if (!user || user.demo) throw new Error('Пользователь не найден или является демо-аккаунтом');
+          if (task.operation === 'approve') approveUser(user);
+          else if (task.operation === 'revoke') { access.revoke(user); dropUserSessions(user.id); }
+          else if (task.operation === 'groups' && user.role === 'teacher' && Array.isArray(task.groups) && task.groups.length <= 50) {
+            setTeacherGroups(user, access.normalizeGroups(task.groups));
+          } else if (task.operation === 'role' && task.perms && typeof task.perms === 'object' && !Array.isArray(task.perms)) {
+            access.setPerms(user, task.perms);
+          } else throw new Error('Неверное поручение управления доступом');
+          await saveDB();
+          audit('portal.' + task.operation, 'operator', user.id);
+          await finish(job);
+          continue;
+        }
         if (task.action === 'rotate-accounts') {
           if (!validRotation(task) || !clearRotationBackups) throw new Error('Неверный пакет смены паролей');
-          const ledger = rotationLedger(DATA);
+          const ledger = provisionQueue ? { applied:[] } : rotationLedger(DATA);
           if (!ledger.applied.includes(task.batchId)) {
             const users = task.accounts.map(row => getDB().users.find(x => x.id === row.userId));
             if (users.some(user => !user || user.demo)) throw new Error('Пользователь из пакета не найден или является демо-аккаунтом');
             const originals = users.map(user => ({ ...user }));
             try {
               task.accounts.forEach((row, index) => applyNewPassword(users[index], row, { reset2fa:false, dropUserSessions:() => {} }));
-              saveDB();
+              await saveDB();
             } catch (error) {
               users.forEach((user, index) => { for (const key of Object.keys(user)) delete user[key]; Object.assign(user, originals[index]); });
               throw error;
             }
             users.forEach(user => { dropUserSessions(user.id); audit('portal.password.reset', 'operator', user.id); });
+            await saveDB();
             clearRotationBackups();
-            ledger.applied.push(task.batchId);
-            writeStoreJson(path.join(DATA, ROTATION_LEDGER), ledger);
+            if (!provisionQueue) {
+              ledger.applied.push(task.batchId);
+              writeStoreJson(path.join(DATA, ROTATION_LEDGER), ledger);
+            }
           }
-          fs.rmSync(file, { force: true });
+          await finish(job);
           continue;
         }
         if (task.action === 'import-test-accounts') {
@@ -312,10 +397,13 @@ function createAdmin(ctx) {
             }
             additions.push(row);
           }
-          const backupDir = path.join(DATA, 'backups');
-          fs.mkdirSync(backupDir, { recursive:true, mode:0o700 });
-          const backupFile = path.join(backupDir, `db-before-test-accounts-${task.batchId}.json`);
-          writeStoreJson(backupFile, db);
+          let backupFile = null;
+          if (allowDocumentSnapshots) {
+            const backupDir = path.join(DATA, 'backups');
+            fs.mkdirSync(backupDir, { recursive:true, mode:0o700 });
+            backupFile = path.join(backupDir, `db-before-test-accounts-${task.batchId}.json`);
+            writeStoreJson(backupFile, db);
+          }
           const ids = [], oldSeq = { ...(db.seq || {}) };
           try {
             for (const row of additions) {
@@ -332,7 +420,7 @@ function createAdmin(ctx) {
               approveUser(user);
               if (user.role === 'teacher') setTeacherGroups(user, row.groups);
             }
-            if (additions.length) saveDB();
+            if (additions.length) await saveDB();
           } catch (error) {
             db.users = db.users.filter(user => !ids.includes(user.id));
             db.seq = oldSeq;
@@ -342,15 +430,19 @@ function createAdmin(ctx) {
             }
             throw error;
           }
-          const resultDir = path.join(DATA, 'portal-provision-results');
-          fs.mkdirSync(resultDir, { recursive:true, mode:0o700 });
-          const resultFile = path.join(resultDir, task.batchId + '.json');
-          fs.writeFileSync(resultFile + '.tmp', JSON.stringify({
+          const result = {
             batchId:task.batchId, imported:additions.length, alreadyPresent:existing.length,
-            total:task.accounts.length, completedAt:new Date().toISOString(), backup:path.basename(backupFile),
-          }), { mode:0o600 });
-          fs.renameSync(resultFile + '.tmp', resultFile);
-          fs.rmSync(file, { force:true });
+            total:task.accounts.length, completedAt:new Date().toISOString(), backup:backupFile ? path.basename(backupFile) : 'PostgreSQL transaction',
+          };
+          if (provisionQueue) await finish(job,result);
+          else {
+            const resultDir = path.join(DATA, 'portal-provision-results');
+            fs.mkdirSync(resultDir, { recursive:true, mode:0o700 });
+            const resultFile = path.join(resultDir, task.batchId + '.json');
+            fs.writeFileSync(resultFile + '.tmp', JSON.stringify(result), { mode:0o600 });
+            fs.renameSync(resultFile + '.tmp', resultFile);
+            await finish(job);
+          }
           continue;
         }
         if (task.action === 'seed-test-academic-data') {
@@ -358,11 +450,11 @@ function createAdmin(ctx) {
           const db = getDB();
           const marker = 'production-test-academic-seed-v1';
           if (db[marker]) {
-            fs.rmSync(file, { force:true });
             const seeded = db[marker];
-            writeProvisionResult(DATA, task.batchId, { batchId:task.batchId, alreadySeeded:true, seededStudents:seeded.students?.length || 2,
+            const result = { batchId:task.batchId, alreadySeeded:true, seededStudents:seeded.students?.length || 2,
               seededTeachers:seeded.teachers?.length || 2, groups:seeded.groups?.length || 2, courses:seeded.courses || 10,
-              materials:40, club:'test-student-activity', backup:`db-before-test-academic-${seeded.batchId}.json`, completedAt:new Date().toISOString() });
+              materials:40, club:'test-student-activity', backup:allowDocumentSnapshots?`db-before-test-academic-${seeded.batchId}.json`:'PostgreSQL transaction', completedAt:new Date().toISOString() };
+            if (provisionQueue) await finish(job,result); else { writeProvisionResult(DATA,task.batchId,result); await finish(job); }
             continue;
           }
           const students = ['STD0001', 'STD0002'].map(login => db.users.find(user => user.login === login && user.role === 'student' && user.syntheticTestAccount));
@@ -371,10 +463,13 @@ function createAdmin(ctx) {
           if (students.some(user => !/^ТЕСТ-/.test(user.group || '')) || teachers.some(user => !(getTeacherGroups(user) || []).some(group => /^ТЕСТ-/.test(group)))) {
             throw new Error('Тестовые аккаунты не привязаны к изолированным группам с префиксом ТЕСТ-');
           }
-          const backupDir = path.join(DATA, 'backups');
-          fs.mkdirSync(backupDir, { recursive:true, mode:0o700 });
-          const backupFile = path.join(backupDir, `db-before-test-academic-${task.batchId}.json`);
-          writeStoreJson(backupFile, db);
+          let backupFile = null;
+          if (allowDocumentSnapshots) {
+            const backupDir = path.join(DATA, 'backups');
+            fs.mkdirSync(backupDir, { recursive:true, mode:0o700 });
+            backupFile = path.join(backupDir, `db-before-test-academic-${task.batchId}.json`);
+            writeStoreJson(backupFile, db);
+          }
           const original = JSON.parse(JSON.stringify(db));
           const groups = [...new Set(students.map(user => user.group))];
           try {
@@ -435,7 +530,7 @@ function createAdmin(ctx) {
                 if (db.chat.materials.some(row => row.demoKey === key)) return;
                 const content = Buffer.from(`KU Portal — ${filename}\nПредмет: ${subject.name}\n\n${text}\n`, 'utf8');
                 const fileId = crypto.createHash('sha256').update(key).digest('hex').slice(0,24);
-                const filePath = path.join(DATA, 'uploads', fileId);
+                const filePath = path.join(FILE_STORAGE, 'uploads', fileId);
                 fs.mkdirSync(path.dirname(filePath), { recursive:true, mode:0o700 });
                 if (fs.existsSync(filePath) && !fs.readFileSync(filePath).equals(content)) throw new Error('Конфликт файла тестового материала');
                 if (!fs.existsSync(filePath)) fs.writeFileSync(filePath, content, { flag:'wx', mode:0o600 });
@@ -486,16 +581,16 @@ function createAdmin(ctx) {
               limit:0,hours:1,people:students.map(user=>user.id),absent:[],by:teachers[i%2].id,at:now-(14-i*5)*DAY,demoKey:`${marker}:club:event:${i+1}` });
             db[marker] = { batchId:task.batchId, at:new Date().toISOString(), students:students.map(user=>user.login), teachers:teachers.map(user=>user.login),
               groups, courses:courseRows.length };
-            saveDB();
+            await saveDB();
             if (typeof seedTestExams === 'function') seedTestExams();
           } catch (error) {
             for (const key of Object.keys(db)) delete db[key];
             Object.assign(db, original);
             throw error;
           }
-          writeProvisionResult(DATA, task.batchId, { batchId:task.batchId, seededStudents:2, seededTeachers:2,
-            groups:groups.length, courses:10, materials:40, club:'test-student-activity', backup:path.basename(backupFile), completedAt:new Date().toISOString() });
-          fs.rmSync(file, { force:true });
+          const result = { batchId:task.batchId, seededStudents:2, seededTeachers:2,
+            groups:groups.length, courses:10, materials:40, club:'test-student-activity', backup:backupFile ? path.basename(backupFile) : 'PostgreSQL transaction', completedAt:new Date().toISOString() };
+          if (provisionQueue) await finish(job,result); else { writeProvisionResult(DATA,task.batchId,result); await finish(job); }
           continue;
         }
         const user = getDB().users.find(x => x.id === task.userId);
@@ -503,10 +598,11 @@ function createAdmin(ctx) {
           applyNewPassword(user, task, { reset2fa: task.reset2fa === true, dropUserSessions });
           audit('portal.password.reset', 'operator', user.id);
           changed = true;
-        } else { console.error('[admin] поручение пропущено (неизвестный пользователь или неверные данные):', name); keep(file); continue; }
+        } else { console.error('[admin] поручение пропущено (неизвестный пользователь или неверные данные):', name); await fail(job,'Неизвестный пользователь или неверные данные'); continue; }
+        if (provisionQueue && changed) { await saveDB(); changed = false; }
       } catch (error) {
         console.error('[admin] поручение не применено:', name, error.message);
-        if (['import-test-accounts', 'seed-test-academic-data'].includes(task?.action) && BATCH_ID_RE.test(task.batchId || '')) {
+        if (!provisionQueue && ['import-test-accounts', 'seed-test-academic-data'].includes(task?.action) && BATCH_ID_RE.test(task.batchId || '')) {
           try {
             const resultDir = path.join(DATA, 'portal-provision-results');
             fs.mkdirSync(resultDir, { recursive:true, mode:0o700 });
@@ -515,11 +611,11 @@ function createAdmin(ctx) {
             fs.renameSync(failedFile + '.tmp', failedFile);
           } catch (writeError) { console.error('[admin] результат импорта не записан:', writeError.code || writeError.message); }
         }
-        keep(file); continue;
+        await fail(job,error); continue;
       }
-      fs.rmSync(file, { force: true });
+      await finish(job);
     }
-    if (changed) saveDB();
+    if (changed) await saveDB();
   }
 
   return { handle, applyProvision };

@@ -1,35 +1,16 @@
-# Деплой всего проекта на alwaysdata при каждом push в main.
-#
-# alwaysdata раздаёт сайт, API, онлайн-экзамен и KU Message с одного Node.js-процесса.
-# Секреты репозитория (Settings → Secrets and variables → Actions → Secrets):
-#      ALWAYSDATA_ACCOUNT       — имя аккаунта alwaysdata (сайт: https://<имя>.alwaysdata.net)
-#      ALWAYSDATA_SSH_PASSWORD  — пароль SSH-пользователя (alwaysdata → Remote access → SSH)
-# Переменная Actions ALWAYSDATA_KNOWN_HOSTS задаёт проверенный публичный SSH-ключ хоста.
-# После загрузки SSH создаёт .restart в каталоге запущенного приложения; портал
-# сохраняет базу и завершает процесс, а alwaysdata запускает его с новым кодом.
-# Репозиторий обновляется в ~/ku-portal, а запущенный сайт получает код в ~/ku-portal-mysql-new/KU-Portal.
-# Каталог данных data/ не входит в git и не затрагивается.
-# Старый адрес GitHub Pages можно оставить как резервный, но основной сайт открывайте на alwaysdata.
 name: Deploy
 
 on:
   push:
     branches: [main]
   workflow_dispatch:
-    inputs:
-      import_test_accounts:
-        description: Import the 332 isolated test accounts into production after creating a private database snapshot
-        required: false
-        type: boolean
-        default: false
-      seed_test_activity:
-        description: Add isolated schedules, grades, course materials, messages, club activity, and exams for STD0001/2 and TCH0001/2
-        required: false
-        type: boolean
-        default: false
 
 permissions:
   contents: read
+
+concurrency:
+  group: ku-portal-production
+  cancel-in-progress: false
 
 jobs:
   check:
@@ -40,7 +21,9 @@ jobs:
         with:
           node-version: 22
           package-manager-cache: false
-      - name: Check JS syntax
+      - name: Install dependencies
+        run: npm ci
+      - name: Check JavaScript syntax
         run: |
           for f in server.js server/*.js scripts/*.js exam-sync/*.js exam-sync/proctor/*.js public/*.js ku-message/*.js results/*.js admin/*.js; do
             node --check "$f"
@@ -52,190 +35,87 @@ jobs:
     needs: check
     runs-on: ubuntu-latest
     concurrency:
-      group: backend
+      group: ku-portal-production-deploy
       cancel-in-progress: false
     env:
       ACCOUNT: ${{ secrets.ALWAYSDATA_ACCOUNT }}
       SSHPASS: ${{ secrets.ALWAYSDATA_SSH_PASSWORD }}
       KNOWN_HOSTS: ${{ vars.ALWAYSDATA_KNOWN_HOSTS }}
+      ALWAYSDATA_ACCOUNT: ${{ secrets.ALWAYSDATA_ACCOUNT }}
+      ALWAYSDATA_SITE_ID: ${{ secrets.ALWAYSDATA_SITE_ID }}
+      ALWAYDATA_API_TOKEN: ${{ secrets.ALWAYDATA_API_TOKEN }}
     steps:
-      - name: Check secrets
-        id: cfg
-        run: |
-          missing=()
-          for name in ACCOUNT SSHPASS; do
-            if [ -z "${!name}" ]; then missing+=("$name"); fi
-          done
-          if [ -z "$KNOWN_HOSTS" ]; then missing+=(KNOWN_HOSTS); fi
-          if ((${#missing[@]})); then
-            echo "::error::Не заданы или пусты настройки Alwaysdata: ${missing[*]}. Проверьте Actions Secrets и Variables."
-            exit 1
-          fi
-
       - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - name: Install database client dependencies
+        run: npm ci
 
-      - name: Upload code to alwaysdata
+      - name: Check Alwaysdata credentials
         run: |
           set -euo pipefail
-          sudo apt-get install -y -qq sshpass > /dev/null
-          HOST="ssh-${ACCOUNT}.alwaysdata.net"
-          install -m 700 -d ~/.ssh
-          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
-          remote() {
-            sshpass -e ssh -o StrictHostKeyChecking=yes -o ConnectTimeout=20 "${ACCOUNT}@${HOST}" "$@"
-          }
-          set +e
-          remote true
-          ssh_status=$?
-          set -e
-          if [ "$ssh_status" -ne 0 ]; then
-            if [ "$ssh_status" -eq 5 ]; then
-              echo "::error::Alwaysdata отклонил пароль SSH. Проверьте ALWAYSDATA_ACCOUNT и ALWAYSDATA_SSH_PASSWORD."
-            elif [ "$ssh_status" -eq 6 ]; then
-              echo "::error::SSH не подтвердил ключ хоста. Проверьте ALWAYSDATA_KNOWN_HOSTS."
-            else
-              echo "::error::Не удалось подключиться к SSH Alwaysdata (код sshpass $ssh_status). Проверьте имя аккаунта, сеть и доступ SSH."
-            fi
-            exit 1
-          fi
-          # Только файлы из git; существующий каталог данных MySQL остаётся на месте.
-          git archive --format=tar HEAD | remote 'mkdir -p ~/ku-portal && tar -xf - -C ~/ku-portal'
-          git archive --format=tar HEAD | remote 'mkdir -p ~/ku-portal-mysql-new/KU-Portal && tar -xf - -C ~/ku-portal-mysql-new/KU-Portal'
-          git rev-parse HEAD | remote 'read -r sha; for d in ~/ku-portal ~/ku-portal-mysql-new/KU-Portal; do printf "%s\n" "$sha" > "$d/.release-commit.tmp" && mv "$d/.release-commit.tmp" "$d/.release-commit"; done'
-          remote 'date > ~/ku-portal-mysql-new/KU-Portal/.restart'
-
-      - name: Import isolated test accounts when explicitly requested
-        if: ${{ inputs.import_test_accounts }}
-        env:
-          BATCH_FILE: ${{ runner.temp }}/test-account-import.json
-          LOGIN_FILE: ${{ runner.temp }}/test-account-login.json
-          RESPONSE_FILE: ${{ runner.temp }}/test-account-login-response.json
-        run: |
-          set -euo pipefail
-          sudo apt-get install -y -qq sshpass > /dev/null
-          install -m 700 -d ~/.ssh
-          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
-          HOST="ssh-${ACCOUNT}.alwaysdata.net"
-          remote() { sshpass -e ssh -o StrictHostKeyChecking=yes -o ConnectTimeout=20 "${ACCOUNT}@${HOST}" "$@"; }
-          umask 077
-          trap 'rm -f "$BATCH_FILE" "$LOGIN_FILE" "$RESPONSE_FILE"' EXIT
-          KU_TEST_LOGIN_FILE="$LOGIN_FILE" node scripts/create-test-account-import.js > "$BATCH_FILE"
-          chmod 600 "$BATCH_FILE"
-          BATCH_ID=$(node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).batchId)' "$BATCH_FILE")
-          mkdir_remote='mkdir -p ~/ku-portal/data/portal-provision ~/ku-portal/data/portal-provision-results && chmod 700 ~/ku-portal/data/portal-provision ~/ku-portal/data/portal-provision-results'
-          remote "$mkdir_remote"
-          cat "$BATCH_FILE" | remote "umask 077; cat > ~/ku-portal/data/portal-provision/${BATCH_ID}.json.tmp && mv ~/ku-portal/data/portal-provision/${BATCH_ID}.json.tmp ~/ku-portal/data/portal-provision/${BATCH_ID}.json"
-          rm -f "$BATCH_FILE"
-          for attempt in $(seq 1 36); do
-            result=$(remote "cat ~/ku-portal/data/portal-provision-results/${BATCH_ID}.json 2>/dev/null || true")
-            if [ -n "$result" ]; then
-              imported=$(jq -r '.imported' <<<"$result")
-              total=$(jq -r '.total' <<<"$result")
-              backup=$(jq -r '.backup' <<<"$result")
-              echo "Imported $imported of $total test accounts; private database snapshot: $backup"
-              [ "$total" = 332 ]
-              curl -fsS --max-time 20 -H 'Content-Type: application/json' --data-binary "@$LOGIN_FILE" \
-                "https://${ACCOUNT}.alwaysdata.net/api/auth/login" -o "$RESPONSE_FILE"
-              token=$(jq -r '.token // empty' "$RESPONSE_FILE")
-              [ -n "$token" ] || { echo '::error::STD0001 login verification failed'; exit 1; }
-              curl -fsS --max-time 20 -X POST -H "Authorization: Bearer $token" \
-                "https://${ACCOUNT}.alwaysdata.net/api/auth/logout" -o /dev/null
-              unset token
-              echo 'STD0001 production login verified; verification session closed.'
-              exit 0
-            fi
-            failure=$(remote "cat ~/ku-portal/data/portal-provision-results/${BATCH_ID}.failed 2>/dev/null || true")
-            if [ -n "$failure" ]; then
-              echo "::error::Test-account import failed: $(jq -r '.error' <<<"$failure")"
+          for name in ACCOUNT SSHPASS KNOWN_HOSTS ALWAYSDATA_SITE_ID ALWAYDATA_API_TOKEN; do
+            if [ -z "${!name}" ]; then
+              echo "::error::Missing required Alwaysdata secret or variable: $name"
               exit 1
             fi
-            sleep 5
           done
-          echo "::error::Timed out waiting for the production app to apply the test-account import. The queued file remains on the server."
-          exit 1
 
-      - name: Seed academic activity for the first two test students and teachers
-        if: ${{ inputs.seed_test_activity }}
+      - name: Provision the dedicated production PostgreSQL database
+        run: node scripts/alwaysdata-postgres.js provision
+
+      - name: Apply schema to the dedicated production database
         env:
-          TASK_FILE: ${{ runner.temp }}/test-academic-seed.json
-          RESPONSE_FILE: ${{ runner.temp }}/test-academic-response.json
-          LOGIN_FILE: ${{ runner.temp }}/test-academic-logins.json
+          KU_PG_ALLOW_PRODUCTION: "1"
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq postgresql-client > /dev/null
+          node scripts/postgres-migrate.js --apply
+          psql --no-psqlrc --no-password --tuples-only --no-align --dbname="$KU_PG_RUNTIME_URL" \
+            --command="SELECT current_database(), (SELECT count(*) FROM portal.users)"
+
+      - name: Upload application and install runtime dependencies
         run: |
           set -euo pipefail
           sudo apt-get install -y -qq sshpass > /dev/null
+          HOST="ssh-${ACCOUNT}.alwaysdata.net"
           install -m 700 -d ~/.ssh
           printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
-          HOST="ssh-${ACCOUNT}.alwaysdata.net"
           remote() { sshpass -e ssh -o StrictHostKeyChecking=yes -o ConnectTimeout=20 "${ACCOUNT}@${HOST}" "$@"; }
-          retry_curl() { command curl --retry 3 --retry-all-errors --retry-delay 2 --max-time 20 "$@"; }
-          umask 077
-          trap 'rm -f "$TASK_FILE" "$RESPONSE_FILE" "$LOGIN_FILE"' EXIT
-          node scripts/create-test-academic-seed.js > "$TASK_FILE"
-          BATCH_ID=$(jq -r '.batchId' "$TASK_FILE")
-          remote 'mkdir -p ~/ku-portal/data/portal-provision ~/ku-portal/data/portal-provision-results && chmod 700 ~/ku-portal/data/portal-provision ~/ku-portal/data/portal-provision-results'
-          cat "$TASK_FILE" | remote "umask 077; cat > ~/ku-portal/data/portal-provision/${BATCH_ID}.json.tmp && mv ~/ku-portal/data/portal-provision/${BATCH_ID}.json.tmp ~/ku-portal/data/portal-provision/${BATCH_ID}.json"
-          rm -f "$TASK_FILE"
-          for attempt in $(seq 1 36); do
-            result=$(remote "cat ~/ku-portal/data/portal-provision-results/${BATCH_ID}.json 2>/dev/null || true")
-            if [ -n "$result" ]; then
-              printf '%s' "$result" > "$RESPONSE_FILE"
-              [ "$(jq -r '.seededStudents' "$RESPONSE_FILE")" = 2 ]
-              [ "$(jq -r '.seededTeachers' "$RESPONSE_FILE")" = 2 ]
-              [ "$(jq -r '.courses' "$RESPONSE_FILE")" = 10 ]
-              echo "Academic data seeded for STD0001/2 and TCH0001/2; private snapshot: $(jq -r '.backup' "$RESPONSE_FILE")"
-              node -e 'process.stdout.write(JSON.stringify(["STD0001","STD0002","TCH0001","TCH0002"].map(login => ({identifier:login,password:`KuTest-${login}-only-2026`}))))' > "$LOGIN_FILE"
-              for login in STD0001 STD0002 TCH0001 TCH0002; do
-                # Credentials are obtained from a runner-only temporary file and never printed.
-                password=$(jq -r ".[] | select(.identifier == \"$login\") | .password" "$LOGIN_FILE")
-                printf '{"identifier":"%s","password":"%s"}' "$login" "$password" | retry_curl -fsS -H 'Content-Type: application/json' --data-binary @- "https://${ACCOUNT}.alwaysdata.net/api/auth/login" -o "$RESPONSE_FILE"
-                token=$(jq -r '.token // empty' "$RESPONSE_FILE")
-                [ -n "$token" ] || { echo "::error::${login} production login failed"; exit 1; }
-                if [[ "$login" == STD* ]]; then
-                  retry_curl -fsS -H "Authorization: Bearer $token" "https://${ACCOUNT}.alwaysdata.net/api/schedule" -o "$RESPONSE_FILE"
-                  schedule_count=$(jq '.items | length' "$RESPONSE_FILE"); echo "$login schedule=$schedule_count"; [ "$schedule_count" = 5 ]
-                  retry_curl -fsS -H "Authorization: Bearer $token" "https://${ACCOUNT}.alwaysdata.net/api/grades" -o "$RESPONSE_FILE"
-                  grade_count=$(jq '.items | length' "$RESPONSE_FILE"); echo "$login grades=$grade_count"; [ "$grade_count" = 5 ]
-                  retry_curl -fsS -H "Authorization: Bearer $token" "https://${ACCOUNT}.alwaysdata.net/api/message/list" -o "$RESPONSE_FILE"
-                  messenger_count=$(jq '.spaces | length' "$RESPONSE_FILE"); echo "$login messenger=$messenger_count"; [ "$messenger_count" = 5 ]
-                  retry_curl -fsS -H "Authorization: Bearer $token" "https://${ACCOUNT}.alwaysdata.net/api/clubs" -o "$RESPONSE_FILE"
-                  club_count=$(jq '[.items[] | select(.id == "test-student-activity" and .joined)] | length' "$RESPONSE_FILE"); echo "$login joined_test_club=$club_count"; [ "$club_count" = 1 ]
-                  retry_curl -fsS -H "Authorization: Bearer $token" -X POST -H 'Content-Type: application/json' --data '{}' "https://${ACCOUNT}.alwaysdata.net/api/exam/handoff" -o "$RESPONSE_FILE"
-                  exam_code=$(jq -r '.code // empty' "$RESPONSE_FILE")
-                  [ -n "$exam_code" ] || { echo '::error::Exam handoff failed'; exit 1; }
-                  printf '{"code":"%s"}' "$exam_code" | retry_curl -fsS -H 'Content-Type: application/json' --data-binary @- "https://${ACCOUNT}.alwaysdata.net/exam-sync/api/portal/redeem" -o "$RESPONSE_FILE"
-                  exam_token=$(jq -r '.token // empty' "$RESPONSE_FILE")
-                  [ -n "$exam_token" ] || { echo '::error::Exam login failed'; exit 1; }
-                  retry_curl -fsS -H "Authorization: Bearer $exam_token" "https://${ACCOUNT}.alwaysdata.net/exam-sync/api/state" -o "$RESPONSE_FILE"
-                  exam_count=$(jq '[.db.rooms[] | select(.demoKey | startswith("demo-course-exam-v1:"))] | length' "$RESPONSE_FILE"); echo "$login exams=$exam_count"; [ "$exam_count" = 5 ]
-                  exam_token=
-                  exam_code=
-                else
-                  retry_curl -fsS -H "Authorization: Bearer $token" "https://${ACCOUNT}.alwaysdata.net/api/teacher/subjects" -o "$RESPONSE_FILE"
-                  subject_count=$(jq '.items | length' "$RESPONSE_FILE"); echo "$login subjects=$subject_count"; [ "$subject_count" -ge 5 ]
-                fi
-                retry_curl -fsS -X POST -H "Authorization: Bearer $token" "https://${ACCOUNT}.alwaysdata.net/api/auth/logout" -o /dev/null
-                unset token password
-              done
-              echo 'Live checks passed: both students have five courses, grades, Messenger spaces, club membership, and five planned exams; both teachers have courses; all four logins succeeded.'
-              exit 0
-            fi
-            failure=$(remote "cat ~/ku-portal/data/portal-provision-results/${BATCH_ID}.failed 2>/dev/null || true")
-            if [ -n "$failure" ]; then echo "::error::Academic seed failed: $(jq -r '.error' <<<"$failure")"; exit 1; fi
-            sleep 5
-          done
-          echo '::error::Timed out waiting for production to apply academic test data.'
-          exit 1
+          remote 'mkdir -p ~/ku-portal ~/ku-portal-mysql-new/KU-Portal ~/ku-portal-production/data ~/ku-portal-production/files && chmod 700 ~/ku-portal-production ~/ku-portal-production/data ~/ku-portal-production/files'
+          git archive --format=tar HEAD | remote 'tar -xf - -C ~/ku-portal'
+          git archive --format=tar HEAD | remote 'tar -xf - -C ~/ku-portal-mysql-new/KU-Portal'
+          remote 'cd ~/ku-portal-mysql-new/KU-Portal && npm ci --omit=dev'
+          git rev-parse HEAD | remote 'read -r sha; for d in ~/ku-portal ~/ku-portal-mysql-new/KU-Portal; do printf "%s\n" "$sha" > "$d/.release-commit.tmp" && mv "$d/.release-commit.tmp" "$d/.release-commit"; done'
 
-      - name: Health check
-        if: steps.cfg.outputs.skip != '1'
+      - name: Initialize the fresh production database on the server
         run: |
+          set -euo pipefail
+          HOST="ssh-${ACCOUNT}.alwaysdata.net"
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          remote() { sshpass -e ssh -o StrictHostKeyChecking=yes -o ConnectTimeout=20 "${ACCOUNT}@${HOST}" "$@"; }
+          printf 'KU_PG_RUNTIME_URL=%s\n' "$KU_PG_RUNTIME_URL" | remote 'umask 077; cat > ~/ku-portal-production/deploy-db.env.tmp; chmod 600 ~/ku-portal-production/deploy-db.env.tmp; mv ~/ku-portal-production/deploy-db.env.tmp ~/ku-portal-production/deploy-db.env'
+          remote "set -eu; trap 'rm -f ~/ku-portal-production/deploy-db.env' EXIT; cd ~/ku-portal-mysql-new/KU-Portal; set -a; . ~/ku-portal-production/deploy-db.env; set +a; export KU_PG_MIGRATION_URL=\"\$KU_PG_RUNTIME_URL\" KU_PG_ALLOW_PRODUCTION=1 KU_PG_ALLOW_FRESH_SEED=1 KU_DATA_DIR=\"\$HOME/ku-portal-production/data\"; node scripts/postgres-bootstrap-staging.js"
+
+      - name: Switch the live site to PostgreSQL and restart
+        env:
+          KU_PG_ALLOW_PRODUCTION: "1"
+        run: node scripts/alwaysdata-postgres.js configure
+
+      - name: Verify the live release
+        run: |
+          set -euo pipefail
           URL="https://${ACCOUNT}.alwaysdata.net/api/version"
-          EXPECTED=$(git rev-parse --short=7 HEAD | cut -c1-7)
-          for i in 1 2 3 4 5 6; do
+          EXPECTED=$(git rev-parse --short=7 HEAD)
+          for i in 1 2 3 4 5 6 7 8 9 10; do
             actual=$(curl -fsS --max-time 8 "$URL" | jq -r '.commit // empty' || true)
             echo "try $i: expected $EXPECTED, running $actual"
             [ "$actual" = "$EXPECTED" ] && exit 0
             sleep 10
           done
-          echo "::error::Сервер не подтвердил запрошенную версию — проверьте перезапуск и журнал alwaysdata."
+          echo '::error::The production site did not confirm the requested release. Check the Alwaysdata application log.'
           exit 1

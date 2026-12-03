@@ -25,6 +25,7 @@ data/exam-provision/
 data/demo/
 .env
 .env.*
+!.env.example
 data/exam-sessions.json
 data/exam-media/
 data/proctor-recordings/

@@ -1,0 +1,111 @@
+name: ku-portal
+
+services:
+  postgres:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-ku_portal_staging}
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - postgres-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
+
+  db-migrate:
+    build:
+      context: .
+      target: migrate
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      KU_PG_MIGRATION_URL: postgresql://postgres:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-ku_portal_staging}
+      KU_PG_RUNTIME_ROLE: ${POSTGRES_APP_USER:-ku_portal_runtime}
+      KU_PG_RUNTIME_PASSWORD: ${POSTGRES_APP_PASSWORD:?Set POSTGRES_APP_PASSWORD in .env}
+    command:
+      - sh
+      - -ec
+      - >-
+        psql --no-psqlrc --no-password --set=ON_ERROR_STOP=1
+        --set=runtime_role="$${KU_PG_RUNTIME_ROLE}"
+        --set=runtime_password="$${KU_PG_RUNTIME_PASSWORD}"
+        --dbname="$${KU_PG_MIGRATION_URL}"
+        --file=scripts/postgres-provision-runtime-role.sql
+        && npm run db:pg:migrate:apply
+        && psql --no-psqlrc --no-password --set=ON_ERROR_STOP=1
+        --set=runtime_role="$${KU_PG_RUNTIME_ROLE}"
+        --set=migration_role=postgres
+        --dbname="$${KU_PG_MIGRATION_URL}"
+        --file=scripts/postgres-grant-runtime.sql
+
+  db-seed:
+    build:
+      context: .
+      target: migrate
+    restart: "no"
+    depends_on:
+      db-migrate:
+        condition: service_completed_successfully
+    environment:
+      KU_PG_MIGRATION_URL: postgresql://postgres:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-ku_portal_staging}
+      KU_PG_ALLOW_FRESH_SEED: "1"
+      KU_DATA_DIR: /var/lib/ku-portal/data
+    command: ["node", "scripts/postgres-bootstrap-staging.js"]
+    volumes:
+      - portal-data:/var/lib/ku-portal/data
+
+  app:
+    build:
+      context: .
+      target: runtime
+    restart: unless-stopped
+    init: true
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    depends_on:
+      db-seed:
+        condition: service_completed_successfully
+    environment:
+      NODE_ENV: production
+      DEMO: "0"
+      PORT: "3000"
+      KU_PORTAL_DRIVER: postgres
+      KU_EXAM_DRIVER: postgres
+      KU_RESULTS_DRIVER: postgres
+      KU_PG_ALLOW_RUNTIME: "1"
+      KU_PG_POOL_MAX: ${KU_PG_POOL_MAX:-10}
+      KU_PG_RUNTIME_URL: postgresql://${POSTGRES_APP_USER:-ku_portal_runtime}:${POSTGRES_APP_PASSWORD}@postgres:5432/${POSTGRES_DB:-ku_portal_staging}
+      KU_DATA_DIR: /var/lib/ku-portal/data
+      KU_FILE_STORAGE_DIR: /var/lib/ku-portal/files
+    volumes:
+      - portal-data:/var/lib/ku-portal/data
+      - portal-files:/var/lib/ku-portal/files
+    tmpfs:
+      - /tmp
+    ports:
+      - "${KU_HTTP_BIND:-127.0.0.1}:${KU_HTTP_PORT:-3000}:3000"
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:3000/').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+volumes:
+  postgres-data:
+  portal-data:
+  portal-files:

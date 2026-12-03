@@ -10,6 +10,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { createStore, writeJsonAtomic } = require('./store');
 const { clientIp, readJson, HttpError } = require('./http');
+const { createResultsPostgres } = require('./results-postgres');
 const TOKEN_TTL = 8 * 60 * 60 * 1000;
 const MAX_DOCX = 5 * 1024 * 1024;
 const SKILLS = new Set(['тесты', 'письмо', 'говорение']);
@@ -42,24 +43,36 @@ function migrateLegacy(dataDir) {
 }
 
 function createResults({ dataDir, portal = null }) {
-  migrateLegacy(dataDir);
+  const driver = String(process.env.KU_RESULTS_DRIVER || ((process.env.NODE_ENV === 'test' || process.env.DEMO === '1') ? 'json' : 'postgres')).toLowerCase();
+  const usePostgres = driver === 'postgres';
+  if (!['json', 'postgres'].includes(driver)) {
+    throw new Error('KU_RESULTS_DRIVER must be json or postgres');
+  }
+  if (driver === 'json' && process.env.NODE_ENV !== 'test' && process.env.DEMO !== '1') {
+    throw new Error('JSON results storage is restricted to tests and isolated demo mode');
+  }
+  if (!usePostgres) migrateLegacy(dataDir);
   const file = path.join(dataDir, 'results.json');
-  const store = createStore({
+  const postgres = usePostgres ? createResultsPostgres() : null;
+  const store = postgres ? null : createStore({
     file, backupDir: path.join(dataDir, 'results-backups'),
     empty: () => ({ version: 1, users: [], tests: [], components: [], results: [], scores: [] }),
     valid: d => !!d && d.version === 1 && ['users', 'tests', 'components', 'results', 'scores'].every(k => Array.isArray(d[k])),
   });
-  let db = store.load();
+  let db = postgres ? null : store.load();
+  const ready = postgres ? postgres.load().then(loaded => { db = loaded; }) : Promise.resolve();
   let credentialsRemoved = false;
-  for (const user of db.users) {
-    for (const field of ['passHash', 'salt', 'passAlgo', 'password', 'passwordHash', 'tempPasswordUntil']) {
-      if (Object.hasOwn(user, field)) { delete user[field]; credentialsRemoved = true; }
+  if (!postgres) {
+    for (const user of db.users) {
+      for (const field of ['passHash', 'salt', 'passAlgo', 'password', 'passwordHash', 'tempPasswordUntil']) {
+        if (Object.hasOwn(user, field)) { delete user[field]; credentialsRemoved = true; }
+      }
     }
-  }
-  if (credentialsRemoved) {
-    store.replace(db);
-    store.clearBackups();
-    store.save(db);
+    if (credentialsRemoved) {
+      store.replace(db);
+      store.clearBackups();
+      store.save(db);
+    }
   }
   const sessions = new Map();
   const json = (res, body, status = 200) => {
@@ -68,12 +81,14 @@ function createResults({ dataDir, portal = null }) {
     return true;
   };
   const save = () => {
+    if (postgres) throw new Error('Use a PostgreSQL results transaction for this operation');
     try { store.save(db); } catch (error) {
       // Keep a failed write from leaving uncommitted changes visible in this process.
       db = store.load();
       throw error;
     }
   };
+  const resultsFileDir = path.join(postgres ? (process.env.KU_FILE_STORAGE_DIR || dataDir) : dataDir, 'results-files');
   /* Кем человек из портала входит в базу: только преподаватель или сотрудник с правом results. */
   function portalIdentity(access) {
     if (!access) return null;
@@ -106,6 +121,7 @@ function createResults({ dataDir, portal = null }) {
   async function handle(req, res, url) {
     const p = url.pathname;
     if (!p.startsWith('/api/results/')) return false;
+    await ready;
     let body = {};
     if (req.method === 'POST') {
       try { body = await readJson(req, BODY_LIMIT[p] || 1e6); } catch (e) {
@@ -152,10 +168,14 @@ function createResults({ dataDir, portal = null }) {
           comps.some(c => !c || !SKILLS.has(c.skill) || !Number.isInteger(c.maxPoints) || c.maxPoints < 1 || c.maxPoints > 100) ||
           comps.reduce((s, c) => s + c.maxPoints, 0) > 100) return reject(res, 400, 'Проверьте навыки и лимиты: сумма должна быть не больше 100');
       const test = { id: newId('test'), title, ownerId: u.id };
+      const components = comps.map(c => ({ id: newId('component'), testId: test.id, skill: c.skill, maxPoints: c.maxPoints, docxFilename: null }));
+      const resultRows = db.users.filter(x => x.role === 'student').map(student => ({ id: newId('result'), userId: student.id, testId: test.id, totalScore: 0 }));
+      if (postgres) await postgres.createTest(test, components, resultRows);
       db.tests.push(test);
-      for (const c of comps) db.components.push({ id: newId('component'), testId: test.id, skill: c.skill, maxPoints: c.maxPoints, docxFilename: null });
-      for (const student of db.users.filter(x => x.role === 'student')) db.results.push({ id: newId('result'), userId: student.id, testId: test.id, totalScore: 0 });
-      save(); return json(res, { test }, 201);
+      db.components.push(...components);
+      db.results.push(...resultRows);
+      if (!postgres) save();
+      return json(res, { test }, 201);
     }
     if (p === '/api/results/scores' && req.method === 'POST') {
       if (teacher(u, res)) return true;
@@ -164,9 +184,12 @@ function createResults({ dataDir, portal = null }) {
       const points = Number(body.points);
       if (!result || !component || !Number.isInteger(points) || points < 0 || points > component.maxPoints) return reject(res, 400, 'Некорректный результат или балл выше максимума');
       let score = db.scores.find(s => s.resultId === result.id && s.componentId === component.id);
+      const totalScore = db.scores.filter(s => s.resultId === result.id && s !== score).reduce((sum, s) => sum + s.points, points);
+      if (postgres) await postgres.saveScore(result.id, component.id, points, totalScore);
       if (score) score.points = points; else { score = { resultId: result.id, componentId: component.id, points }; db.scores.push(score); }
-      result.totalScore = db.scores.filter(s => s.resultId === result.id).reduce((sum, s) => sum + s.points, 0);
-      save(); return json(res, { result });
+      result.totalScore = totalScore;
+      if (!postgres) save();
+      return json(res, { result });
     }
     if (p === '/api/results/test-file' && req.method === 'POST') {
       if (teacher(u, res)) return true;
@@ -176,13 +199,18 @@ function createResults({ dataDir, portal = null }) {
       if (!component || !filename.toLowerCase().endsWith('.docx') || !base64) return reject(res, 400, 'Нужен файл Word .docx и существующий тест');
       const content = Buffer.from(base64, 'base64');
       if (content.length > MAX_DOCX || content.length < 4 || content.readUInt32LE(0) !== 0x04034b50) return reject(res, 400, 'Файл не похож на DOCX или превышает 5 МБ');
-      const dir = path.join(dataDir, 'results-files'); fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const dir = resultsFileDir; fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
       const name = `${component.id}.docx`, target = path.join(dir, name);
       const previous = fs.existsSync(target) ? fs.readFileSync(target) : null;
       writePrivateFileAtomic(target, content);
-      component.docxFilename = filename;
-      try { save(); }
+      const previousFilename = component.docxFilename;
+      try {
+        if (postgres) await postgres.saveComponentFile(component, filename, content.length, crypto.createHash('sha256').update(content).digest('hex'));
+        component.docxFilename = filename;
+        if (!postgres) save();
+      }
       catch (error) {
+        component.docxFilename = previousFilename;
         if (previous) writePrivateFileAtomic(target, previous);
         else fs.rmSync(target, { force: true });
         throw error;
@@ -193,13 +221,13 @@ function createResults({ dataDir, portal = null }) {
     if (fileMatch && req.method === 'GET') {
       const component = db.components.find(c => c.id === fileMatch[1]);
       if (!component || !component.docxFilename) return reject(res, 404, 'Файл не найден');
-      const f = path.join(dataDir, 'results-files', `${component.id}.docx`);
+      const f = path.join(resultsFileDir, `${component.id}.docx`);
       try { const bytes = fs.readFileSync(f); res.writeHead(200, { 'Content-Type': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', 'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(component.docxFilename)}`, 'Cache-Control': 'no-store' }); res.end(bytes); return true; }
       catch { return reject(res, 404, 'Файл не найден'); }
     }
     return reject(res, 404, 'Маршрут не найден');
   }
-  return { handle };
+  return { handle, ready, close: () => postgres?.close() };
 }
 
 module.exports = { createResults };

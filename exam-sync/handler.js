@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { createStore, writeJsonAtomic } = require('../server/store');
+const { createExamPostgres } = require('../server/exam-postgres');
 const { readJson, clientIp, HttpError, sendStatic } = require('../server/http');
 const { createLimiter, checkPassword, setPassword, setPasswordSync, PASSWORD_MIN, htmlPolicy } = require('../server/security');
 const { collections, view, publicUser, startTest, submitTest, submitWriting, applyChanges, validId } = require('./model');
@@ -24,8 +25,13 @@ function createExamSync({ base = '/exam-sync', dataFile, demo = false, seedFile 
   resolvePortalHandoff = async () => null, validatePortalSession = () => false, verifyPortalPassword = async () => false,
   getPortalAccounts = () => [] }) {
   const directory = path.dirname(dataFile);
+  const driver = String(process.env.KU_EXAM_DRIVER || ((process.env.NODE_ENV === 'test' || demo) ? 'json' : 'postgres')).toLowerCase();
+  if (!['json', 'postgres'].includes(driver)) throw new Error('KU_EXAM_DRIVER must be json or postgres');
+  if (driver === 'json' && process.env.NODE_ENV !== 'test' && !demo) throw new Error('JSON exam storage is restricted to tests and isolated demo mode');
+  const postgres = driver === 'postgres' ? createExamPostgres({ mediaDir: path.join(process.env.KU_FILE_STORAGE_DIR || directory, 'exam-media') }) : null;
   const audit = require('../server/audit').createAudit(directory);
-  const mediaStore = createMediaStore(path.join(directory, 'exam-media'), path.join(directory, 'backups'));
+  const mediaDirectory = postgres ? path.join(process.env.KU_FILE_STORAGE_DIR || directory, 'exam-media') : path.join(directory, 'exam-media');
+  const mediaStore = createMediaStore(mediaDirectory, path.join(directory, 'backups'));
   const setRoomSchedule = (roomId, patch) => {
     const existing = db.rooms.get(roomId);
     if (!existing) return null;
@@ -50,26 +56,32 @@ function createExamSync({ base = '/exam-sync', dataFile, demo = false, seedFile 
   const proctorHub = createProctorHub({ directory, getDb: () => db, setRoomSchedule, clearStudentTimers });
   const index = fs.readFileSync(path.join(__dirname, 'index.html'));
   const policy = htmlPolicy(index);
-  const store = createStore({ file: dataFile, backupDir: path.join(directory, 'backups'), space: 0, valid,
+  const store = postgres ? null : createStore({ file: dataFile, backupDir: path.join(directory, 'backups'), space: 0, valid,
     empty: () => demo ? JSON.parse(fs.readFileSync(seedFile, 'utf8')) : empty() });
-  const snapshot = store.load();
-  const migratedMedia = mediaStore.externalize(snapshot.db);
-  snapshot.db = migratedMedia.data;
-  let rev = snapshot.rev;
-  let db = Object.fromEntries(collections.map(c => [c, new Map(snapshot.db[c])]));
+  let rev = 0;
+  let db = Object.fromEntries(collections.map(c => [c, new Map(empty().db[c] || [])]));
   /* Сеансы переживают перезапуск сервера (обновление во время экзамена не выкидывает студентов):
      в exam-sessions.json лежат только sha256 токена и отпечаток хеша пароля, сами токены не сохраняются */
   const sessionsFile = path.join(directory, 'exam-sessions.json');
   const digest = raw => crypto.createHash('sha256').update(raw).digest('hex');
   const fingerprint = passHash => passHash ? digest('pass:' + passHash).slice(0, 32) : '';
   const sessions = new Map(); // sha256(токен) → { uid, hash, gradingUntil, expires }
-  try {
+  let sessionSaveQueue = Promise.resolve();
+  if (!postgres) try {
     for (const [key, s] of Object.entries(JSON.parse(fs.readFileSync(sessionsFile, 'utf8')))) {
       if (/^[a-f0-9]{64}$/.test(key) && s && typeof s.uid === 'string' && typeof s.hash === 'string' &&
           Number.isFinite(s.expires) && s.expires > Date.now()) sessions.set(key, { uid: s.uid, hash: s.hash, portalSession: typeof s.portalSession === 'string' ? s.portalSession : '', gradingUntil: 0, expires: s.expires });
     }
   } catch (error) { if (error.code !== 'ENOENT') console.error('[exam-sync] сеансы не загружены:', error.message); }
   function saveSessions() {
+    if (postgres) {
+      sessionSaveQueue = sessionSaveQueue.catch(() => {}).then(() => postgres.saveSessions([...sessions])).catch(error => {
+        console.error('[exam-sync] сеансы не записаны:', error.message);
+        process.nextTick(() => process.exit(1));
+        throw error;
+      });
+      return sessionSaveQueue;
+    }
     try {
       writeJsonAtomic(sessionsFile, Object.fromEntries([...sessions].map(([key, s]) => [key, { uid: s.uid, hash: s.hash, ...(s.portalSession ? { portalSession: s.portalSession } : {}), expires: s.expires }])));
     } catch (error) { console.error('[exam-sync] сеансы не сохранены:', error.code || error.message); }
@@ -87,72 +99,24 @@ const canonicalGroup = value => {
   return `${faculty}-${String(Number(m[2]) % 100).padStart(2, '0')}-${Number(m[3])}`;
 };
 
-  function persist(next) {
+  function persist(next, previous = db) {
     const nextRev = rev + 1;
     const media = mediaStore.externalize(Object.fromEntries(collections.map(c => [c, [...next[c]]])));
     const saved = { format: 2, rev: nextRev, db: media.data };
     mediaStore.snapshot(new Date().toISOString().slice(0, 10));
+    const finish = () => {
+      db = Object.fromEntries(collections.map(c => [c, new Map(media.data[c])]));
+      rev = nextRev;
+      mediaStore.prune(media.data);
+      for (const [res, token] of streams) {
+        if (!sessionFor(token)) { res.end(); streams.delete(res); }
+        else res.write('data: ' + JSON.stringify({ rev }) + '\n\n');
+      }
+    };
+    if (postgres) return postgres.save({ snapshot: saved, previous, expectedRevision: rev }).then(finish);
     store.save(saved);
-    db = Object.fromEntries(collections.map(c => [c, new Map(media.data[c])]));
-    rev = nextRev;
-    mediaStore.prune(media.data);
-    for (const [res, token] of streams) {
-      if (!sessionFor(token)) { res.end(); streams.delete(res); }
-      else res.write('data: ' + JSON.stringify({ rev }) + '\n\n');
-    }
+    finish();
   }
-
-  // Legacy clients received the complete user table. Keep IDs and coursework, require new credentials.
-  let migrated = snapshot.format !== 2 || migratedMedia.changed;
-  if (migrated) for (const [id, old] of db.users) {
-    const u = publicUser(old);
-    if (demo && typeof old.password === 'string') setPasswordSync(u, old.password);
-    db.users.set(id, u);
-  }
-  const provisionDir = path.join(directory, 'exam-provision');
-  const processed = [];
-  const accountEvents = [];
-  if (fs.existsSync(provisionDir)) {
-    for (const file of fs.readdirSync(provisionDir).filter(n => /^\d+-[a-f0-9-]{36}\.json$/.test(n)).sort()) {
-      const p = JSON.parse(fs.readFileSync(path.join(provisionDir, file), 'utf8'));
-      const old = uidByLogin(p.login);
-      processed.push(file);
-      if (p.action === 'exam-disable') {
-        if (old) { db.users.set(old.id, publicUser(old)); migrated = true; accountEvents.push(['exam.disable', old.id]); }
-        continue;
-      }
-      if (old && old.role !== p.role) throw new Error('Роль в поручении exam-reset расходится с ролью в базе');
-      if (old?.provisionVersion === p.version) continue;
-      const id = old?.id || crypto.randomUUID();
-      accountEvents.push(['exam.reset', id]);
-      db.users.set(id, { id, login: p.login, name: p.name, role: p.role, passAlgo: 'scrypt',
-        passHash: p.passHash, salt: p.salt, provisionVersion: p.version });
-      migrated = true;
-    }
-  }
-  // Add archive templates idempotently; never reset existing tests, rooms, attempts, grades, or timers.
-  try {
-    const baseData = JSON.parse(fs.readFileSync(path.join(__dirname, 'base-exams.json'), 'utf8'));
-    const ownerMeta = { 't-aronov':['evgeney-aronov', 'евгений аронов'], 't-temirshol':['gilmira-temirshol', 'гильмира темиршол'], 't-vasilievna':['elena-vasilievna', 'елена васильевна'], 't-kosgahmenova':['dayana-kosgahmenova', 'даяна косгахменова'] };
-    for (const source of baseData.tests || []) {
-      const [login, name] = ownerMeta[source.ownerId] || [];
-      const owner = [...db.users.values()].find(u => u.role === 'teacher' && (u.login.toLowerCase() === login || String(u.name || '').trim().toLowerCase() === name));
-      if (!owner) continue;
-      const test = { ...source, ownerId:owner.id };
-      const sourceRoom = (baseData.rooms || []).find(r => r.test?.testIds?.includes(source.id));
-      const linkedRoom = sourceRoom && { ...sourceRoom, ownerId:owner.id, open:true };
-      const existing = db.tests.get(test.id);
-      const inUse = linkedRoom && [...db.attempts.values(), ...db.writings.values(), ...db.queue.values(), ...db.grades.values()].some(x => x.roomId === linkedRoom.id || x.testId === source.id);
-      if (!existing) { db.tests.set(test.id, test); migrated = true; }
-      else if (existing.kind === 'exam' && existing.baseKey === test.baseKey && !inUse && existing.baseSkillsVersion < test.baseSkillsVersion) {
-        db.tests.set(test.id, { ...test, ...existing, exam:test.exam, baseSkillsVersion:test.baseSkillsVersion }); migrated = true;
-      }
-      if (linkedRoom && !db.rooms.has(linkedRoom.id)) { db.rooms.set(linkedRoom.id, linkedRoom); migrated = true; }
-    }
-  } catch (error) { if (error.code !== 'ENOENT') console.error('[exam-sync] базовые экзамены не добавлены:', error.message); }
-  if (migrated) persist(db);
-  for (const [event, id] of accountEvents) audit(event, 'operator', id);
-  for (const file of processed) fs.unlinkSync(path.join(provisionDir, file));
 
   function sessionFor(token) {
     const s = sessions.get(token);
@@ -259,9 +223,103 @@ const canonicalGroup = value => {
     const next = nextDb();
     const before = next.rooms.size + next.tests.size;
     seedDemoCourseExams(next, getPortalAccounts());
-    if (next.rooms.size + next.tests.size !== before) persist(next);
+    if (!postgres && next.rooms.size + next.tests.size !== before) persist(next);
   }
-  const json = (res, value, status = 200) => {
+  function prepareSnapshot(loaded) {
+    const migratedMedia = mediaStore.externalize(loaded.db);
+    loaded.db = migratedMedia.data;
+    rev = loaded.rev;
+    db = Object.fromEntries(collections.map(c => [c, new Map(loaded.db[c] || [])]));
+    const previous = Object.fromEntries(collections.map(c => [c, new Map([...db[c]].map(([key, row]) => [key, structuredClone(row)]))]));
+
+    // Legacy clients received the complete user table. Keep IDs and coursework, require new credentials.
+    let migrated = loaded.format !== 2 || migratedMedia.changed;
+    if (migrated) for (const [id, old] of db.users) {
+      const u = publicUser(old);
+      if (demo && typeof old.password === 'string') setPasswordSync(u, old.password);
+      db.users.set(id, u);
+    }
+    const provisionDir = path.join(directory, 'exam-provision');
+    const processed = [];
+    const accountEvents = [];
+    const completedJobs = [], failedJobs = [];
+    for (const job of loaded.provisionJobs || []) {
+      try {
+        const p = job.payload || {}, old = uidByLogin(String(p.login || '').toLowerCase());
+        if (p.action === 'exam-disable') {
+          if (old) { db.users.set(old.id, publicUser(old)); migrated = true; accountEvents.push(['exam.disable', old.id]); }
+        } else if (p.action === 'exam-reset' && ['teacher','student'].includes(p.role) && p.passAlgo === 'scrypt' && p.passHash && p.salt) {
+          if (old && old.role !== p.role) throw new Error('Роль в поручении exam-reset расходится с ролью в базе');
+          if (old?.provisionVersion !== p.version) {
+            const id = old?.id || crypto.randomUUID();
+            accountEvents.push(['exam.reset', id]);
+            db.users.set(id, { id, login:p.login, name:p.name, role:p.role, passAlgo:'scrypt', passHash:p.passHash, salt:p.salt, provisionVersion:p.version });
+            migrated = true;
+          }
+        } else throw new Error('Неверное поручение управления аккаунтом экзамена');
+        completedJobs.push(job);
+      } catch (error) { failedJobs.push({ job, error }); }
+    }
+    if (!postgres && fs.existsSync(provisionDir)) {
+      for (const file of fs.readdirSync(provisionDir).filter(n => /^\d+-[a-f0-9-]{36}\.json$/.test(n)).sort()) {
+        const p = JSON.parse(fs.readFileSync(path.join(provisionDir, file), 'utf8'));
+        const old = uidByLogin(p.login);
+        processed.push(file);
+        if (p.action === 'exam-disable') {
+          if (old) { db.users.set(old.id, publicUser(old)); migrated = true; accountEvents.push(['exam.disable', old.id]); }
+          continue;
+        }
+        if (old && old.role !== p.role) throw new Error('Роль в поручении exam-reset расходится с ролью в базе');
+        if (old?.provisionVersion === p.version) continue;
+        const id = old?.id || crypto.randomUUID();
+        accountEvents.push(['exam.reset', id]);
+        db.users.set(id, { id, login: p.login, name: p.name, role: p.role, passAlgo: 'scrypt',
+          passHash: p.passHash, salt: p.salt, provisionVersion: p.version });
+        migrated = true;
+      }
+    }
+    // Add archive templates idempotently; never reset existing tests, rooms, attempts, grades, or timers.
+    try {
+      const baseData = JSON.parse(fs.readFileSync(path.join(__dirname, 'base-exams.json'), 'utf8'));
+      const ownerMeta = { 't-aronov':['evgeney-aronov', 'евгений аронов'], 't-temirshol':['gilmira-temirshol', 'гильмира темиршол'], 't-vasilievna':['elena-vasilievna', 'елена васильевна'], 't-kosgahmenova':['dayana-kosgahmenova', 'даяна косгахменова'] };
+      for (const source of baseData.tests || []) {
+        const [login, name] = ownerMeta[source.ownerId] || [];
+        const owner = [...db.users.values()].find(u => u.role === 'teacher' && (u.login.toLowerCase() === login || String(u.name || '').trim().toLowerCase() === name));
+        if (!owner) continue;
+        const test = { ...source, ownerId:owner.id };
+        const sourceRoom = (baseData.rooms || []).find(r => r.test?.testIds?.includes(source.id));
+        const linkedRoom = sourceRoom && { ...sourceRoom, ownerId:owner.id, open:true };
+        const existing = db.tests.get(test.id);
+        const inUse = linkedRoom && [...db.attempts.values(), ...db.writings.values(), ...db.queue.values(), ...db.grades.values()].some(x => x.roomId === linkedRoom.id || x.testId === source.id);
+        if (!existing) { db.tests.set(test.id, test); migrated = true; }
+        else if (existing.kind === 'exam' && existing.baseKey === test.baseKey && !inUse && existing.baseSkillsVersion < test.baseSkillsVersion) {
+          db.tests.set(test.id, { ...test, ...existing, exam:test.exam, baseSkillsVersion:test.baseSkillsVersion }); migrated = true;
+        }
+        if (linkedRoom && !db.rooms.has(linkedRoom.id)) { db.rooms.set(linkedRoom.id, linkedRoom); migrated = true; }
+      }
+    } catch (error) { if (error.code !== 'ENOENT') console.error('[exam-sync] базовые экзамены не добавлены:', error.message); }
+
+    const finish = () => {
+      for (const [event, id] of accountEvents) audit(event, 'operator', id);
+      for (const file of processed) fs.unlinkSync(path.join(provisionDir, file));
+      if (postgres) return Promise.all([
+        ...completedJobs.map(job => postgres.completeProvisionJob(job.id)),
+        ...failedJobs.map(({ job,error }) => postgres.failProvisionJob(job.id,error)),
+      ]);
+    };
+    if (migrated) {
+      const committed = persist(db, previous);
+      if (committed && typeof committed.then === 'function') return committed.then(finish);
+    }
+    finish();
+  }
+  const ready = postgres ? postgres.load().then(async loaded => {
+    loaded.provisionJobs = await postgres.claimProvisionJobs();
+    await prepareSnapshot(loaded);
+    for (const [key, session] of await postgres.loadSessions()) sessions.set(key, session);
+  }) : Promise.resolve(prepareSnapshot(store.load()));
+  const json = async (res, value, status = 200) => {
+    if (postgres) await sessionSaveQueue;
     res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
     res.end(JSON.stringify(value)); return true;
   };
@@ -269,6 +327,7 @@ const canonicalGroup = value => {
   async function handle(req, res) {
     const url = new URL(req.url, 'http://localhost');
     if (url.pathname !== base && !url.pathname.startsWith(base + '/')) return false;
+    await ready;
     const route = url.pathname.slice(base.length);
     res.setHeader('Cache-Control', 'no-store');
     if (!route && req.method === 'GET') {
@@ -314,7 +373,7 @@ const canonicalGroup = value => {
       seedDemoCourseExams(next, portalAccounts);
       const user = [...next.users.values()].find(row => row.portalUserId === handoff.user.id && row.portalActive);
       if (!user) throw new HttpError(403, 'Для этого аккаунта экзамен недоступен');
-      persist(next);
+      await persist(next);
       const token = crypto.randomBytes(32).toString('hex');
       const session = { uid: user.id, hash: fingerprint(user.passHash), portalSession: handoff.sessionId,
         gradingUntil: 0, expires: Date.now() + 12 * 3600_000 };
@@ -410,7 +469,7 @@ const canonicalGroup = value => {
       }
       if (typeof body.next !== 'string' || body.next.length < PASSWORD_MIN || body.next.length > 256) throw new HttpError(400, 'Пароль должен содержать от 8 до 256 символов');
       const changed = { ...user }; await setPassword(changed, body.next); requireSession(token);
-      const next = nextDb(); next.users.set(user.id, changed); persist(next);
+      const next = nextDb(); next.users.set(user.id, changed); await persist(next);
       s.hash = fingerprint(changed.passHash); s.gradingUntil = 0;
       sessions.set(token, s); invalidate(user.id, token);
       audit('exam.password', user.id, user.id);
@@ -430,7 +489,7 @@ const canonicalGroup = value => {
       }
       requireSession(token);
       if (db.users.get(id) !== old || (uidByLogin(login) && uidByLogin(login).id !== id)) throw new HttpError(409, 'Логин занят или запись изменилась');
-      const next = nextDb(); next.users.set(id, changed); persist(next);
+      const next = nextDb(); next.users.set(id, changed); await persist(next);
       audit('exam.student.save', user.id, id);
       if (body.password) invalidate(id);
       return json(res, current(s));
@@ -451,7 +510,7 @@ const canonicalGroup = value => {
       if (body.rev !== rev) throw new HttpError(409, 'Данные изменились. Обновите и повторите действие');
       applyChanges(next, user, s, body.changes, now);
     } else throw new HttpError(404, 'Не найдено');
-    persist(next);
+    await persist(next);
     if (route === '/api/student/delete') audit('exam.student.delete', user.id, body.id);
     if (route === '/api/sync' && body.changes.grades) audit('exam.grades', user.id, 'grades');
     return json(res, { ...current(s), ...result });
@@ -467,6 +526,8 @@ const canonicalGroup = value => {
     return groups.some(group => canonicalGroup(group) === canonicalGroup(user?.group));
   }).map(room => ({ id: room.id, title: room.title }));
   handle.seedPortalTestExams = seedPortalTestExams;
+  handle.ready = ready;
+  handle.close = async () => { await sessionSaveQueue; await postgres?.close(); };
   return handle;
 }
 

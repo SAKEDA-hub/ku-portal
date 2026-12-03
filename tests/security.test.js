@@ -225,7 +225,7 @@ test('results sessions expire immediately after the portal password changes', as
   } finally { fs.rmSync(dir, { recursive:true, force:true }); }
 });
 
-test('encrypted one-time account rotation replaces credentials, revokes sessions and cannot replay', () => {
+test('encrypted one-time account rotation replaces credentials, revokes sessions and cannot replay', async () => {
   const dir = tmpDir(), users = [
     { id:'std_1', email:'student@example.test', role:'student', group:'G1', password:'old-legacy-password', totp:{ enabled:true, secret:'kept' } },
     { id:'tch_2', email:'teacher@example.test', role:'teacher', group:'', passHash:'old-hash', salt:'old-salt', passAlgo:'sha256' },
@@ -246,8 +246,8 @@ test('encrypted one-time account rotation replaces credentials, revokes sessions
     DATA:dir, clearRotationBackups:() => backupsCleared++ });
   try {
     stageBundledRotations({ DATA:dir, bundleDir });
-    admin.applyProvision();
-    assert.equal(saved, 1);
+    await admin.applyProvision();
+    assert.equal(saved, 2);
     assert.equal(backupsCleared, 1);
     assert.deepStrictEqual(revoked.sort(), ['std_1','tch_2']);
     assert.equal(users[0].password, undefined);
@@ -257,8 +257,8 @@ test('encrypted one-time account rotation replaces credentials, revokes sessions
     assert.ok(users.every((user, index) => user.passHash === updates[index].passHash && user.salt === updates[index].salt));
     assert.equal(fs.readdirSync(taskDir).length, 0);
     assert.deepStrictEqual(events.map(event => event[0]), ['portal.password.reset','portal.password.reset']);
-    stageBundledRotations({ DATA:dir, bundleDir }); admin.applyProvision();
-    assert.equal(saved, 1); assert.equal(backupsCleared, 1);
+    stageBundledRotations({ DATA:dir, bundleDir }); await admin.applyProvision();
+    assert.equal(saved, 2); assert.equal(backupsCleared, 1);
     assert.deepStrictEqual(readStoreJson(path.join(dir, 'account-rotation-batches.json')), { applied:[batchId] });
   } finally {
     if (previousKey === undefined) delete process.env.KU_DATA_ENCRYPTION_KEY; else process.env.KU_DATA_ENCRYPTION_KEY = previousKey;
@@ -290,7 +290,7 @@ test('rotation bundle creator encrypts passwords and staging rejects plaintext',
   }
 });
 
-test('production test-account import snapshots first, isolates groups, grants access, and is idempotent', () => {
+test('production test-account import snapshots first, isolates groups, grants access, and is idempotent', async () => {
   const dir = tmpDir(), taskDir = path.join(dir, 'portal-provision');
   const task = JSON.parse(execFileSync(process.execPath, [path.join(__dirname, '..', 'scripts/create-test-account-import.js')], { encoding:'utf8', maxBuffer:4 * 1024 * 1024 }));
   assert.equal(validTestAccountImport(task), true);
@@ -312,7 +312,7 @@ test('production test-account import snapshots first, isolates groups, grants ac
   try {
     fs.mkdirSync(taskDir, { recursive:true, mode:0o700 });
     writeStoreJson(path.join(taskDir, task.batchId + '.json'), task);
-    admin.applyProvision();
+    await admin.applyProvision();
     assert.equal(db.users.length, 332);
     assert.equal(saves, 1);
     assert.equal(approvals, 332);
@@ -324,7 +324,7 @@ test('production test-account import snapshots first, isolates groups, grants ac
     assert.equal(JSON.parse(fs.readFileSync(resultFile, 'utf8')).imported, 332);
 
     writeStoreJson(path.join(taskDir, task.batchId + '.json'), task);
-    admin.applyProvision();
+    await admin.applyProvision();
     assert.equal(db.users.length, 332);
     assert.equal(saves, 1);
     assert.equal(JSON.parse(fs.readFileSync(resultFile, 'utf8')).alreadyPresent, 332);
@@ -338,14 +338,14 @@ test('production test-account import snapshots first, isolates groups, grants ac
     try {
       fs.mkdirSync(conflictTaskDir, { recursive:true, mode:0o700 });
       writeStoreJson(path.join(conflictTaskDir, task.batchId + '.json'), task);
-      conflictAdmin.applyProvision();
+      await conflictAdmin.applyProvision();
       assert.equal(conflictDB.users.length, 1);
       assert.ok(fs.existsSync(path.join(conflictDir, 'portal-provision-results', task.batchId + '.failed')));
     } finally { fs.rmSync(conflictDir, { recursive:true, force:true }); }
   } finally { fs.rmSync(dir, { recursive:true, force:true }); }
 });
 
-test('production academic seed adds linked schedules, grades, course materials, club activity, and exam seed only for first test accounts', () => {
+test('production academic seed adds linked schedules, grades, course materials, club activity, and exam seed only for first test accounts', async () => {
   const dir = tmpDir(), queue = path.join(dir, 'portal-provision');
   const db = { users:[
     {id:'std_1',login:'STD0001',role:'student',group:'ТЕСТ-ИСУ-26-1-а',syntheticTestAccount:true},
@@ -364,7 +364,7 @@ test('production academic seed adds linked schedules, grades, course materials, 
   try {
     fs.mkdirSync(queue,{recursive:true,mode:0o700});
     writeStoreJson(path.join(queue,task.batchId+'.json'),task);
-    admin.applyProvision();
+    await admin.applyProvision();
     assert.equal(db.schedule.length,10);
     assert.equal(db.subjects.length,10);
     assert.equal(db.grades.length,10);

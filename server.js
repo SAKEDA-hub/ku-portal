@@ -23,12 +23,14 @@ const PUB = path.join(ROOT, 'public');
 const MESSAGE_DIR = path.join(ROOT, 'ku-message'); // KU Message — мессенджер университета (/ku-message/)
 const RESULTS_DIR = path.join(ROOT, 'results'); // закрытый кабинет результатов учебной базы (/results/)
 const ADMIN_DIR = path.join(ROOT, 'admin'); // админ-панель (/admin/, server/admin.js)
-const { dataDir: DATA, grantOf, groupsOf, setGroups, permsOf, forget, demo: DEMO_ON } = require('./server/access');
+const { dataDir: DATA, grantOf, groupsOf, setGroups, permsOf, forget, demo: DEMO_ON, configurePostgresAccess, postgresAccessState, assertPrivateDataRoot } = require('./server/access');
+const FILE_STORAGE = assertPrivateDataRoot(path.resolve(process.env.KU_FILE_STORAGE_DIR || DATA), ROOT);
 const { clientIp, readJson, HttpError, sendStatic, deviceLabel } = require('./server/http');
 const { totpOk, codeBlocked, codeFail, codeReset } = require('./server/totp');
 const audit = require('./server/audit').createAudit(DATA);
 const DB_FILE = path.join(DATA, 'db.json');
 const { createStore } = require('./server/store');
+const { createPortalPostgres } = require('./server/portal-postgres');
 const sec = require('./server/security');
 
 fs.mkdirSync(DATA, { recursive: true, mode: 0o700 });
@@ -56,16 +58,34 @@ const VERSION = { commit: readCommit(), startedAt: new Date().toISOString() };
 
 /* ---------------------------------- DB ---------------------------------- */
 
-/* data/db.json — атомарная запись, ежедневные копии в data/backups/ (14 дней), восстановление из копии
-   вместо пустой базы, если файл испорчен (server/store.js) */
+/* PostgreSQL is the production database. JSON storage is kept for tests and
+   isolated demo mode only; JSON imports are handled by the migration tools. */
+const PORTAL_DRIVER = String(process.env.KU_PORTAL_DRIVER || ((process.env.NODE_ENV === 'test' || DEMO_ON) ? 'json' : 'postgres')).toLowerCase();
+if (!['postgres','json'].includes(PORTAL_DRIVER)) throw new Error('KU_PORTAL_DRIVER must be postgres or json');
+if (PORTAL_DRIVER === 'json' && process.env.NODE_ENV !== 'test' && !DEMO_ON) throw new Error('JSON portal storage is restricted to tests and isolated demo mode');
+if (PORTAL_DRIVER === 'postgres' && String(process.env.KU_DB_DRIVER || '').toLowerCase() === 'mysql') throw new Error('MySQL portal storage is not supported; use PostgreSQL');
 let db = null;
-const store = createStore({
+let portalSaveQueue = Promise.resolve();
+const store = PORTAL_DRIVER === 'json' ? createStore({
   file: DB_FILE, backupDir: path.join(DATA, 'backups'),
   empty: () => ({ users: [], subjects: [], schedule: [], grades: [], seq: {} }),
   valid: d => !!d && ['users', 'grades', 'schedule', 'subjects'].every(k => Array.isArray(d[k])),
-});
-function loadDB() { db = store.load(); }
+}) : null;
+const portalStore = PORTAL_DRIVER === 'postgres' ? createPortalPostgres() : null;
+function loadDB() {
+  if (!portalStore) { db = store.load(); return; }
+  return portalStore.load().then(loaded => { db = loaded.db; configurePostgresAccess(loaded.access); });
+}
 function saveDB() {
+  if (portalStore) {
+    portalSaveQueue = portalSaveQueue.catch(() => {}).then(() => portalStore.save(db, postgresAccessState())).catch(error => {
+      const pgLocation = [error.cause?.schema, error.cause?.table, error.cause?.column].filter(Boolean).join('.');
+      console.error('[store] Сбой записи портала, процесс будет перезапущен:', `${error.cause?.code || error.code || 'error'}: ${error.cause?.message || error.message}${pgLocation ? ` at ${pgLocation}` : ''}${error.cause?.query ? `; SQL: ${error.cause.query}` : ''}`);
+      process.nextTick(() => process.exit(1));
+      throw error;
+    });
+    return portalSaveQueue;
+  }
   try { store.save(db); } catch (error) {
     console.error('[store] Сбой записи портала, процесс будет перезапущен:', error.code || error.message);
     process.nextTick(() => process.exit(1));
@@ -74,11 +94,13 @@ function saveDB() {
 }
 /* Группы преподавателя — только назначенные оператором. При первом запуске после обновления
    текущие группы из расписания переносятся в назначения, дальше новые добавляет только оператор. */
-function migrateTeacherGroups() {
+async function migrateTeacherGroups() {
+  let changed = false;
   for (const t of db.users.filter(x => x.role === 'teacher' && groupsOf(x) === null)) {
-    try { setGroups(t, db.schedule.filter(r => r.teacherId === t.id).map(r => r.group)); }
+    try { setGroups(t, db.schedule.filter(r => r.teacherId === t.id).map(r => r.group)); changed = true; }
     catch (error) { console.error('[access] группы не перенесены:', t.id, error.code || error.message); }
   }
+  if (changed && portalStore) await saveDB();
 }
 const GROUPS = require('./server/groups'); // справочник групп: ИСУ и БТ, наборы 2023–2026, по 3 группы
 const teacherHasGroup = (u, group) => (groupsOf(u) || []).includes(String(group).trim());
@@ -119,24 +141,27 @@ function assignUsername(user, used) {
   }
   throw new Error('Не удалось выдать уникальный логин для группы ' + prefix);
 }
-function migrateUsernames() {
+async function migrateUsernames() {
   const used = new Set();
   let changed = false;
   for (const user of db.users) changed = assignUsername(user, used) || changed;
   if (changed) {
-    saveDB();
+    await saveDB();
     console.log('[accounts] назначены логины пользователям');
   }
 }
 
 /* -------------------------------- helpers -------------------------------- */
 
-function send(res, code, obj) {
+async function send(res, code, obj) {
+  if (portalStore) await portalSaveQueue;
+  if (res.destroyed || res.headersSent) return;
+  const payload = JSON.stringify(obj);
   res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
-  res.end(JSON.stringify(obj));
+  res.end(payload);
 }
-function bad(res, code, msg) { send(res, code, { error: msg }); }
-function ok(res, obj) { send(res, 200, obj || { ok: true }); }
+function bad(res, code, msg) { return send(res, code, { error: msg }); }
+function ok(res, obj) { return send(res, 200, obj || { ok: true }); }
 
 /* Ограничения попыток (server/security.js):
    вход — по паре логин/email + IP (чужой человек не может запереть владельца аккаунта), по идентификатору в целом — выше, против
@@ -165,7 +190,7 @@ const sessions = new Map(); // token -> user
 const SESSION_IDLE_MS = 30 * 24 * 60 * 60 * 1000; // сеанс без активности 30 дней — выход
 // После обновления принимаются только сеансы с отпечатком токена и действующим допуском.
 const sessionExpired = (tok, now) => { const m = db.sessMeta && db.sessMeta[tok]; return !m || now - (m.lastSeen || m.created || 0) > SESSION_IDLE_MS; };
-function loadSessions() {
+async function loadSessions() {
   if (!db.sessions) return;
   const now = Date.now();
   db.sessMeta = db.sessMeta || {};
@@ -177,7 +202,7 @@ function loadSessions() {
     }
     sessions.set(tok, user);
   }
-  saveDB();
+  await saveDB();
 }
 /* Метаданные сеанса (для «Активных сеансов»): db.sessMeta[token] = { sid, uid, created, lastSeen, ua, ip }.
    Наружу отдаётся только sid — сам токен никогда не показывается. */
@@ -442,7 +467,7 @@ const results = require('./server/results').createResults({ dataDir: DATA, porta
   byId: id => resultsAccess(db.users.find(x => x.id === id)),
 } });
 /* Модули API: KU Message и файлы, клубы, общежитие (server/). Каждый возвращает false, если запрос не его. */
-const moduleCtx = { getDB: () => db, saveDB, nid, ok, bad, isOnline, settingsOf, pushInbox, subjName, teacherFio, DATA, permsOf, teacherGroups, markDirty: () => { dbDirty = true; } };
+const moduleCtx = { getDB: () => db, saveDB, nid, ok, bad, isOnline, settingsOf, pushInbox, subjName, teacherFio, DATA, FILE_STORAGE, permsOf, teacherGroups, markDirty: () => { dbDirty = true; } };
 const { createMessages, MAX_FILE_BYTES } = require('./server/messages');
 const messages = createMessages(moduleCtx);
 const help = require('./server/help').createHelp(moduleCtx); // помощь преподавателю: обращения к администрации (server/help.js)
@@ -457,7 +482,8 @@ const account = require('./server/account').createAccount({ getDB: () => db, sav
 const study = require('./server/study').createStudy({ getDB: () => db, saveDB, ok, bad, audit, nid, isOnline, settingsOf, pushInbox, subjName, teacherFio,
   avgOf, nextLesson, detectDiscipline, teacherHasGroup, teacherGroups, WEEKDAYS });
 const admin = require('./server/admin').createAdmin({ getDB: () => db, saveDB, nid, ok, bad, sec, audit, passError, reqToken, dropUserSessions, isOnline, DATA, help,
-  clearRotationBackups: () => store.clearBackups(), seedTestExams: () => examSync.seedPortalTestExams?.(), getTeacherGroups: teacherGroups });
+  FILE_STORAGE, allowDocumentSnapshots: PORTAL_DRIVER === 'json',
+  provisionQueue: portalStore, clearRotationBackups: () => store?.clearBackups(), seedTestExams: () => examSync.seedPortalTestExams?.(), getTeacherGroups: teacherGroups });
 const MUST_CHANGE_ALLOWED = new Set(['/api/auth/password', '/api/settings', '/api/sessions', '/api/inbox']);
 const publicAIRate = sec.createLimiter({ max: 30, windowMs: 60_000 });
 const handoffCodes = new Map(); // одноразовые коды перехода в KU Message: code → { uid, exp }
@@ -730,32 +756,34 @@ const server = http.createServer((req, res) => {
 
 /* -------------------------------- Старт ---------------------------------- */
 
-try { loadDB(); } catch (e) { console.error('[DB]', e.message); process.exit(1); }
 /* Рабочий режим: бета-аккаунты прежних версий и всё, что к ним привязано, убираются из базы (server/cleanup.js) */
-function purgeDemoAccounts() {
+async function purgeDemoAccounts() {
   if (DEMO_ON) return;
   const { users, files } = require('./server/cleanup').purgeDemo(db);
   if (!users.length) return;
   for (const user of users) { try { forget(user); } catch (error) { console.error('[cleanup] права не удалены:', user.id, error.code); } }
-  saveDB();
-  require('./server/admin').removeUploads(DATA, files);
+  await saveDB();
+  require('./server/admin').removeUploads(FILE_STORAGE, files);
   console.log('[cleanup] удалены демо-аккаунты:', users.map(x => x.id).join(', '));
   audit('portal.demo.purge', 'system', users.map(x => x.id).join(','));
 }
-purgeDemoAccounts();
 (async () => {
+  await loadDB();
+  await purgeDemoAccounts();
+  await results.ready;
+  await examSync.ready;
   await seedDemo();
-  if (DEMO_ON || process.env.NODE_ENV !== 'test') messages.seedDemoMaterials();
-  migrateTeacherGroups();
-  migrateUsernames();
-  loadSessions();
+  if (DEMO_ON || process.env.NODE_ENV !== 'test') await messages.seedDemoMaterials();
+  await migrateTeacherGroups();
+  await migrateUsernames();
+  await loadSessions();
   const moderationCleanup = require('./server/moderation').cleanExistingChat(db);
   if (moderationCleanup.firstRun) {
-    saveDB();
+    await saveDB();
     console.log('[moderation] existing chat cleanup complete:', JSON.stringify({ scanned: moderationCleanup.scanned, changed: moderationCleanup.changed }));
   }
-  admin.applyProvision();
-  setInterval(admin.applyProvision, 5000).unref(); // сброс пароля командой с хоста (scripts/access.js reset-password)
+  await admin.applyProvision();
+  setInterval(() => admin.applyProvision().catch(error => console.error('[admin] поручения не применены:', error.message)), 5000).unref(); // сброс пароля командой с хоста (scripts/access.js reset-password)
   server.listen(PORT, HOST, () => {
     console.log(`KU Portal: http://${HOST || 'localhost'}:${server.address().port}`);
     console.log('[startup]', JSON.stringify({ commit: VERSION.commit, data: DATA, demo: DEMO_ON }));
@@ -772,6 +800,9 @@ const RESTART_FILE = path.join(ROOT, '.restart');
 fs.watchFile(RESTART_FILE, { interval: 5000 }, (cur, prev) => {
   if (!cur.mtimeMs || cur.mtimeMs === prev.mtimeMs) return;
   console.log('[deploy] найден .restart — перезапуск');
-  try { saveDB(); } catch (e) { console.error('[deploy] saveDB:', e.message); }
-  process.exit(0);
+  (async () => {
+    try { await saveDB(); } catch (e) { console.error('[deploy] saveDB:', e.message); }
+    await Promise.all([portalStore?.close(), results.close(), examSync.close()]);
+    process.exit(0);
+  })();
 }).unref();

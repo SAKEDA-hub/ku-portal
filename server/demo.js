@@ -225,7 +225,7 @@ function createDemo({ getDB, saveDB, nid, setPasswordSync, setPasswordAsync = nu
       db.grades = db.grades.filter((g) => !(g.studentId === bt.id && isuOnly.includes(g.subjectId)));
       if (db.grades.length !== before) changed = true;
     }
-    if (changed) saveDB();
+    if (changed) await saveDB();
   }
 
   return { seedDemo, DEMO_ON, DEMO_ACCOUNTS };

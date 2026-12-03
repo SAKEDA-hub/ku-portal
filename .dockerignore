@@ -1,0 +1,14 @@
+.git
+.github
+node_modules
+coverage
+.env
+.env.*
+!.env.example
+data/*
+!data/ku-corpus.json.gz
+*.log
+*.dump
+*.tar
+*.tgz
+*.sql.gz

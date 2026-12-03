@@ -39,16 +39,16 @@ function createRecovery({ getDB, saveDB, ok, bad, sec, audit, grantOf, clientIp,
     perIp.hit(ip); perEmail.hit(email);
     // ответ — сразу и одинаковый; работа с базой и почтой — после ответа, чтобы по времени не узнать, есть ли такой email
     ok(res, { sent: true });
-    setImmediate(() => issue(email));
+    setImmediate(() => issue(email).catch(error => console.error('[recovery] не удалось подготовить письмо:', error.message)));
   }
-  function issue(email) {
+  async function issue(email) {
     const user = getDB().users.find(x => x.email === email);
     if (!user || user.demo || !grantOf(user)) return;
     const now = Date.now();
     if (user.passReset && user.passReset.exp > now && now - (user.passReset.at || 0) < RESEND_MS) return; // не сбиваем свежую ссылку
     const token = crypto.randomBytes(24).toString('hex');
     user.passReset = { hash: digest(token), exp: now + RESET_MS, at: now };
-    try { saveDB(); } catch { return; }
+    try { await saveDB(); } catch { return; }
     mail.sendMail({ to: user.email, subject: 'KU Portal: восстановление пароля', text: letter(user, `${PUBLIC_URL}/#/reset/${token}`) })
       .then(() => audit('portal.password.forgot', user.id, user.id))
       .catch(error => console.error('[mail] письмо восстановления не отправлено:', user.id, error.message));
@@ -70,7 +70,7 @@ function createRecovery({ getDB, saveDB, ok, bad, sec, audit, grantOf, clientIp,
     delete user.mustChangePassword; delete user.tempPasswordUntil;
     user.passChangedAt = Date.now();
     dropUserSessions(user.id);
-    saveDB();
+    await saveDB();
     audit('portal.password.recovered', user.id, user.id);
     return ok(res, { email: user.email });
   }
