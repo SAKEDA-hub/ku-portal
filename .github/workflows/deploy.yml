@@ -119,3 +119,15 @@ jobs:
           done
           echo '::error::The production site did not confirm the requested release. Check the Alwaysdata application log.'
           exit 1
+
+      - name: Show recent Alwaysdata site startup logs
+        if: failure()
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y -qq sshpass > /dev/null
+          HOST="ssh-${ACCOUNT}.alwaysdata.net"
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          remote() { sshpass -e ssh -o StrictHostKeyChecking=yes -o ConnectTimeout=20 "${ACCOUNT}@${HOST}" "$@"; }
+          remote 'set -eu; logdir="$HOME/admin/logs/sites"; if [ ! -d "$logdir" ]; then echo "Alwaysdata site log directory is unavailable"; exit 0; fi; find "$logdir" -type f -mmin -30 -printf "%T@ %p\\n" | sort -rn | head -n 10 | cut -d " " -f2- | while IFS= read -r file; do [ -n "$file" ] || continue; echo "--- $(basename "$file")"; tail -n 80 "$file"; done' \
+            | sed -E 's#(postgres(ql)?://[^:/[:space:]]+):[^@[:space:]]+@#\1:[REDACTED]@#g; s/(password|token|secret)=([^[:space:]]+)/\1=[REDACTED]/Ig'

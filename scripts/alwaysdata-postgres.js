@@ -139,6 +139,22 @@ async function configureAndRestart() {
   await request(`/site/${encodeURIComponent(siteId)}/`, {
     method: 'PATCH', body: { environment: [...environment].map(([key, value]) => `${key}=${value}`).join(' ') },
   });
+  const savedEnvironment = parseEnvironment((await site()).environment);
+  for (const [key, expected] of Object.entries({
+    NODE_ENV: 'production',
+    DEMO: '0',
+    KU_PORTAL_DRIVER: 'postgres',
+    KU_EXAM_DRIVER: 'postgres',
+    KU_RESULTS_DRIVER: 'postgres',
+    KU_PG_ALLOW_RUNTIME: '1',
+    KU_PG_ALLOW_PRODUCTION: '1',
+    KU_PG_RUNTIME_URL: runtimeUrl,
+    KU_PG_POOL_MAX: '5',
+    KU_DATA_DIR: dataDir,
+    KU_FILE_STORAGE_DIR: filesDir,
+  })) {
+    if (savedEnvironment.get(key) !== expected) throw new Error(`Alwaysdata did not persist required site setting ${key}`);
+  }
   await request(`/site/${encodeURIComponent(siteId)}/restart/`, { method: 'POST' });
   process.stdout.write('Alwaysdata site environment updated; production site restart requested.\n');
 }
