@@ -4,6 +4,11 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      credentials_public_key:
+        description: Optional RSA public key for an encrypted one-time export of initial account credentials
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -119,3 +124,34 @@ jobs:
           done
           echo '::error::The production site did not confirm the requested release. Check the Alwaysdata application log.'
           exit 1
+
+      - name: Export initial credentials as encrypted artifact
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.credentials_public_key != '' }}
+        env:
+          EXPORT_PUBLIC_KEY: ${{ inputs.credentials_public_key }}
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y -qq sshpass openssl > /dev/null
+          HOST="ssh-${ACCOUNT}.alwaysdata.net"
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          remote() { sshpass -e ssh -T -o StrictHostKeyChecking=yes -o ConnectTimeout=20 "${ACCOUNT}@${HOST}" "$@"; }
+          WORK="$RUNNER_TEMP/ku-portal-credentials-export"
+          install -m 700 -d "$WORK"
+          printf '%s\n' "$EXPORT_PUBLIC_KEY" > "$WORK/export.pub"
+          openssl rsa -pubin -in "$WORK/export.pub" -noout >/dev/null
+          openssl rand -base64 48 | tr -d '\n' > "$WORK/session-key"
+          remote 'cat ~/ku-portal-production/data/initial-accounts.txt' \
+            | openssl enc -aes-256-cbc -pbkdf2 -salt -pass "file:$WORK/session-key" -out "$WORK/initial-accounts.enc"
+          openssl pkeyutl -encrypt -pubin -inkey "$WORK/export.pub" -in "$WORK/session-key" \
+            -out "$WORK/session-key.enc" -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256
+          printf 'Encrypted credentials for the requesting public key.\n'
+
+      - name: Attach encrypted credentials artifact
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.credentials_public_key != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ku-portal-initial-accounts-encrypted
+          path: ${{ runner.temp }}/ku-portal-credentials-export/*.enc
+          if-no-files-found: error
+          retention-days: 1
