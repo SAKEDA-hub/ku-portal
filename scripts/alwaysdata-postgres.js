@@ -30,7 +30,10 @@ async function request(path, { method = 'GET', body } = {}) {
     signal: AbortSignal.timeout(20000),
   });
   const text = await response.text();
-  if (!response.ok) throw new Error(`Alwaysdata API ${method} ${path} returned HTTP ${response.status}`);
+  if (!response.ok) {
+    const detail = method === 'POST' && path === '/database/' ? `: ${text.slice(0, 800)}` : '';
+    throw new Error(`Alwaysdata API ${method} ${path} returned HTTP ${response.status}${detail}`);
+  }
   if (!text) return null;
   try { return JSON.parse(text); } catch { throw new Error(`Alwaysdata API ${method} ${path} returned invalid JSON`); }
 }
@@ -82,7 +85,7 @@ async function provision() {
   let databaseResource = databases.find(item => item.name === database && String(item.type || '').toLowerCase() === 'postgresql');
   if (!databaseResource) {
     databaseResource = await request('/database/', { method: 'POST', body: {
-      name: database, type: 'postgresql', locale: 'C.UTF-8', annotation: 'KU Portal production — fresh PostgreSQL database',
+      name: database, type: 'POSTGRESQL', locale: 'C.UTF-8', annotation: 'KU Portal production — fresh PostgreSQL database',
     } });
     if (!databaseResource?.id) throw new Error('Alwaysdata did not return the created PostgreSQL database');
     process.stdout.write(`Created fresh PostgreSQL database ${database}.\n`);
@@ -91,7 +94,7 @@ async function provision() {
   const userPath = '/database/user/';
   const users = records(await request(userPath));
   const userResource = users.find(item => item.name === dbUser && String(item.type || '').toLowerCase() === 'postgresql');
-  const userBody = { name: dbUser, password, type: 'postgresql', require_ssl: true, permissions: { [database]: 'FULL' }, annotation: 'KU Portal production runtime' };
+  const userBody = { name: dbUser, password, type: 'POSTGRESQL', require_ssl: true, permissions: { [database]: 'FULL' }, annotation: 'KU Portal production runtime' };
   if (userResource?.id) {
     await request(`${userPath}${encodeURIComponent(userResource.id)}/`, { method: 'PATCH', body: userBody });
   } else {
