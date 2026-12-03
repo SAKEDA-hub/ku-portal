@@ -44,6 +44,15 @@ function records(value) {
   throw new Error('Alwaysdata API returned an unexpected resource list');
 }
 
+async function waitForResource(path, matches, label) {
+  for (let attempt = 0; attempt < 15; attempt++) {
+    const found = records(await request(path)).find(matches);
+    if (found) return found;
+    await new Promise(resolve => setTimeout(resolve, 1000));
+  }
+  throw new Error(`Alwaysdata did not list the ${label} after creation`);
+}
+
 function parseEnvironment(value) {
   const entries = new Map();
   const chunks = String(value || '').trim().split(/\s+(?=[A-Za-z_][A-Za-z0-9_]*=)/).filter(Boolean);
@@ -84,10 +93,10 @@ async function provision() {
   let databases = records(await request('/database/'));
   let databaseResource = databases.find(item => item.name === database && String(item.type || '').toLowerCase() === 'postgresql');
   if (!databaseResource) {
-    databaseResource = await request('/database/', { method: 'POST', body: {
+    await request('/database/', { method: 'POST', body: {
       name: database, type: 'POSTGRESQL', locale: 'C.UTF-8', annotation: 'KU Portal production — fresh PostgreSQL database',
     } });
-    if (!databaseResource?.id) throw new Error('Alwaysdata did not return the created PostgreSQL database');
+    databaseResource = await waitForResource('/database/', item => item.name === database && String(item.type || '').toLowerCase() === 'postgresql', 'PostgreSQL database');
     process.stdout.write(`Created fresh PostgreSQL database ${database}.\n`);
   } else process.stdout.write(`Using dedicated PostgreSQL database ${database}.\n`);
 
@@ -98,8 +107,8 @@ async function provision() {
   if (userResource?.id) {
     await request(`${userPath}${encodeURIComponent(userResource.id)}/`, { method: 'PATCH', body: userBody });
   } else {
-    const createdUser = await request(userPath, { method: 'POST', body: userBody });
-    if (!createdUser?.id) throw new Error('Alwaysdata did not return the created PostgreSQL user');
+    await request(userPath, { method: 'POST', body: userBody });
+    await waitForResource(userPath, item => item.name === dbUser && String(item.type || '').toLowerCase() === 'postgresql', 'PostgreSQL user');
   }
 
   writeRuntimeEnv(password);
