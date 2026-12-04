@@ -82,6 +82,11 @@ function writeCredentialFile(passwords, oldText, database) {
   fs.writeFileSync(pendingFile, lines.join('\n'), { mode:0o600, flag:'wx' });
   fs.chmodSync(pendingFile, 0o600);
 }
+function installCredentialFile() {
+  fs.copyFileSync(pendingFile, credentialFile);
+  fs.chmodSync(credentialFile, 0o600);
+  fs.rmSync(pendingFile, { force:true });
+}
 
 async function main() {
   fs.mkdirSync(dataDir, { recursive:true, mode:0o700 });
@@ -101,7 +106,7 @@ async function main() {
       const { rows: bootstrap } = await client.query('SELECT 1 FROM ku_meta.bootstrap_state WHERE seed_id=$1', ['ku-portal-production-v1']);
       if (!bootstrap.length) throw new Error('The fresh production bootstrap marker is missing; refusing to provision accounts');
       const { rows: marker } = await client.query('SELECT 1 FROM ku_meta.bootstrap_state WHERE seed_id=$1', [seedId]);
-      if (marker.length && fs.existsSync(pendingFile)) fs.renameSync(pendingFile, credentialFile);
+      if (marker.length && fs.existsSync(pendingFile)) installCredentialFile();
       if (marker.length) {
         const credentialText = fs.existsSync(credentialFile) ? fs.readFileSync(credentialFile, 'utf8') : '';
         const credentialLogins = new Set(credentialText.split(/\r?\n/).map(line => line.split(' | ')[0]));
@@ -221,7 +226,7 @@ async function main() {
       [seedId,JSON.stringify({database,students:5,teachers:5,synthetic:true,importedOldData:false})]);
       await client.query('COMMIT');
       committed = true;
-      fs.renameSync(pendingFile,credentialFile);
+      installCredentialFile();
       pendingWritten = false;
       const savedLogins = fs.readFileSync(credentialFile,'utf8').split(/\r?\n/).map(line => line.split(' | ')[0]);
       const credentialLogins = accounts.map(account => account.login);
