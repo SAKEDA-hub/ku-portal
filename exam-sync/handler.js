@@ -365,8 +365,8 @@ const canonicalGroup = value => {
       sendStatic(req, res, 'exam-sync/portal-refine.css', fs.readFileSync(path.join(__dirname, 'portal-refine.css')), { 'Content-Type': 'text/css; charset=utf-8' }); return true;
     }
     if (req.method === 'GET' && /^\/fonts\/montserrat-(?:cyrillic|cyrillic-ext|latin)-(?:400|500|600|700|800)-normal\.woff2$/.test(route)) {
-      const file = path.join(__dirname, route.slice(1));
-      sendStatic(req, res, 'exam-sync' + route, fs.readFileSync(file), { 'Content-Type': 'font/woff2', 'Cache-Control': 'public, max-age=31536000, immutable' }); return true;
+      const file = path.join(__dirname, '..', 'public', route.slice(1));
+      sendStatic(req, res, 'public' + route, fs.readFileSync(file), { 'Content-Type': 'font/woff2', 'Cache-Control': 'public, max-age=31536000, immutable' }); return true;
     }
     if (req.method === 'GET' && route.startsWith('/eb/')) {
       const name = route.slice(4);

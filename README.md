@@ -177,7 +177,6 @@ docker compose exec app cat /var/lib/ku-portal/data/initial-accounts.txt
 - Бесплатный тариф alwaysdata — только некоммерческое использование, один бесплатный аккаунт на человека.
 - AI-помощник с LM Studio по частному адресу (Tailscale/LAN) с хостинга недоступен — помощник отвечает выдержками с сайта ku.edu.kz. Для модели укажите публичный `https://` адрес туннеля в `LM_STUDIO_URL` (переменные окружения сайта в alwaysdata).
 - При открытии с самого alwaysdata `public/config.js` оставляет API на том же адресе. Если старый GitHub Pages адрес временно используется, он продолжает обращаться к серверу по `KU_BACKEND_URL`.
-- `render.yaml` оставлен для тех, кто хочет развернуть копию на Render (засыпает через 15 минут, база очищается при перезапуске).
 
 ## Настройки
 
@@ -231,11 +230,12 @@ server/
   polls.js           голосование (/api/polls*)
   cleanup.js         удаление пользователя со всеми следами, очистка демо-аккаунтов
   messages.js        API KU Message (/api/message/*) и файлы (/api/files)
+  conference.js      онлайн-конференции в KU Message (/api/conference/*, WebRTC signaling)
   clubs.js, dorm.js  клубы (/api/clubs*), общежитие (/api/dorm*)
   access.js, audit.js, security.js, store.js, http.js, totp.js — допуск, журнал, пароли и лимиты, запись базы, HTTP, 2FA
   demo.js            бета-аккаунты (только DEMO=1);  ai.js — AI-помощник для сайта университета
 public/              KU Portal (одностраничное приложение) — раздаётся Node.js-сервером на alwaysdata
-  index.html, style.css, features.css
+  index.html, style.css, features.css, fonts/ (единый комплект шрифтов Montserrat для всех разделов)
   app.js             каркас, главная, расписание, оценки, переходы в сервисы, роутер
   auth.js            вход, регистрация, 2FA-код, восстановление пароля
   cabinet.js         личный кабинет и настройки      teacher.js  занятия и оценки преподавателя
@@ -243,11 +243,12 @@ public/              KU Portal (одностраничное приложени�
   message-launch.js  переход в KU Message и значок непрочитанного      i18n.js  словарь RU/KK/EN
   config.js          same-origin режим и адрес API для старой копии GitHub Pages
 admin/               админ-панель (/admin/)          results/  учебная база результатов (/results/)
-ku-message/          KU Message (/ku-message/): index.html, core.js (вход, API, тема), views.js (экраны), settings.js, style.css
-exam-sync/           онлайн-экзамен (/exam-sync/), серверный доступ, проверка работ и интерфейс
-data/                локальный корпус справки и закрытые источники для импорта; runtime PostgreSQL хранится отдельно
-deploy/              alwaysdata-update.sh — автообновление сервера; backup-pull.sh — копия базы на компьютер
-docs/                откат изменений, скриншоты
+ku-message/          KU Message (/ku-message/): index.html, core.js, views.js, conference.js, settings.js, style.css
+exam-sync/           онлайн-экзамен (/exam-sync/), серверный доступ, прокторинг (proctor/), конструктор (eb/) и интерфейс
+scripts/             check.js (npm run check), доступ, миграции и bootstrap PostgreSQL
+data/                локальный корпус справки; runtime PostgreSQL и загрузки хранятся отдельно
+deploy/              backup-pull.sh — копия базы на компьютер
+docs/                документация по бэкенду, PostgreSQL, деплою, откату и скриншоты
 ```
 
 На основе проекта [stikech/ku-portal](https://github.com/stikech/ku-portal).

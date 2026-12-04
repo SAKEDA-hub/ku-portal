@@ -1,19 +1,19 @@
 /* Онлайн-экзамен: визуальный язык KU Portal */
-@font-face{font-family:Montserrat;src:url("fonts/montserrat-cyrillic-ext-400-normal.woff2") format("woff2");font-style:normal;font-weight:400;font-display:swap;unicode-range:U+0460-052F,U+1C80-1C8A,U+20B4,U+2DE0-2DFF,U+A640-A69F}
-@font-face{font-family:Montserrat;src:url("fonts/montserrat-cyrillic-ext-500-normal.woff2") format("woff2");font-style:normal;font-weight:500;font-display:swap;unicode-range:U+0460-052F,U+1C80-1C8A,U+20B4,U+2DE0-2DFF,U+A640-A69F}
-@font-face{font-family:Montserrat;src:url("fonts/montserrat-cyrillic-ext-600-normal.woff2") format("woff2");font-style:normal;font-weight:600;font-display:swap;unicode-range:U+0460-052F,U+1C80-1C8A,U+20B4,U+2DE0-2DFF,U+A640-A69F}
-@font-face{font-family:Montserrat;src:url("fonts/montserrat-cyrillic-ext-700-normal.woff2") format("woff2");font-style:normal;font-weight:700;font-display:swap;unicode-range:U+0460-052F,U+1C80-1C8A,U+20B4,U+2DE0-2DFF,U+A640-A69F}
-@font-face{font-family:Montserrat;src:url("fonts/montserrat-cyrillic-ext-800-normal.woff2") format("woff2");font-style:normal;font-weight:800;font-display:swap;unicode-range:U+0460-052F,U+1C80-1C8A,U+20B4,U+2DE0-2DFF,U+A640-A69F}
-@font-face{font-family:Montserrat;src:url("fonts/montserrat-cyrillic-400-normal.woff2") format("woff2");font-style:normal;font-weight:400;font-display:swap;unicode-range:U+0301,U+0400-045F,U+0490-0491,U+04B0-04B1,U+2116}
-@font-face{font-family:Montserrat;src:url("fonts/montserrat-cyrillic-500-normal.woff2") format("woff2");font-style:normal;font-weight:500;font-display:swap;unicode-range:U+0301,U+0400-045F,U+0490-0491,U+04B0-04B1,U+2116}
-@font-face{font-family:Montserrat;src:url("fonts/montserrat-cyrillic-600-normal.woff2") format("woff2");font-style:normal;font-weight:600;font-display:swap;unicode-range:U+0301,U+0400-045F,U+0490-0491,U+04B0-04B1,U+2116}
-@font-face{font-family:Montserrat;src:url("fonts/montserrat-cyrillic-700-normal.woff2") format("woff2");font-style:normal;font-weight:700;font-display:swap;unicode-range:U+0301,U+0400-045F,U+0490-0491,U+04B0-04B1,U+2116}
-@font-face{font-family:Montserrat;src:url("fonts/montserrat-cyrillic-800-normal.woff2") format("woff2");font-style:normal;font-weight:800;font-display:swap;unicode-range:U+0301,U+0400-045F,U+0490-0491,U+04B0-04B1,U+2116}
-@font-face{font-family:Montserrat;src:url("fonts/montserrat-latin-400-normal.woff2") format("woff2");font-style:normal;font-weight:400;font-display:swap}
-@font-face{font-family:Montserrat;src:url("fonts/montserrat-latin-500-normal.woff2") format("woff2");font-style:normal;font-weight:500;font-display:swap}
-@font-face{font-family:Montserrat;src:url("fonts/montserrat-latin-600-normal.woff2") format("woff2");font-style:normal;font-weight:600;font-display:swap}
-@font-face{font-family:Montserrat;src:url("fonts/montserrat-latin-700-normal.woff2") format("woff2");font-style:normal;font-weight:700;font-display:swap}
-@font-face{font-family:Montserrat;src:url("fonts/montserrat-latin-800-normal.woff2") format("woff2");font-style:normal;font-weight:800;font-display:swap}
+@font-face{font-family:Montserrat;src:url("../fonts/montserrat-cyrillic-ext-400-normal.woff2") format("woff2");font-style:normal;font-weight:400;font-display:swap;unicode-range:U+0460-052F,U+1C80-1C8A,U+20B4,U+2DE0-2DFF,U+A640-A69F}
+@font-face{font-family:Montserrat;src:url("../fonts/montserrat-cyrillic-ext-500-normal.woff2") format("woff2");font-style:normal;font-weight:500;font-display:swap;unicode-range:U+0460-052F,U+1C80-1C8A,U+20B4,U+2DE0-2DFF,U+A640-A69F}
+@font-face{font-family:Montserrat;src:url("../fonts/montserrat-cyrillic-ext-600-normal.woff2") format("woff2");font-style:normal;font-weight:600;font-display:swap;unicode-range:U+0460-052F,U+1C80-1C8A,U+20B4,U+2DE0-2DFF,U+A640-A69F}
+@font-face{font-family:Montserrat;src:url("../fonts/montserrat-cyrillic-ext-700-normal.woff2") format("woff2");font-style:normal;font-weight:700;font-display:swap;unicode-range:U+0460-052F,U+1C80-1C8A,U+20B4,U+2DE0-2DFF,U+A640-A69F}
+@font-face{font-family:Montserrat;src:url("../fonts/montserrat-cyrillic-ext-800-normal.woff2") format("woff2");font-style:normal;font-weight:800;font-display:swap;unicode-range:U+0460-052F,U+1C80-1C8A,U+20B4,U+2DE0-2DFF,U+A640-A69F}
+@font-face{font-family:Montserrat;src:url("../fonts/montserrat-cyrillic-400-normal.woff2") format("woff2");font-style:normal;font-weight:400;font-display:swap;unicode-range:U+0301,U+0400-045F,U+0490-0491,U+04B0-04B1,U+2116}
+@font-face{font-family:Montserrat;src:url("../fonts/montserrat-cyrillic-500-normal.woff2") format("woff2");font-style:normal;font-weight:500;font-display:swap;unicode-range:U+0301,U+0400-045F,U+0490-0491,U+04B0-04B1,U+2116}
+@font-face{font-family:Montserrat;src:url("../fonts/montserrat-cyrillic-600-normal.woff2") format("woff2");font-style:normal;font-weight:600;font-display:swap;unicode-range:U+0301,U+0400-045F,U+0490-0491,U+04B0-04B1,U+2116}
+@font-face{font-family:Montserrat;src:url("../fonts/montserrat-cyrillic-700-normal.woff2") format("woff2");font-style:normal;font-weight:700;font-display:swap;unicode-range:U+0301,U+0400-045F,U+0490-0491,U+04B0-04B1,U+2116}
+@font-face{font-family:Montserrat;src:url("../fonts/montserrat-cyrillic-800-normal.woff2") format("woff2");font-style:normal;font-weight:800;font-display:swap;unicode-range:U+0301,U+0400-045F,U+0490-0491,U+04B0-04B1,U+2116}
+@font-face{font-family:Montserrat;src:url("../fonts/montserrat-latin-400-normal.woff2") format("woff2");font-style:normal;font-weight:400;font-display:swap}
+@font-face{font-family:Montserrat;src:url("../fonts/montserrat-latin-500-normal.woff2") format("woff2");font-style:normal;font-weight:500;font-display:swap}
+@font-face{font-family:Montserrat;src:url("../fonts/montserrat-latin-600-normal.woff2") format("woff2");font-style:normal;font-weight:600;font-display:swap}
+@font-face{font-family:Montserrat;src:url("../fonts/montserrat-latin-700-normal.woff2") format("woff2");font-style:normal;font-weight:700;font-display:swap}
+@font-face{font-family:Montserrat;src:url("../fonts/montserrat-latin-800-normal.woff2") format("woff2");font-style:normal;font-weight:800;font-display:swap}
 
 :root,:root[data-theme="incampus-light"]{
   --bg:#f4f5f3;--s1:#fff;--s2:#f6f8f8;--s3:#eceff1;--line:#e3e7ea;--line2:#d3d9de;

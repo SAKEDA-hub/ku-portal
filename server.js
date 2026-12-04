@@ -830,8 +830,8 @@ async function purgeDemoAccounts() {
   process.exit(1);
 });
 
-/* Перезапуск после обновления кода: deploy/alwaysdata-update.sh обновляет файл .restart рядом с server.js.
-   Сервер сохраняет базу и завершается, хостинг (alwaysdata) запускает его заново уже с новым кодом.
+/* Перезапуск по сигнальному файлу: обновление mtime файла .restart рядом с server.js
+   сохраняет базу и завершает процесс, после чего хостинг (alwaysdata) запускает его заново.
    Пока файл не трогают, ничего не происходит. */
 const RESTART_FILE = path.join(ROOT, '.restart');
 fs.watchFile(RESTART_FILE, { interval: 5000 }, (cur, prev) => {

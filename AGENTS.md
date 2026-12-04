@@ -65,8 +65,8 @@
 
 ## Проверка после изменений
 
-1. `node --check` для `server.js`, `server/*.js`, `public/*.js`, `ku-message/*.js`, `exam-sync/handler.js` проходит, `npm test` зелёный, `node server.js` запускается без ошибок.
+1. `npm run check` (проверяет синтаксис всех JS/HTML-скриптов и наличие локальных ассетов) и `npm test` зелёные, `node server.js` запускается без ошибок.
 2. В выделенном режиме `DEMO=1` вход под `teacher@demo.kz` / `1234` и `student@demo.kz` / `1234`: «Экзамен» сразу показывает вход в онлайн-экзамен, кнопка открывает `/exam-sync/`, там есть кнопка «KU Portal», она возвращает в портал.
 3. Главная, расписание, оценки, рейтинг, профиль работают как раньше; сообщения, клубы, общежитие — под студентом и преподавателем.
-4. Деплой. Сервер — alwaysdata (`https://ku-portal.alwaysdata.net`, код в `~/ku-portal`): задача по расписанию (каждые 5 мин) запускает `deploy/alwaysdata-update.sh` — `git fetch` + `git merge --ff-only origin/main` и запись файла `.restart`; `server.js` раз в 5 с проверяет `.restart`, сохраняет базу и завершается, alwaysdata запускает его заново. Веб и SSH на alwaysdata — разные машины (общий диск), поэтому `pkill` не работает. Слушать `IP`/`PORT` из окружения. `data/*.json` не в git и не трогаются. Node.js на alwaysdata раздаёт `public/` и API с одного адреса. Workflow `.github/workflows/deploy.yml` проверяет тесты и поддерживает SSH-выкладку всего проекта. Для прежней копии интерфейса на Pages сохраняются относительные пути, `API_BASE` из `public/config.js` и `PAGES_ORIGINS` в `server.js`. Новые ссылки и `fetch` в `public/` писать так же.
-5. Откат — см. `docs/ROLLBACK.md` (ветки `backup/*`, `git revert -m 1 <merge>`, Render → Rollback).
+4. Деплой. Сервер — alwaysdata (`https://ku-portal.alwaysdata.net`), выкладка выполняется workflow `.github/workflows/deploy.yml` при push в `main`: `npm run check`, `npm test`, миграции PostgreSQL, заливка кода по SSH, `npm ci --omit=dev` и перезапуск сайта через Alwaysdata API. Слушать `IP`/`PORT` из окружения. Node.js на alwaysdata раздаёт `public/` и API с одного адреса. Для прежней копии интерфейса на Pages сохраняются относительные пути, `API_BASE` из `public/config.js` и `PAGES_ORIGINS` в `server.js`. Новые ссылки и `fetch` в `public/` писать так же.
+5. Откат — см. `docs/ROLLBACK.md` (ветки `backup/*`, `git revert -m 1 <merge>`).
