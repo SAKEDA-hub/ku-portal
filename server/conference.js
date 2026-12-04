@@ -77,6 +77,7 @@ function createConferences(ctx) {
       camOn: Boolean(p.camOn),
       screenOn: Boolean(p.screenOn),
       handRaised: Boolean(p.handRaised),
+      handRaisedAt: p.handRaised ? (p.handRaisedAt || 0) : 0,
       joinedAt: p.joinedAt
     };
   }
@@ -299,6 +300,7 @@ function createConferences(ctx) {
         camOn,
         screenOn: Boolean(existing && existing.screenOn && canUserShareScreen(r, u.id)),
         handRaised: Boolean(existing && existing.handRaised),
+        handRaisedAt: existing && existing.handRaised ? (existing.handRaisedAt || now) : 0,
         joinedAt: existing ? existing.joinedAt : now,
         lastSeen: now
       };
@@ -332,7 +334,15 @@ function createConferences(ctx) {
 
       if (typeof body.micOn === 'boolean') peer.micOn = body.micOn;
       if (typeof body.camOn === 'boolean') peer.camOn = body.camOn;
-      if (typeof body.handRaised === 'boolean') peer.handRaised = body.handRaised;
+      if (typeof body.handRaised === 'boolean') {
+        const wasRaised = Boolean(peer.handRaised);
+        peer.handRaised = body.handRaised;
+        if (body.handRaised) {
+          if (!wasRaised || !peer.handRaisedAt) peer.handRaisedAt = Date.now();
+        } else {
+          peer.handRaisedAt = 0;
+        }
+      }
       if (typeof body.screenOn === 'boolean') {
         if (body.screenOn && !canUserShareScreen(r, u.id)) {
           return bad(res, 403, 'Демонстрация экрана для студентов сейчас отключена преподавателем');
@@ -407,7 +417,18 @@ function createConferences(ctx) {
         const peer = r.peers.get(targetId);
         if (peer) {
           peer.handRaised = false;
+          peer.handRaisedAt = 0;
+          broadcast(r.id, 'force_lower_hand', { confId: r.id, by: u.fio }, c => c.userId === targetId);
           broadcast(r.id, 'peer_state', { confId: r.id, peer: peerPublic(peer) });
+        }
+      } else if (action === 'lower_all_hands') {
+        for (const peer of r.peers.values()) {
+          if (peer.handRaised) {
+            peer.handRaised = false;
+            peer.handRaisedAt = 0;
+            broadcast(r.id, 'force_lower_hand', { confId: r.id, by: u.fio }, c => c.userId === peer.userId);
+            broadcast(r.id, 'peer_state', { confId: r.id, peer: peerPublic(peer) });
+          }
         }
       } else {
         return bad(res, 400, 'Неизвестное действие');

@@ -866,3 +866,193 @@ test('teacher receives student camera, screen, and audio even when ontrack fires
   assert.equal(stScr?.getVideoTracks()[0]?.id, 'st-scr', 'teacher must receive student screen track after renegotiation');
   assert.equal(stAud?.getAudioTracks()[0]?.id, 'st-aud', 'teacher must receive student audio track after sendonly->sendrecv renegotiation');
 });
+
+test('Zoom-style raise-hand queue, lower_all_hands moderation, low-latency WebRTC hints, crisp screen share params, and conference customization work end-to-end', async (t) => {
+  const vm = require('node:vm');
+
+  // 1. Серверная часть: handRaisedAt + lower_all_hands + force_lower_hand
+  const app = installation(t, true);
+  await app.start();
+  const creds = demoCredentials(app);
+  const teacher = await loginPortal(app, 'teacher@demo.kz', creds['teacher@demo.kz']);
+  const student = await loginPortal(app, 'student@demo.kz', creds['student@demo.kz']);
+  const tList = await app.request('/api/message/list', { token: teacher.token });
+  const space = tList.value.spaces[0];
+
+  const created = await app.request('/api/message/conf/create', {
+    token: teacher.token,
+    body: { ch: space.id, mode: 'video', title: 'Zoom Features Test', allowStudentScreen: true }
+  });
+  const confId = created.value.room.id;
+  await app.request('/api/message/conf/join', { token: teacher.token, body: { confId, micOn: true, camOn: true } });
+  await app.request('/api/message/conf/join', { token: student.token, body: { confId, micOn: false, camOn: false } });
+
+  const raiseRes = await app.request('/api/message/conf/state', {
+    token: student.token,
+    body: { confId, handRaised: true }
+  });
+  assert.equal(raiseRes.status, 200);
+  assert.equal(raiseRes.value.self.handRaised, true);
+  assert.ok(raiseRes.value.self.handRaisedAt > 0, 'handRaisedAt timestamp must be recorded');
+
+  const lowerAll = await app.request('/api/message/conf/moderate', {
+    token: teacher.token,
+    body: { confId, action: 'lower_all_hands' }
+  });
+  assert.equal(lowerAll.status, 200);
+  const stuPeer = lowerAll.value.room.participants.find(p => p.userId === student.user.id);
+  assert.equal(stuPeer.handRaised, false);
+  assert.equal(stuPeer.handRaisedAt, 0);
+
+  // 2. Клиентская часть: Zoom-баннер поднятой руки, low-latency hints, crisp screen params, кастомизация
+  const elements = new Map();
+  const makeEl = (tag = 'div', id = '') => {
+    const el = {
+      tagName: String(tag).toUpperCase(),
+      _id: id,
+      get id() { return this._id; },
+      set id(v) { this._id = String(v || ''); if (this._id) elements.set(this._id, el); },
+      _html: '',
+      get innerHTML() { return this._html; },
+      set innerHTML(val) {
+        this._html = String(val || '');
+        for (const m of this._html.matchAll(/\bid="([^"]+)"/g)) {
+          if (!elements.has(m[1])) makeEl('div', m[1]);
+        }
+      },
+      className: '', textContent: '', value: '', hidden: false, disabled: false,
+      muted: false, autoplay: false, playsInline: false, paused: false, srcObject: null,
+      children: [], dataset: {},
+      style: { _vars: {}, setProperty(k, v) { this._vars[k] = v; } },
+      classList: { _set: new Set(), add(...cs) { cs.forEach(c => this._set.add(c)); }, remove(...cs) { cs.forEach(c => this._set.delete(c)); }, toggle(c, on) { if (on === undefined ? !this._set.has(c) : on) this._set.add(c); else this._set.delete(c); }, contains(c) { return this._set.has(c); } },
+      setAttribute() {}, remove() {}, focus() {}, play: async () => {},
+      appendChild(ch) { if (ch) { this.children.push(ch); ch.parentNode = this; if (ch.id) elements.set(ch.id, ch); } return ch; },
+      insertBefore(ch, ref) {
+        if (!ch) return ch;
+        const cur = this.children.indexOf(ch);
+        if (cur >= 0) this.children.splice(cur, 1);
+        const rIdx = ref ? this.children.indexOf(ref) : -1;
+        if (rIdx >= 0) this.children.splice(rIdx, 0, ch);
+        else this.children.push(ch);
+        return ch;
+      },
+      addEventListener() {},
+      querySelector(sel) {
+        if (sel.startsWith('#')) return elements.get(sel.slice(1)) || null;
+        if (sel.startsWith('[data-cf-tile=')) return this.children.find(c => sel.includes(c.dataset?.cfTile || '__none__')) || null;
+        if (sel === '.cf-tile-vid') return this._vid || (this._vid = makeEl('video'));
+        if (sel === '.cf-tile-ava') return this._ava || (this._ava = makeEl('div'));
+        if (sel === '.cf-pin-btn') return this._pinBtn || (this._pinBtn = makeEl('button'));
+        if (sel === '.cf-hand-pill') return this._handPill || (this._handPill = makeEl('span'));
+        if (sel === '.cf-hand-num') return this._handNum || (this._handNum = makeEl('b'));
+        return null;
+      },
+      querySelectorAll() { return []; }
+    };
+    if (id) elements.set(id, el);
+    return el;
+  };
+
+  let lastScreenParams = null;
+  const fakeScreenSender = {
+    track: { id: 'scr-1', kind: 'video', readyState: 'live' },
+    getParameters: () => ({ encodings: [{}] }),
+    setParameters: async (p) => { lastScreenParams = p; }
+  };
+  const fakeReceiver = { playoutDelayHint: 0.5, jitterBufferTarget: 250 };
+
+  const ls = { _m: {}, getItem(k) { return this._m[k] || null; }, setItem(k, v) { this._m[k] = String(v); }, removeItem(k) { delete this._m[k]; } };
+  const bodyEl = makeEl('body', 'body');
+  makeEl('div', 'main'); makeEl('div', 'app'); makeEl('div', 'list'); makeEl('div', 'km');
+  const sandbox = {
+    console, setTimeout, clearTimeout, setInterval: () => 0, clearInterval: () => {},
+    AbortController, TextDecoder, URL, URLSearchParams,
+    CSS: { escape: (s) => String(s) },
+    fetch: async () => ({ ok: true, json: async () => ({ ok: true }) }),
+    localStorage: ls,
+    sessionStorage: { _m: {}, getItem(k) { return this._m[k] || null; }, setItem(k, v) { this._m[k] = String(v); } },
+    navigator: { mediaDevices: null },
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    location: { origin: 'http://127.0.0.1:3000', hostname: '127.0.0.1', pathname: '/ku-message/', href: 'http://127.0.0.1:3000/ku-message/', hash: '#/conf/c1' },
+    history: { replaceState() {} },
+    document: {
+      title: '', visibilityState: 'visible', activeElement: null,
+      documentElement: { dataset: {}, lang: 'ru' },
+      body: bodyEl,
+      createElement: (tag) => makeEl(tag),
+      getElementById: (id) => elements.get(id) || null,
+      querySelector: () => null, querySelectorAll: () => [],
+      addEventListener() {}, removeEventListener() {}
+    },
+    addEventListener() {}, removeEventListener() {}
+  };
+  sandbox.window = sandbox; sandbox.self = sandbox;
+  vm.createContext(sandbox);
+  const root = path.join(__dirname, '..');
+  for (const rel of ['public/i18n.js', 'ku-message/core.js']) {
+    vm.runInContext(fs.readFileSync(path.join(root, rel), 'utf8'), sandbox, { filename: rel });
+  }
+  const confCode = fs.readFileSync(path.join(root, 'ku-message/conference.js'), 'utf8')
+    .replace('window.KUConf = {', 'window.__cfZoom = { C, mountActiveShell, patchActiveRoom, updatePref, applyScreenSenderParams, applyLowLatencyReceiver };\n  window.KUConf = {');
+  vm.runInContext(confCode, sandbox, { filename: 'ku-message/conference.js' });
+
+  vm.runInContext(`
+    M.token = 'tok';
+    M.user = { id: 'tch_1', fio: 'Преподаватель', role: 'teacher' };
+    window.__cfZoom.C.joined = true;
+    window.__cfZoom.C.activeId = 'c1';
+    window.__cfZoom.C.viewedId = 'c1';
+    window.__cfZoom.C.room = {
+      id: 'c1', title: 'Zoom Лекция', subjectTitle: 'Предмет', teacherId: 'tch_1',
+      mode: 'video', status: 'live', createdAt: Date.now() - 5000, participantCount: 3,
+      participants: [
+        { userId: 'tch_1', fio: 'Преподаватель', role: 'teacher', micOn: true, camOn: true, screenOn: false, handRaised: false, joinedAt: 1 },
+        { userId: 'std_2', fio: 'Второй Студент', role: 'student', group: 'ИСУ-26-2', micOn: false, camOn: false, screenOn: false, handRaised: true, handRaisedAt: 200, joinedAt: 2 },
+        { userId: 'std_1', fio: 'Первый Студент', role: 'student', group: 'ИСУ-26-1', micOn: false, camOn: false, screenOn: false, handRaised: true, handRaisedAt: 100, joinedAt: 3 }
+      ]
+    };
+    window.__cfZoom.mountActiveShell();
+    window.__cfZoom.patchActiveRoom();
+  `, sandbox);
+
+  // Проверяем Zoom-баннер поднятой руки: первым в очереди должен быть std_1 (handRaisedAt: 100)
+  const handBanner = elements.get('cfHandBanner');
+  assert.equal(handBanner.hidden, false);
+  assert.match(handBanner.innerHTML, /#1 Первый Студент \(ИСУ-26-1\)/);
+  assert.match(handBanner.innerHTML, /cfHbFocusBtn/);
+  assert.match(handBanner.innerHTML, /cfHbLowerBtn/);
+  assert.match(handBanner.innerHTML, /cfHbLowerAllBtn/);
+
+  // Проверяем, что плитки поднятых рук выведены первыми в сетке и имеют класс hand-raised
+  const grid = elements.get('cfGrid');
+  assert.equal(grid.children[0].dataset.cfTile, 'std_1');
+  assert.equal(grid.children[0].classList.contains('hand-raised'), true);
+  assert.equal(grid.children[1].dataset.cfTile, 'std_2');
+
+  // Проверяем низкую задержку приёмника (playoutDelayHint=0, jitterBufferTarget=0)
+  sandbox.__rx = { receiver: fakeReceiver };
+  sandbox.__tx = fakeScreenSender;
+  vm.runInContext(`
+    window.__cfZoom.applyLowLatencyReceiver(window.__rx);
+    window.__cfZoom.applyScreenSenderParams(window.__tx);
+  `, sandbox);
+  assert.equal(fakeReceiver.playoutDelayHint, 0);
+  assert.equal(fakeReceiver.jitterBufferTarget, 0);
+  assert.equal(lastScreenParams.degradationPreference, 'maintain-resolution', 'screen share must never drop resolution');
+  assert.equal(lastScreenParams.encodings[0].scaleResolutionDownBy, 1.0);
+  assert.ok(lastScreenParams.encodings[0].maxBitrate >= 4_500_000, 'high screen preset should allocate >= 4.5 Mbps');
+
+  // Проверяем кастомизацию: тема, акцент, размер плиток, макс. качество демки и сохранение в localStorage
+  vm.runInContext(`
+    window.__cfZoom.updatePref({ theme: 'midnight', accent: '#8b5cf6', tileSize: 'large', screenQuality: 'max', viewMode: 'speaker' }, { reapplyMedia: true });
+    window.__cfZoom.applyScreenSenderParams(window.__tx);
+  `, sandbox);
+  const shell = elements.get('cfShell');
+  assert.equal(shell.dataset.cfTheme, 'midnight');
+  assert.equal(shell.dataset.cfTileSize, 'large');
+  assert.equal(shell.style._vars['--cf-accent'], '#8b5cf6');
+  assert.equal(lastScreenParams.encodings[0].maxBitrate, 6_500_000);
+  assert.equal(JSON.parse(ls.getItem('ku_conf_prefs_v1')).theme, 'midnight');
+  // В режиме Speaker View сцена автоматически активируется
+  assert.equal(elements.get('cfStage').hidden, false);
+});

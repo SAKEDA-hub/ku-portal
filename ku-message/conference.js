@@ -15,8 +15,58 @@
     video: { label: 'Видеоконференция', short: 'Видео', icon: 'video', desc: 'Видео и аудио; студенты сами решают, включать камеру или нет.' }
   };
   const REACTION_LIST = ['👍', '👏', '❤️', '🔥', '❓'];
+  const PREFS_KEY = 'ku_conf_prefs_v1';
+  const THEME_PRESETS = [
+    { id: 'zoom', label: 'Zoom Dark' },
+    { id: 'midnight', label: 'Midnight' },
+    { id: 'amoled', label: 'AMOLED' },
+    { id: 'light', label: 'Светлая' }
+  ];
+  const ACCENT_PRESETS = [
+    { id: '#2d8cff', label: 'Zoom Blue' },
+    { id: '#10b981', label: 'Emerald' },
+    { id: '#8b5cf6', label: 'Violet' },
+    { id: '#f59e0b', label: 'Amber' },
+    { id: '#f43f5e', label: 'Rose' }
+  ];
+  const SCREEN_QUALITY_PRESETS = {
+    max: { label: 'Максимум (до 4K, 60 fps, чёткий текст)', maxWidth: 3840, maxHeight: 2160, idealWidth: 2560, idealHeight: 1440, idealFps: 30, maxFps: 60, bitrate: 6_500_000 },
+    high: { label: 'Высокое (1080p, 30 fps — рекомендуется)', maxWidth: 1920, maxHeight: 1080, idealWidth: 1920, idealHeight: 1080, idealFps: 30, maxFps: 30, bitrate: 4_500_000 },
+    balanced: { label: 'Эконом (720p, 24 fps)', maxWidth: 1280, maxHeight: 720, idealWidth: 1280, idealHeight: 720, idealFps: 24, maxFps: 24, bitrate: 2_200_000 }
+  };
+  const DEFAULT_PREFS = {
+    theme: 'zoom',          // 'zoom' | 'midnight' | 'amoled' | 'light'
+    accent: '#2d8cff',
+    viewMode: 'gallery',    // 'gallery' | 'speaker'
+    tileSize: 'normal',     // 'compact' | 'normal' | 'large'
+    tileRadius: 'rounded',  // 'rounded' | 'sharp'
+    mirrorSelf: true,
+    hideNoVideo: false,
+    alwaysShowNames: true,
+    screenQuality: 'high',  // 'max' | 'high' | 'balanced'
+    screenHint: 'detail',   // 'detail' | 'motion'
+    lowLatency: true,
+    noiseSuppression: true,
+    echoCancellation: true,
+    handSound: true
+  };
+
+  function loadPrefs() {
+    try {
+      const raw = localStorage.getItem(PREFS_KEY);
+      if (!raw) return Object.assign({}, DEFAULT_PREFS);
+      const p = JSON.parse(raw);
+      return Object.assign({}, DEFAULT_PREFS, p && typeof p === 'object' ? p : {});
+    } catch {
+      return Object.assign({}, DEFAULT_PREFS);
+    }
+  }
+  function savePrefs() {
+    try { localStorage.setItem(PREFS_KEY, JSON.stringify(C.prefs)); } catch {}
+  }
 
   const C = {
+    prefs: loadPrefs(),
     list: { active: [], history: [] },
     viewedId: null,
     activeId: null,
@@ -30,6 +80,7 @@
     camOn: false,
     screenOn: false,
     handRaised: false,
+    lastSpeakerId: '',
     audioStream: null,
     camStream: null,
     screenStream: null,
@@ -59,6 +110,124 @@
     unreadChat: 0,
     shellMounted: false
   };
+
+  function applyConfPrefs() {
+    const shell = document.getElementById('cfShell');
+    if (!shell) return;
+    const pr = C.prefs || DEFAULT_PREFS;
+    shell.dataset.cfTheme = pr.theme || 'zoom';
+    shell.dataset.cfTileSize = pr.tileSize || 'normal';
+    shell.dataset.cfRadius = pr.tileRadius || 'rounded';
+    shell.dataset.cfNames = pr.alwaysShowNames ? 'always' : 'hover';
+    if (shell.style && typeof shell.style.setProperty === 'function') {
+      shell.style.setProperty('--cf-accent', pr.accent || '#2d8cff');
+    } else if (shell.style) {
+      shell.style['--cf-accent'] = pr.accent || '#2d8cff';
+    }
+  }
+
+  function updatePref(patch, opts) {
+    C.prefs = Object.assign({}, C.prefs, patch);
+    savePrefs();
+    applyConfPrefs();
+    if (opts && opts.reapplyMedia) {
+      // Мгновенно обновляем параметры всех активных WebRTC-отправителей и приёмников без переподключения
+      for (const entry of C.peers.values()) {
+        if (entry.screenSender) applyScreenSenderParams(entry.screenSender);
+        if (entry.camSender) applyCamSenderParams(entry.camSender);
+        if (entry.audioSender) applyAudioSenderParams(entry.audioSender);
+        if (entry.pc && typeof entry.pc.getTransceivers === 'function') {
+          for (const tx of entry.pc.getTransceivers()) applyLowLatencyReceiver(tx);
+        }
+      }
+      const scrTr = liveTrack(C.screenStream, 'video');
+      if (scrTr && 'contentHint' in scrTr) {
+        try { scrTr.contentHint = C.prefs.screenHint || 'detail'; } catch {}
+      }
+    }
+    if (C.joined && C.room) patchActiveRoom();
+  }
+
+  function playHandChime() {
+    if (!C.prefs.handSound) return;
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      const ctx = new AC();
+      const now = ctx.currentTime;
+      const playTone = (freq, start, dur) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(freq, start);
+        gain.gain.setValueAtTime(0.0001, start);
+        gain.gain.exponentialRampToValueAtTime(0.08, start + 0.02);
+        gain.gain.exponentialRampToValueAtTime(0.0001, start + dur);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(start);
+        osc.stop(start + dur + 0.02);
+      };
+      playTone(659.25, now, 0.14);
+      playTone(880, now + 0.12, 0.22);
+      setTimeout(() => { try { ctx.close(); } catch {} }, 600);
+    } catch {}
+  }
+
+  function applyLowLatencyReceiver(tx) {
+    const receiver = tx && tx.receiver;
+    if (!receiver) return;
+    const target = C.prefs.lowLatency ? 0 : null;
+    try {
+      if ('playoutDelayHint' in receiver) receiver.playoutDelayHint = target === 0 ? 0 : undefined;
+    } catch {}
+    try {
+      if ('jitterBufferTarget' in receiver) receiver.jitterBufferTarget = target;
+    } catch {}
+  }
+
+  function applyAudioSenderParams(sender) {
+    if (!sender || typeof sender.getParameters !== 'function') return;
+    try {
+      const params = sender.getParameters();
+      if (!params.encodings || !params.encodings.length) params.encodings = [{}];
+      params.encodings[0].priority = 'high';
+      params.encodings[0].networkPriority = 'high';
+      params.encodings[0].maxBitrate = 96_000;
+      sender.setParameters(params).catch(() => {});
+    } catch {}
+  }
+
+  function applyCamSenderParams(sender) {
+    if (!sender || typeof sender.getParameters !== 'function') return;
+    try {
+      const params = sender.getParameters();
+      if (!params.encodings || !params.encodings.length) params.encodings = [{}];
+      params.encodings[0].maxBitrate = 2_000_000;
+      params.encodings[0].maxFramerate = 30;
+      params.encodings[0].priority = 'medium';
+      params.encodings[0].networkPriority = 'medium';
+      params.degradationPreference = 'balanced';
+      sender.setParameters(params).catch(() => {});
+    } catch {}
+  }
+
+  function applyScreenSenderParams(sender) {
+    if (!sender || typeof sender.getParameters !== 'function') return;
+    const preset = SCREEN_QUALITY_PRESETS[C.prefs.screenQuality] || SCREEN_QUALITY_PRESETS.high;
+    try {
+      const params = sender.getParameters();
+      if (!params.encodings || !params.encodings.length) params.encodings = [{}];
+      // НЕ снижаем разрешение при демонстрации экрана (чёткий текст/код без мыла!)
+      params.encodings[0].scaleResolutionDownBy = 1.0;
+      params.encodings[0].maxBitrate = preset.bitrate;
+      params.encodings[0].maxFramerate = preset.maxFps;
+      params.encodings[0].priority = 'high';
+      params.encodings[0].networkPriority = 'high';
+      params.degradationPreference = 'maintain-resolution';
+      sender.setParameters(params).catch(() => {});
+    } catch {}
+  }
 
   function ensureAudioBin() {
     let bin = document.getElementById('cfAudioBin');
@@ -131,11 +300,15 @@
     if (!forceDeviceId && liveTrack(C.audioStream, 'audio')) return true;
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return false;
     const devId = forceDeviceId !== undefined ? forceDeviceId : C.selectedMicId;
+    const audioBase = {
+      echoCancellation: Boolean(C.prefs.echoCancellation),
+      noiseSuppression: Boolean(C.prefs.noiseSuppression),
+      autoGainControl: true,
+      ...(C.prefs.lowLatency ? { latency: 0.01 } : {})
+    };
     const attempts = [
-      devId
-        ? { audio: { deviceId: { exact: devId }, echoCancellation: true, noiseSuppression: true, autoGainControl: true }, video: false }
-        : { audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }, video: false },
-      devId ? { audio: { deviceId: { ideal: devId } }, video: false } : { audio: true, video: false },
+      { audio: devId ? Object.assign({ deviceId: { exact: devId } }, audioBase) : audioBase, video: false },
+      devId ? { audio: { deviceId: { ideal: devId }, echoCancellation: audioBase.echoCancellation, noiseSuppression: audioBase.noiseSuppression }, video: false } : { audio: true, video: false },
       { audio: true, video: false }
     ];
     for (const c of attempts) {
@@ -162,8 +335,8 @@
     const devId = forceDeviceId !== undefined ? forceDeviceId : C.selectedCamId;
     const baseVid = devId ? { deviceId: { exact: devId } } : {};
     const attempts = [
-      { video: Object.assign({ width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 24, max: 30 } }, baseVid), audio: false },
-      { video: Object.assign({ width: { ideal: 640 }, height: { ideal: 360 }, frameRate: { ideal: 20 } }, devId ? { deviceId: { ideal: devId } } : {}), audio: false },
+      { video: Object.assign({ width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30, max: 30 } }, baseVid), audio: false },
+      { video: Object.assign({ width: { ideal: 640 }, height: { ideal: 360 }, frameRate: { ideal: 24 } }, devId ? { deviceId: { ideal: devId } } : {}), audio: false },
       { video: true, audio: false }
     ];
     for (const c of attempts) {
@@ -194,17 +367,34 @@
 
   async function acquireScreen() {
     if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) return null;
+    const preset = SCREEN_QUALITY_PRESETS[C.prefs.screenQuality] || SCREEN_QUALITY_PRESETS.high;
     const attempts = [
-      { video: { frameRate: { ideal: 20, max: 30 }, width: { max: 1920 }, height: { max: 1080 } }, audio: false },
-      { video: { frameRate: { ideal: 15 } }, audio: false },
-      { video: true }
+      {
+        video: {
+          width: { ideal: preset.idealWidth, max: preset.maxWidth },
+          height: { ideal: preset.idealHeight, max: preset.maxHeight },
+          frameRate: { ideal: preset.idealFps, max: preset.maxFps },
+          cursor: 'always',
+          resizeMode: 'none'
+        },
+        audio: false
+      },
+      {
+        video: {
+          width: { ideal: preset.idealWidth },
+          height: { ideal: preset.idealHeight },
+          frameRate: { ideal: preset.idealFps }
+        },
+        audio: false
+      },
+      { video: true, audio: false }
     ];
     for (const c of attempts) {
       try {
         const s = await navigator.mediaDevices.getDisplayMedia(c);
         const tr = liveTrack(s, 'video');
         if (!tr) { stopStream(s); continue; }
-        try { if ('contentHint' in tr) tr.contentHint = 'detail'; } catch {}
+        try { if ('contentHint' in tr) tr.contentHint = C.prefs.screenHint || 'detail'; } catch {}
         return s;
       } catch (e) {
         if (e && (e.name === 'NotAllowedError' || e.name === 'AbortError' || e.name === 'PermissionDeniedError')) return null;
@@ -826,13 +1016,32 @@
       return;
     }
     if (ev === 'peer_state' && d.peer) {
+      const prev = (C.room.participants || []).find(p => p.userId === d.peer.userId);
+      const justRaisedHand = Boolean(d.peer.handRaised && (!prev || !prev.handRaised) && d.peer.userId !== M.user.id);
       upsertParticipant(d.peer);
+      if (justRaisedHand) {
+        playHandChime();
+        if (isHost()) {
+          const grp = d.peer.group ? ` (${d.peer.group})` : '';
+          toast(`✋ ${d.peer.fio}${grp} — ${t('поднял(а) руку')}`);
+        }
+      }
       if (d.peer.userId !== M.user.id) {
         const entry = ensurePeer(d.peer.userId);
         if (entry) routePeerRemoteTracks(d.peer.userId, entry);
       }
       patchActiveRoom();
       updateMiniBar();
+      return;
+    }
+    if (ev === 'force_lower_hand') {
+      if (C.handRaised) {
+        C.handRaised = false;
+        const me = (C.room.participants || []).find(p => p.userId === M.user.id);
+        if (me) { me.handRaised = false; me.handRaisedAt = 0; }
+        toast(t('Преподаватель опустил вашу руку'));
+        patchActiveRoom();
+      }
       return;
     }
     if (ev === 'conf_update') {
@@ -979,6 +1188,7 @@
         entry.audioSender = pc.addTrack(wantAudio, C.audioStream);
         structureChanged = true;
       }
+      applyAudioSenderParams(entry.audioSender);
     } else if (entry.audioSender) {
       if (entry.audioSender.track) entry.audioSender.replaceTrack(null).catch(() => {});
     }
@@ -994,13 +1204,14 @@
         entry.camSender = pc.addTrack(wantCam, C.camStream);
         structureChanged = true;
       }
+      applyCamSenderParams(entry.camSender);
     } else if (entry.camSender) {
       try { pc.removeTrack(entry.camSender); } catch {}
       entry.camSender = null;
       structureChanged = true;
     }
 
-    // Демонстрация экрана (НЕЗАВИСИМЫЙ sender — работает параллельно с камерой!)
+    // Демонстрация экрана (НЕЗАВИСИМЫЙ sender — без потери разрешения и с высоким битрейтом!)
     if (wantScreen) {
       if (entry.screenSender) {
         if (entry.screenSender.track !== wantScreen) {
@@ -1010,14 +1221,8 @@
       } else {
         entry.screenSender = pc.addTrack(wantScreen, C.screenStream);
         structureChanged = true;
-        // Поднимаем битрейт для чёткого текста и слайдов
-        try {
-          const params = entry.screenSender.getParameters();
-          if (!params.encodings || !params.encodings.length) params.encodings = [{}];
-          params.encodings[0].maxBitrate = 1_800_000;
-          entry.screenSender.setParameters(params).catch(() => {});
-        } catch {}
       }
+      applyScreenSenderParams(entry.screenSender);
     } else if (entry.screenSender) {
       try { pc.removeTrack(entry.screenSender); } catch {}
       entry.screenSender = null;
@@ -1058,7 +1263,9 @@
     // currentDirection старого transceiver'а ещё равен 'sendonly' — отсекать его нельзя!
     if (pc && typeof pc.getTransceivers === 'function') {
       for (const tx of pc.getTransceivers()) {
-        if (!tx || tx.mid == null) continue;
+        if (!tx) continue;
+        applyLowLatencyReceiver(tx);
+        if (tx.mid == null) continue;
         const mid = String(tx.mid);
         if (isStable && (tx.currentDirection === 'inactive' || tx.currentDirection === 'sendonly')) {
           inactiveMids.add(mid);
@@ -1156,7 +1363,12 @@
     if (typeof RTCPeerConnection !== 'function') return null;
 
     const polite = String(M.user.id) < String(peerId);
-    const pc = new RTCPeerConnection({ iceServers: (C.room && C.room.iceServers) || [] });
+    const pc = new RTCPeerConnection({
+      iceServers: (C.room && C.room.iceServers) || [],
+      bundlePolicy: 'max-bundle',
+      rtcpMuxPolicy: 'require',
+      iceCandidatePoolSize: 4
+    });
     const entry = {
       pc,
       polite,
@@ -1205,6 +1417,7 @@
     };
 
     pc.ontrack = (e) => {
+      if (e.transceiver) applyLowLatencyReceiver(e.transceiver);
       const tr = e.track;
       const mid = e.transceiver && e.transceiver.mid != null ? String(e.transceiver.mid) : '';
       const streamId = (e.streams && e.streams[0] && e.streams[0].id) || '';
@@ -1508,6 +1721,8 @@
       else if (action === 'revoke_screen') toast(t('Доступ к экрану отозван'));
       else if (action === 'mute_all') toast(t('Микрофоны всех студентов выключены'));
       else if (action === 'mute_user') toast(t('Микрофон участника выключен'));
+      else if (action === 'lower_hand') toast(t('Рука участника опущена'));
+      else if (action === 'lower_all_hands') toast(t('Все поднятые руки опущены'));
       patchActiveRoom();
     } catch (e) {
       toast(e.message, true);
@@ -1557,14 +1772,24 @@
           let sum = 0;
           for (let i = 0; i < a.data.length; i++) sum += a.data[i];
           const nowTalking = (sum / a.data.length) > 15;
-          if (nowTalking && !C.speaking.has(uid)) { C.speaking.add(uid); changed = true; }
-          else if (!nowTalking && C.speaking.has(uid)) { C.speaking.delete(uid); changed = true; }
+          if (nowTalking && !C.speaking.has(uid)) {
+            C.speaking.add(uid);
+            if (uid !== M.user.id) C.lastSpeakerId = uid;
+            changed = true;
+          } else if (!nowTalking && C.speaking.has(uid)) {
+            C.speaking.delete(uid);
+            changed = true;
+          }
         } catch {}
       }
       if (changed) {
         document.querySelectorAll('[data-cf-tile]').forEach(el => {
           el.classList.toggle('speaking', C.speaking.has(el.dataset.cfTile));
         });
+        if (C.prefs.viewMode === 'speaker' && !C.pinnedId && !(C.room && C.room.participants.some(p => p.screenOn))) {
+          patchStageAndGrid();
+          syncMediaElements();
+        }
       }
     }, 220);
 
@@ -1579,16 +1804,30 @@
     if (C.clockTimer) { clearInterval(C.clockTimer); C.clockTimer = null; }
   }
 
-  /* ============================== Бесшовная отрисовка активного эфира (Teams + Telegram) ============================== */
+  /* ============================== Очередь поднятых рук (как в Zoom) ============================== */
+  function raisedHandsQueue() {
+    const list = (C.room && C.room.participants) ? C.room.participants : [];
+    return list
+      .filter(p => p.handRaised)
+      .slice()
+      .sort((a, b) => (a.handRaisedAt || a.joinedAt || 0) - (b.handRaisedAt || b.joinedAt || 0));
+  }
+
+  /* ============================== Бесшовная отрисовка активного эфира (Zoom-style) ============================== */
   function sortedParticipants() {
     const list = (C.room && C.room.participants) ? C.room.participants.slice() : [];
     const hostId = C.room ? C.room.teacherId : '';
     const meId = M && M.user ? M.user.id : '';
     return list.sort((a, b) => {
       if (a.screenOn !== b.screenOn) return a.screenOn ? -1 : 1;
+      // Поднятые руки всегда выходят в самое начало (в точном порядке очереди, как в Zoom!)
+      if (a.handRaised !== b.handRaised) return a.handRaised ? -1 : 1;
+      if (a.handRaised && b.handRaised) {
+        const diff = (a.handRaisedAt || a.joinedAt || 0) - (b.handRaisedAt || b.joinedAt || 0);
+        if (diff !== 0) return diff;
+      }
       if (a.userId === hostId) return -1;
       if (b.userId === hostId) return 1;
-      if (a.handRaised !== b.handRaised) return a.handRaised ? -1 : 1;
       if (a.userId === meId) return -1;
       if (b.userId === meId) return 1;
       return a.joinedAt - b.joinedAt;
@@ -1604,6 +1843,7 @@
       <header class="cf-topbar" id="cfTopbar"></header>
       <div class="cf-workspace" id="cfWorkspace">
         <div class="cf-stage-area" id="cfStageArea">
+          <div class="cf-hand-banner" id="cfHandBanner" hidden></div>
           <div class="cf-react-layer" id="cfReactLayer" aria-hidden="true"></div>
           <section class="cf-stage" id="cfStage" hidden>
             <div class="cf-stage-bar">
@@ -1629,6 +1869,7 @@
 
     C.shellMounted = true;
     applyExpandedState();
+    applyConfPrefs();
 
     const fsBtn = document.getElementById('cfStageFsBtn');
     if (fsBtn) {
@@ -1649,7 +1890,7 @@
     }
     const unpinBtn = document.getElementById('cfStageUnpinBtn');
     if (unpinBtn) {
-      unpinBtn.onclick = () => { C.pinnedId = ''; patchStageAndGrid(); };
+      unpinBtn.onclick = () => { C.pinnedId = ''; patchStageAndGrid(); syncMediaElements(); };
     }
   }
 
@@ -1689,98 +1930,134 @@
   function patchHeaderAndDock() {
     const r = C.room;
     if (!r) return;
+    applyConfPrefs();
     const mm = modeMeta(r.mode);
     const host = isHost();
     const allowScr = canShareScreen();
     const people = r.participants || [];
     const handsCount = people.filter(p => p.handRaised).length;
+    const isSpeaker = C.prefs.viewMode === 'speaker';
+    const qPreset = SCREEN_QUALITY_PRESETS[C.prefs.screenQuality] || SCREEN_QUALITY_PRESETS.high;
 
+    // Верхняя панель в стиле Zoom: слева статус/защита + название, справа переключатель «Вид» и полный экран
     const topbar = document.getElementById('cfTopbar');
     if (topbar) {
       topbar.innerHTML = `
         <div class="cf-tb-l">
           <a class="cf-glass-ib only-m" href="#/" title="${t('Назад')}">${svg('back')}</a>
-          <span class="cf-live-dot-wrap"><i class="cf-dot"></i></span>
+          <span class="cf-live-dot-wrap" title="${t('Прямой эфир с минимальной задержкой')}"><i class="cf-dot"></i></span>
           <div class="cf-tb-title">
             <b>${esc(r.title)}</b>
-            <small>${esc(tv(r.subjectTitle))} · ${esc(t(mm.short))} · <span id="cfClock">${fmtDur(Date.now() - r.createdAt)}</span></small>
+            <small>${esc(tv(r.subjectTitle))} · ${esc(t(mm.short))} · <span id="cfClock">${fmtDur(Date.now() - r.createdAt)}</span>${C.prefs.lowLatency ? ` · <span class="cf-ll-tag">⚡ ${t('Без задержки')}</span>` : ''}</small>
           </div>
         </div>
         <div class="cf-tb-r">
-          <button type="button" class="cf-tb-btn ${C.drawer === 'people' ? 'on' : ''}" id="cfBtnPeople" title="${t('Участники')}">
-            ${svg('users')}<span>${people.length}</span>${handsCount ? `<em class="cf-tb-hand">✋${handsCount}</em>` : ''}
-          </button>
-          <button type="button" class="cf-tb-btn ${C.drawer === 'chat' ? 'on' : ''}" id="cfBtnChat" title="${t('Чат эфира')}">
-            ${svg('chat')}<span>${t('Чат')}</span>${C.unreadChat ? `<em class="cf-tb-badge">${C.unreadChat}</em>` : ''}
-          </button>
-          <button type="button" class="cf-tb-btn ${C.drawer === 'devices' ? 'on' : ''}" id="cfBtnDevices" title="${t('Устройства (микрофон / камера)')}">
-            ${svg('sliders')}
+          ${handsCount ? `
+            <button type="button" class="cf-tb-btn cf-tb-hand-alert" id="cfBtnHandsTop" title="${t('Поднятые руки')}">
+              <span>✋ ${handsCount}</span>
+            </button>
+          ` : ''}
+          <button type="button" class="cf-tb-btn ${isSpeaker ? 'on' : ''}" id="cfBtnViewMode" title="${t('Переключить вид: Галерея / Докладчик')}">
+            ${svg('grid')}<span>${t(isSpeaker ? 'Докладчик' : 'Галерея')}</span>
           </button>
           <button type="button" class="cf-tb-btn ${C.expanded ? 'on' : ''}" id="cfBtnExpand" title="${t(C.expanded ? 'Выйти из полноэкранного режима (F)' : 'Развернуть конференцию на весь экран (F)')}">
             ${svg(C.expanded ? 'minimize' : 'expand')}<span>${t(C.expanded ? 'Обычный вид' : 'На весь экран')}</span>
           </button>
         </div>
       `;
-      topbar.querySelector('#cfBtnPeople').onclick = () => { C.drawer = C.drawer === 'people' ? '' : 'people'; patchHeaderAndDock(); patchDrawer(); };
-      topbar.querySelector('#cfBtnChat').onclick = () => { C.drawer = C.drawer === 'chat' ? '' : 'chat'; if (C.drawer === 'chat') C.unreadChat = 0; patchHeaderAndDock(); patchDrawer(); };
-      topbar.querySelector('#cfBtnDevices').onclick = async () => { C.drawer = C.drawer === 'devices' ? '' : 'devices'; await refreshDevices(); patchHeaderAndDock(); patchDrawer(); };
+      const topHands = topbar.querySelector('#cfBtnHandsTop');
+      if (topHands) topHands.onclick = () => { C.drawer = 'people'; patchHeaderAndDock(); patchDrawer(); };
+      topbar.querySelector('#cfBtnViewMode').onclick = () => {
+        updatePref({ viewMode: C.prefs.viewMode === 'speaker' ? 'gallery' : 'speaker' });
+      };
       topbar.querySelector('#cfBtnExpand').onclick = () => toggleFullConference();
     }
 
+    // Нижняя панель управления в стиле Zoom (3 зоны: слева Звук+Видео, в центре Участники/Чат/Зелёная Демка/Реакции/Рука/Права/Настройки, справа красная кнопка Выход/Завершить)
     const dock = document.getElementById('cfDock');
     if (dock) {
       dock.innerHTML = `
-        <button type="button" class="cf-d-btn ${C.micOn ? 'on' : 'muted'}" id="cfMicBtn" title="${t(C.micOn ? 'Выключить микрофон (M)' : 'Включить микрофон (M)')}">
-          <span class="cf-d-ic">${svg(C.micOn ? 'mic' : 'micOff')}</span>
-          <span class="cf-d-lbl">${t(C.micOn ? 'Микрофон' : 'Выкл')}</span>
-        </button>
-
-        <button type="button" class="cf-d-btn ${C.camOn ? 'on' : ''}" id="cfCamBtn" title="${t(C.camOn ? 'Выключить камеру (V)' : 'Включить камеру — необязательно (V)')}">
-          <span class="cf-d-ic">${svg(C.camOn ? 'video' : 'videoOff')}</span>
-          <span class="cf-d-lbl">${t(C.camOn ? 'Камера' : 'Без видео')}</span>
-        </button>
-
-        <button type="button" class="cf-d-btn ${C.screenOn ? 'sharing' : ''} ${!allowScr ? 'locked' : ''}" id="cfScreenBtn" title="${t(C.screenOn ? 'Остановить демонстрацию экрана' : allowScr ? 'Показать экран (работает вместе с камерой)' : 'Преподаватель может выдать право на экран')}">
-          <span class="cf-d-ic">${svg(C.screenOn ? 'screenOff' : 'screen')}</span>
-          <span class="cf-d-lbl">${t(C.screenOn ? 'Стоп экран' : 'Экран')}</span>
-        </button>
-
-        <button type="button" class="cf-d-btn ${C.handRaised ? 'hand' : ''}" id="cfHandBtn" title="${t(C.handRaised ? 'Опустить руку (H)' : 'Поднять руку (H)')}">
-          <span class="cf-d-ic">${svg('hand')}</span>
-          <span class="cf-d-lbl">${t('Рука')}</span>
-        </button>
-
-        <button type="button" class="cf-d-btn ${C.popover === 'react' ? 'on' : ''}" id="cfReactBtn" title="${t('Реакции')}">
-          <span class="cf-d-ic">${svg('smile')}</span>
-          <span class="cf-d-lbl">${t('Реакция')}</span>
-        </button>
-
-        ${host ? `
-          <button type="button" class="cf-d-btn ${C.popover === 'host' || r.allowStudentScreen ? 'on' : ''}" id="cfHostScreenPerm" title="${t('Управление конференцией и правами экрана')}">
-            <span class="cf-d-ic">${svg('shield')}</span>
-            <span class="cf-d-lbl">${t('Права')}</span>
+        <div class="cf-dock-group cf-dock-left">
+          <button type="button" class="cf-d-btn ${C.micOn ? 'on' : 'muted'}" id="cfMicBtn" title="${t(C.micOn ? 'Выключить микрофон (M)' : 'Включить микрофон (M)')}">
+            <span class="cf-d-ic">${svg(C.micOn ? 'mic' : 'micOff')}</span>
+            <span class="cf-d-lbl">${t(C.micOn ? 'Выкл. звук' : 'Вкл. звук')}</span>
           </button>
-        ` : ''}
 
-        <span class="cf-d-sep"></span>
-
-        <button type="button" class="cf-d-btn leave" id="cfLeaveBtn" title="${t('Выйти из конференции')}">
-          <span class="cf-d-ic">${svg('phoneOff')}</span>
-          <span class="cf-d-lbl">${t('Выйти')}</span>
-        </button>
-
-        ${host ? `
-          <button type="button" class="cf-d-btn end-all" id="cfEndAllBtn" title="${t('Завершить конференцию для всех')}">
-            <span class="cf-d-ic">${svg('x')}</span>
-            <span class="cf-d-lbl">${t('Завершить')}</span>
+          <button type="button" class="cf-d-btn ${C.camOn ? 'on' : 'off-cam'}" id="cfCamBtn" title="${t(C.camOn ? 'Выключить камеру (V)' : 'Включить камеру — необязательно (V)')}">
+            <span class="cf-d-ic">${svg(C.camOn ? 'video' : 'videoOff')}</span>
+            <span class="cf-d-lbl">${t(C.camOn ? 'Остановить' : 'Видео')}</span>
           </button>
-        ` : ''}
+        </div>
+
+        <div class="cf-dock-group cf-dock-center">
+          <button type="button" class="cf-d-btn ${C.drawer === 'people' ? 'active-tab' : ''}" id="cfBtnPeople" title="${t('Участники')}">
+            <span class="cf-d-ic">
+              ${svg('users')}
+              <em class="cf-d-cnt">${people.length}</em>
+              ${handsCount ? `<em class="cf-d-hand-dot" title="${t('Поднятые руки')}">✋${handsCount}</em>` : ''}
+            </span>
+            <span class="cf-d-lbl">${t('Участники')}</span>
+          </button>
+
+          <button type="button" class="cf-d-btn ${C.drawer === 'chat' ? 'active-tab' : ''}" id="cfBtnChat" title="${t('Чат эфира')}">
+            <span class="cf-d-ic">
+              ${svg('chat')}
+              ${C.unreadChat ? `<em class="cf-d-badge">${C.unreadChat}</em>` : ''}
+            </span>
+            <span class="cf-d-lbl">${t('Чат')}</span>
+          </button>
+
+          <button type="button" class="cf-d-btn cf-d-share ${C.screenOn ? 'sharing' : ''} ${!allowScr ? 'locked' : ''}" id="cfScreenBtn" title="${t(C.screenOn ? 'Остановить демонстрацию экрана' : allowScr ? 'Демонстрация экрана без потери качества' : 'Преподаватель может выдать право на экран')} (${esc(qPreset.maxWidth === 3840 ? '4K' : qPreset.maxWidth === 1920 ? '1080p' : '720p')})">
+            <span class="cf-d-ic">${svg(C.screenOn ? 'screenOff' : 'screen')}</span>
+            <span class="cf-d-lbl">${t(C.screenOn ? 'Стоп экран' : 'Демонстрация')}</span>
+          </button>
+
+          <button type="button" class="cf-d-btn ${C.popover === 'react' ? 'active-tab' : ''}" id="cfReactBtn" title="${t('Реакции')}">
+            <span class="cf-d-ic">${svg('smile')}</span>
+            <span class="cf-d-lbl">${t('Реакции')}</span>
+          </button>
+
+          <button type="button" class="cf-d-btn ${C.handRaised ? 'hand' : ''}" id="cfHandBtn" title="${t(C.handRaised ? 'Опустить руку (H)' : 'Поднять руку (H)')}">
+            <span class="cf-d-ic">${svg('hand')}</span>
+            <span class="cf-d-lbl">${t(C.handRaised ? 'Опустить' : 'Поднять руку')}</span>
+          </button>
+
+          ${host ? `
+            <button type="button" class="cf-d-btn ${C.popover === 'host' || r.allowStudentScreen ? 'active-tab' : ''}" id="cfHostScreenPerm" title="${t('Управление конференцией и правами экрана')}">
+              <span class="cf-d-ic">${svg('shield')}</span>
+              <span class="cf-d-lbl">${t('Безопасность')}</span>
+            </button>
+          ` : ''}
+
+          <button type="button" class="cf-d-btn ${C.drawer === 'devices' ? 'active-tab' : ''}" id="cfBtnDevices" title="${t('Настройки и оформление конференции')}">
+            <span class="cf-d-ic">${svg('sliders')}</span>
+            <span class="cf-d-lbl">${t('Настройки')}</span>
+          </button>
+        </div>
+
+        <div class="cf-dock-group cf-dock-right">
+          ${host ? `
+            <button type="button" class="cf-zoom-end" id="cfEndAllBtn" title="${t('Завершить конференцию для всех')}">
+              ${t('Завершить')}
+            </button>
+            <button type="button" class="cf-zoom-leave-sub" id="cfLeaveBtn" title="${t('Выйти из конференции')}">
+              ${svg('phoneOff')}
+            </button>
+          ` : `
+            <button type="button" class="cf-zoom-end" id="cfLeaveBtn" title="${t('Выйти из конференции')}">
+              ${t('Выйти')}
+            </button>
+          `}
+        </div>
       `;
       dock.querySelector('#cfMicBtn').onclick = () => setMic(!C.micOn, false);
       dock.querySelector('#cfCamBtn').onclick = () => toggleCamera();
+      dock.querySelector('#cfBtnPeople').onclick = () => { C.drawer = C.drawer === 'people' ? '' : 'people'; patchHeaderAndDock(); patchDrawer(); };
+      dock.querySelector('#cfBtnChat').onclick = () => { C.drawer = C.drawer === 'chat' ? '' : 'chat'; if (C.drawer === 'chat') C.unreadChat = 0; patchHeaderAndDock(); patchDrawer(); };
       dock.querySelector('#cfScreenBtn').onclick = () => toggleScreenShare();
       dock.querySelector('#cfHandBtn').onclick = () => toggleHand();
       dock.querySelector('#cfReactBtn').onclick = () => { C.popover = C.popover === 'react' ? '' : 'react'; patchHeaderAndDock(); };
+      dock.querySelector('#cfBtnDevices').onclick = async () => { C.drawer = C.drawer === 'devices' ? '' : 'devices'; await refreshDevices(); patchHeaderAndDock(); patchDrawer(); };
       dock.querySelector('#cfLeaveBtn').onclick = () => leaveConference(false);
       const endBtn = dock.querySelector('#cfEndAllBtn');
       if (endBtn) endBtn.onclick = () => endConferenceForAll();
@@ -1803,11 +2080,14 @@
             <span><b>${t('Экран для студентов')}</b><small>${t('Разрешить всем студентам показывать экран')}</small></span>
           </label>
           <button type="button" class="cf-pop-act" id="cfPopMuteAll">${svg('micOff')}<span>${t('Выключить микрофоны всем')}</span></button>
+          ${handsCount ? `<button type="button" class="cf-pop-act" id="cfPopLowerAll">${svg('hand')}<span>${t('Опустить все руки')} (${handsCount})</span></button>` : ''}
           <button type="button" class="cf-pop-act" id="cfPopPeople">${svg('users')}<span>${t('Выдать экран конкретному студенту…')}</span></button>
           <button type="button" class="cf-pop-act danger" id="cfPopEndAll">${svg('phoneOff')}<span>${t('Завершить конференцию для всех')}</span></button>
         </div>`;
         pop.querySelector('#cfPopAllowScr').onchange = (e) => moderate('allow_student_screen', { on: e.target.checked });
         pop.querySelector('#cfPopMuteAll').onclick = () => { C.popover = ''; patchHeaderAndDock(); moderate('mute_all'); };
+        const lowAll = pop.querySelector('#cfPopLowerAll');
+        if (lowAll) lowAll.onclick = () => { C.popover = ''; patchHeaderAndDock(); moderate('lower_all_hands'); };
         pop.querySelector('#cfPopPeople').onclick = () => { C.popover = ''; C.drawer = 'people'; patchHeaderAndDock(); patchDrawer(); };
         pop.querySelector('#cfPopEndAll').onclick = () => { C.popover = ''; patchHeaderAndDock(); endConferenceForAll(); };
       } else {
@@ -1824,12 +2104,67 @@
     if (!r || !area || !stage || !grid) return;
 
     const myId = M.user.id;
-    const people = sortedParticipants();
-    const sharer = people.find(p => p.screenOn) || null;
-    const pinnedPeer = C.pinnedId ? people.find(p => p.userId === C.pinnedId) : null;
+    const host = isHost();
+    const allPeople = sortedParticipants();
+    const handQueue = raisedHandsQueue();
+    const handRank = new Map(handQueue.map((p, i) => [p.userId, i + 1]));
 
-    // Определяем, что на главной сцене: демонстрация экрана (приоритет!) или закреплённый участник
-    const hasStage = Boolean(sharer || pinnedPeer);
+    // Фильтр «Скрывать без видео» из настроек (всегда оставляем себя, преподавателя, говорящих, с поднятой рукой и с экраном)
+    const people = C.prefs.hideNoVideo && allPeople.length > 1
+      ? allPeople.filter(p => p.camOn || p.screenOn || p.handRaised || p.userId === myId || p.userId === r.teacherId || C.speaking.has(p.userId))
+      : allPeople;
+
+    // Плавающий баннер поднятых рук (как в Zoom) — преподаватель мгновенно видит, кто и из какой группы поднял руку!
+    const handBanner = document.getElementById('cfHandBanner');
+    if (handBanner) {
+      if (handQueue.length) {
+        const first = handQueue[0];
+        const grp = first.group ? ` (${first.group})` : '';
+        const extra = handQueue.length > 1 ? ` +${handQueue.length - 1}` : '';
+        handBanner.hidden = false;
+        handBanner.innerHTML = `
+          <span class="cf-hb-ic">✋</span>
+          <div class="cf-hb-txt">
+            <b>#${1} ${esc(first.fio)}${esc(grp)}</b>
+            <span>${t('поднял(а) руку')}${extra ? ` · <em class="cf-hb-more">${t('Ещё в очереди')}: ${handQueue.length - 1}</em>` : ''}</span>
+          </div>
+          <div class="cf-hb-acts">
+            <button type="button" class="cf-hb-btn pri" id="cfHbFocusBtn">${t('Показать')}</button>
+            ${host ? `<button type="button" class="cf-hb-btn" id="cfHbLowerBtn">${t('Опустить')}</button>` : ''}
+            ${host && handQueue.length > 1 ? `<button type="button" class="cf-hb-btn" id="cfHbLowerAllBtn">${t('Опустить все')}</button>` : ''}
+            ${handQueue.length > 1 ? `<button type="button" class="cf-hb-btn" id="cfHbListBtn">${t('Очередь')} (${handQueue.length})</button>` : ''}
+          </div>
+        `;
+        const foc = handBanner.querySelector('#cfHbFocusBtn');
+        if (foc) foc.onclick = () => { C.pinnedId = first.userId; patchStageAndGrid(); syncMediaElements(); };
+        const low = handBanner.querySelector('#cfHbLowerBtn');
+        if (low) low.onclick = () => moderate('lower_hand', { targetId: first.userId });
+        const lowAll = handBanner.querySelector('#cfHbLowerAllBtn');
+        if (lowAll) lowAll.onclick = () => moderate('lower_all_hands');
+        const listBtn = handBanner.querySelector('#cfHbListBtn');
+        if (listBtn) listBtn.onclick = () => { C.drawer = 'people'; patchHeaderAndDock(); patchDrawer(); };
+      } else {
+        handBanner.hidden = true;
+        handBanner.innerHTML = '';
+      }
+    }
+
+    const sharer = allPeople.find(p => p.screenOn) || null;
+    const pinnedPeer = C.pinnedId ? allPeople.find(p => p.userId === C.pinnedId) : null;
+    // В режиме «Докладчик» (как в Zoom Speaker View) на сцене автоматически активный говорящий / поднявший руку / преподаватель
+    let speakerPeer = null;
+    if (!sharer && !pinnedPeer && C.prefs.viewMode === 'speaker' && allPeople.length > 1) {
+      const activeSpeakingId = [...C.speaking].find(uid => uid !== myId) || C.lastSpeakerId;
+      speakerPeer = allPeople.find(p => p.userId === activeSpeakingId)
+        || handQueue[0]
+        || allPeople.find(p => p.userId === r.teacherId)
+        || allPeople.find(p => p.userId !== myId)
+        || allPeople[0];
+    }
+
+    // Определяем, что на главной сцене: демонстрация экрана (приоритет!) -> закреплённый -> докладчик (Speaker View)
+    const stagePeer = pinnedPeer || speakerPeer;
+    const hasStage = Boolean(sharer || stagePeer);
     area.classList.toggle('with-stage', hasStage);
     stage.hidden = !hasStage;
 
@@ -1840,7 +2175,8 @@
 
     if (hasStage) {
       if (sharer) {
-        if (badge) badge.innerHTML = `${svg('screen')} <b>${esc(sharer.fio)}</b> · ${t('Демонстрация экрана')}`;
+        const qTag = sharer.userId === myId ? ` · ${C.prefs.screenQuality === 'max' ? '4K' : C.prefs.screenQuality === 'balanced' ? '720p' : '1080p'}` : '';
+        if (badge) badge.innerHTML = `${svg('screen')} <b>${esc(sharer.fio)}</b> · ${t('Демонстрация экрана')}${qTag}`;
         if (unpinBtn) unpinBtn.hidden = true;
         if (stageVid) {
           stageVid.muted = true;
@@ -1851,17 +2187,19 @@
         if (stagePh) {
           stagePh.innerHTML = `<span class="ava xl" style="--h:${hue(sharer.userId)}">${initials(sharer.fio)}</span><b>${esc(sharer.fio)}</b><small>${t('Подключение демонстрации экрана…')}</small>`;
         }
-      } else if (pinnedPeer) {
-        if (badge) badge.innerHTML = `${svg('pin')} <b>${esc(pinnedPeer.fio)}</b>`;
-        if (unpinBtn) unpinBtn.hidden = false;
+      } else if (stagePeer) {
+        const rank = handRank.get(stagePeer.userId);
+        const handTag = rank ? ` · ✋ #${rank}` : '';
+        if (badge) badge.innerHTML = `${svg(pinnedPeer ? 'pin' : 'mic')} <b>${esc(stagePeer.fio)}</b>${stagePeer.group ? ` (${esc(stagePeer.group)})` : ''}${handTag}`;
+        if (unpinBtn) unpinBtn.hidden = !pinnedPeer;
         if (stageVid) {
           stageVid.muted = true;
-          stageVid.classList.toggle('mirror', pinnedPeer.userId === myId);
+          stageVid.classList.toggle('mirror', stagePeer.userId === myId && Boolean(C.prefs.mirrorSelf));
           stageVid.style.objectFit = C.stageFit;
-          stageVid.dataset.stageTarget = 'cam:' + pinnedPeer.userId;
+          stageVid.dataset.stageTarget = 'cam:' + stagePeer.userId;
         }
         if (stagePh) {
-          stagePh.innerHTML = `<span class="ava xxl" style="--h:${hue(pinnedPeer.userId)}">${initials(pinnedPeer.fio)}</span><b>${esc(pinnedPeer.fio)}</b><small>${t(pinnedPeer.camOn ? 'Подключение камеры…' : 'Камера выключена')}</small>`;
+          stagePh.innerHTML = `<span class="ava xxl" style="--h:${hue(stagePeer.userId)}">${initials(stagePeer.fio)}</span><b>${esc(stagePeer.fio)}${handTag}</b><small>${t(stagePeer.camOn ? 'Подключение камеры…' : 'Камера выключена')}</small>`;
         }
       }
     } else if (stageVid) {
@@ -1871,7 +2209,7 @@
       if (stagePh) stagePh.hidden = true;
     }
 
-    // Обновляем классы сетки под количество участников (как в Teams / Telegram)
+    // Обновляем классы сетки под количество участников (как в Zoom Gallery / Filmstrip)
     grid.className = 'cf-grid' +
       (hasStage ? ' filmstrip' : '') +
       (!hasStage && people.length === 1 ? ' n1' : !hasStage && people.length === 2 ? ' n2' : !hasStage && people.length <= 4 ? ' n4' : '');
@@ -1886,20 +2224,21 @@
       const isMe = p.userId === myId;
       const isTeacher = p.userId === r.teacherId;
       const isPinned = C.pinnedId === p.userId;
+      const rank = handRank.get(p.userId) || 0;
       let tile = grid.querySelector(`[data-cf-tile="${CSS.escape(p.userId)}"]`);
       if (!tile) {
         tile = document.createElement('div');
         tile.className = 'cf-tile';
         tile.dataset.cfTile = p.userId;
         tile.innerHTML = `
-          <video class="cf-tile-vid ${isMe ? 'mirror' : ''}" data-cf-vid="${esc(p.userId)}" autoplay playsinline muted hidden></video>
+          <video class="cf-tile-vid ${isMe && C.prefs.mirrorSelf ? 'mirror' : ''}" data-cf-vid="${esc(p.userId)}" autoplay playsinline muted hidden></video>
           <div class="cf-tile-ava">
             <div class="cf-ava-ring"><span class="ava xl" style="--h:${hue(p.userId)}">${initials(p.fio)}</span></div>
           </div>
           <div class="cf-tile-top">
+            <span class="cf-hand-pill" title="${t('Поднятая рука')}" hidden>✋ <b class="cf-hand-num"></b></span>
             <span class="cf-scr-pill" hidden>${svg('screen')} ${t('Экран')}</span>
             <span class="grow"></span>
-            <span class="cf-hand-pill" title="${t('Поднятая рука')}" hidden>${svg('hand')}</span>
             <button type="button" class="cf-pin-btn" title="${t('Закрепить на экране')}">${svg('pin')}</button>
           </div>
           <div class="cf-tile-foot">
@@ -1916,12 +2255,19 @@
         grid.appendChild(tile);
       }
 
+      const vidEl = tile.querySelector('.cf-tile-vid');
+      if (vidEl && isMe) vidEl.classList.toggle('mirror', Boolean(C.prefs.mirrorSelf));
       tile.classList.toggle('speaking', C.speaking.has(p.userId));
       tile.classList.toggle('pinned', isPinned);
+      tile.classList.toggle('hand-raised', Boolean(p.handRaised));
       const scrPill = tile.querySelector('.cf-scr-pill');
       if (scrPill) scrPill.hidden = !p.screenOn;
       const handPill = tile.querySelector('.cf-hand-pill');
-      if (handPill) handPill.hidden = !p.handRaised;
+      if (handPill) {
+        handPill.hidden = !p.handRaised;
+        const numEl = handPill.querySelector('.cf-hand-num');
+        if (numEl) numEl.textContent = rank ? `#${rank}` : '';
+      }
       const pinBtn = tile.querySelector('.cf-pin-btn');
       if (pinBtn) pinBtn.classList.toggle('on', isPinned);
       const micIc = tile.querySelector('.cf-mic-ic');
@@ -1953,6 +2299,8 @@
     const allowedSet = new Set(r.screenAllowedIds || []);
 
     if (C.drawer === 'people') {
+      const handQueue = raisedHandsQueue();
+      const handRank = new Map(handQueue.map((p, i) => [p.userId, i + 1]));
       hostEl.innerHTML = `
         <aside class="cf-drawer">
           <div class="cf-drawer-h">
@@ -1965,19 +2313,42 @@
                 <input type="checkbox" id="cfToggleAllScreen" ${r.allowStudentScreen ? 'checked' : ''}>
                 <span>${t('Разрешить экран всем студентам')}</span>
               </label>
-              <button type="button" class="btn sm wide" id="cfMuteAllBtn">${svg('micOff')}<span>${t('Выключить микрофоны всем')}</span></button>
+              <div class="cf-mod-btns">
+                <button type="button" class="btn sm wide" id="cfMuteAllBtn">${svg('micOff')}<span>${t('Выкл. звук всем')}</span></button>
+                ${handQueue.length ? `<button type="button" class="btn sm wide" id="cfLowerAllHandsBtn">✋ <span>${t('Опустить все руки')} (${handQueue.length})</span></button>` : ''}
+              </div>
             </div>
           ` : ''}
           <div class="cf-drawer-b">
+            ${handQueue.length ? `
+              <div class="cf-hands-box">
+                <div class="cf-hands-box-h">✋ ${t('Подняли руку')} (${handQueue.length})</div>
+                ${handQueue.map((p, idx) => `
+                  <div class="cf-p-row cf-p-hand-row">
+                    <span class="cf-hand-rank">#${idx + 1}</span>
+                    <span class="ava sm" style="--h:${hue(p.userId)}">${initials(p.fio)}</span>
+                    <div class="cf-p-info">
+                      <b>${esc(p.fio)}</b>
+                      <small>${esc(p.group || t('Студент'))}</small>
+                    </div>
+                    <div class="cf-p-acts">
+                      <button type="button" class="ib sm" data-cf-pin="${esc(p.userId)}" title="${t('Закрепить на экране')}">${svg('pin')}</button>
+                      ${host ? `<button type="button" class="ib sm" data-cf-hand="${esc(p.userId)}" title="${t('Опустить руку')}">${svg('check')}</button>` : ''}
+                    </div>
+                  </div>
+                `).join('')}
+              </div>
+            ` : ''}
             ${people.map(p => {
               const isT = p.userId === r.teacherId;
               const hasScr = isT || r.allowStudentScreen || allowedSet.has(p.userId);
+              const rank = handRank.get(p.userId);
               return `
-                <div class="cf-p-row">
+                <div class="cf-p-row ${rank ? 'is-hand' : ''}">
                   <span class="ava sm" style="--h:${hue(p.userId)}">${initials(p.fio)}</span>
                   <div class="cf-p-info">
-                    <b>${esc(p.fio)}</b>
-                    <small>${isT ? t('Преподаватель') : esc(p.group || t('Студент'))}${p.handRaised ? ' · ✋ ' + t('Рука') : ''}${p.screenOn ? ' · ' + t('Экран') : ''}</small>
+                    <b>${esc(p.fio)}${rank ? ` <span class="cf-p-hand-tag">✋ #${rank}</span>` : ''}</b>
+                    <small>${isT ? t('Преподаватель') : esc(p.group || t('Студент'))}${p.screenOn ? ' · ' + t('Экран') : ''}</small>
                   </div>
                   <span class="cf-p-st ${p.micOn ? 'on' : ''}">${svg(p.micOn ? 'mic' : 'micOff')}</span>
                   ${host && !isT ? `
@@ -1997,6 +2368,9 @@
       if (togAll) togAll.onchange = () => moderate('allow_student_screen', { on: togAll.checked });
       const muteAll = hostEl.querySelector('#cfMuteAllBtn');
       if (muteAll) muteAll.onclick = () => moderate('mute_all');
+      const lowAllBtn = hostEl.querySelector('#cfLowerAllHandsBtn');
+      if (lowAllBtn) lowAllBtn.onclick = () => moderate('lower_all_hands');
+      hostEl.querySelectorAll('[data-cf-pin]').forEach(b => { b.onclick = () => { C.pinnedId = b.dataset.cfPin; patchStageAndGrid(); syncMediaElements(); }; });
       hostEl.querySelectorAll('[data-cf-mute]').forEach(b => { b.onclick = () => moderate('mute_user', { targetId: b.dataset.cfMute }); });
       hostEl.querySelectorAll('[data-cf-scr]').forEach(b => { b.onclick = () => moderate(b.dataset.has === '1' ? 'revoke_screen' : 'grant_screen', { targetId: b.dataset.cfScr }); });
       hostEl.querySelectorAll('[data-cf-hand]').forEach(b => { b.onclick = () => moderate('lower_hand', { targetId: b.dataset.cfHand }); });
@@ -2042,26 +2416,87 @@
         }
       };
     } else if (C.drawer === 'devices') {
+      const pr = C.prefs;
       hostEl.innerHTML = `
         <aside class="cf-drawer">
           <div class="cf-drawer-h">
-            <b>${t('Устройства и клавиши')}</b>
+            <b>${t('Настройки и оформление')}</b>
             <button type="button" class="ib sm" id="cfCloseDrawer" aria-label="${t('Закрыть')}">${svg('x')}</button>
           </div>
           <div class="cf-drawer-b cf-dev-pane">
-            <label class="lbl" for="cfDevMic">${t('Микрофон')}</label>
-            <select class="inp" id="cfDevMic">
-              ${C.devices.mics.length
-                ? C.devices.mics.map((d, i) => `<option value="${esc(d.deviceId)}" ${d.deviceId === C.selectedMicId ? 'selected' : ''}>${esc(d.label || (t('Микрофон') + ' ' + (i + 1)))}</option>`).join('')
-                : `<option value="">${t('Устройства не найдены')}</option>`}
-            </select>
+            <div class="cf-set-sec">
+              <div class="cf-set-h">${t('Оформление конференции')}</div>
+              <div class="cf-theme-grid">
+                ${THEME_PRESETS.map(th => `
+                  <button type="button" class="cf-theme-card ${pr.theme === th.id ? 'on' : ''}" data-cf-theme="${th.id}">
+                    <span class="cf-theme-prev cf-tp-${th.id}"></span>
+                    <span>${esc(t(th.label))}</span>
+                  </button>
+                `).join('')}
+              </div>
 
-            <label class="lbl" for="cfDevCam">${t('Камера')}</label>
-            <select class="inp" id="cfDevCam">
-              ${C.devices.cams.length
-                ? C.devices.cams.map((d, i) => `<option value="${esc(d.deviceId)}" ${d.deviceId === C.selectedCamId ? 'selected' : ''}>${esc(d.label || (t('Камера') + ' ' + (i + 1)))}</option>`).join('')
-                : `<option value="">${t('Камеры не найдены')}</option>`}
-            </select>
+              <label class="lbl">${t('Акцентный цвет')}</label>
+              <div class="cf-accent-row">
+                ${ACCENT_PRESETS.map(ac => `
+                  <button type="button" class="cf-acc-dot ${pr.accent === ac.id ? 'on' : ''}" data-cf-accent="${ac.id}" style="background:${ac.id}" title="${esc(ac.label)}"></button>
+                `).join('')}
+              </div>
+
+              <label class="lbl">${t('Раскладка и плитки')}</label>
+              <div class="cf-seg-row">
+                <button type="button" class="cf-seg ${pr.viewMode === 'gallery' ? 'on' : ''}" data-cf-view="gallery">${t('Галерея')}</button>
+                <button type="button" class="cf-seg ${pr.viewMode === 'speaker' ? 'on' : ''}" data-cf-view="speaker">${t('Докладчик')}</button>
+              </div>
+              <div class="cf-seg-row">
+                <button type="button" class="cf-seg ${pr.tileSize === 'compact' ? 'on' : ''}" data-cf-size="compact">${t('Компакт')}</button>
+                <button type="button" class="cf-seg ${pr.tileSize === 'normal' ? 'on' : ''}" data-cf-size="normal">${t('Стандарт')}</button>
+                <button type="button" class="cf-seg ${pr.tileSize === 'large' ? 'on' : ''}" data-cf-size="large">${t('Крупные')}</button>
+              </div>
+              <div class="cf-seg-row">
+                <button type="button" class="cf-seg ${pr.tileRadius === 'rounded' ? 'on' : ''}" data-cf-rad="rounded">${t('Скруглённые')}</button>
+                <button type="button" class="cf-seg ${pr.tileRadius === 'sharp' ? 'on' : ''}" data-cf-rad="sharp">${t('Строгие')}</button>
+              </div>
+
+              <label class="cf-mod-sw"><input type="checkbox" id="cfPrefMirror" ${pr.mirrorSelf ? 'checked' : ''}><span>${t('Зеркалить свою камеру')}</span></label>
+              <label class="cf-mod-sw"><input type="checkbox" id="cfPrefHideNoVid" ${pr.hideNoVideo ? 'checked' : ''}><span>${t('Скрывать участников без видео')}</span></label>
+              <label class="cf-mod-sw"><input type="checkbox" id="cfPrefNames" ${pr.alwaysShowNames ? 'checked' : ''}><span>${t('Всегда показывать имена')}</span></label>
+            </div>
+
+            <div class="cf-set-sec">
+              <div class="cf-set-h">${t('Демонстрация экрана и стрим')}</div>
+              <label class="lbl" for="cfPrefScrQ">${t('Качество демонстрации экрана')}</label>
+              <select class="inp" id="cfPrefScrQ">
+                ${Object.entries(SCREEN_QUALITY_PRESETS).map(([k, v]) => `<option value="${k}" ${pr.screenQuality === k ? 'selected' : ''}>${esc(t(v.label))}</option>`).join('')}
+              </select>
+
+              <label class="lbl">${t('Приоритет картинки экрана')}</label>
+              <div class="cf-seg-row">
+                <button type="button" class="cf-seg ${pr.screenHint === 'detail' ? 'on' : ''}" data-cf-hint="detail">${t('Чёткий текст')}</button>
+                <button type="button" class="cf-seg ${pr.screenHint === 'motion' ? 'on' : ''}" data-cf-hint="motion">${t('Плавное видео')}</button>
+              </div>
+
+              <label class="cf-mod-sw"><input type="checkbox" id="cfPrefLowLat" ${pr.lowLatency ? 'checked' : ''}><span>${t('Минимальная задержка стрима')}</span></label>
+              <label class="cf-mod-sw"><input type="checkbox" id="cfPrefHandSound" ${pr.handSound ? 'checked' : ''}><span>${t('Звук при поднятии руки')}</span></label>
+            </div>
+
+            <div class="cf-set-sec">
+              <div class="cf-set-h">${t('Устройства аудио и видео')}</div>
+              <label class="lbl" for="cfDevMic">${t('Микрофон')}</label>
+              <select class="inp" id="cfDevMic">
+                ${C.devices.mics.length
+                  ? C.devices.mics.map((d, i) => `<option value="${esc(d.deviceId)}" ${d.deviceId === C.selectedMicId ? 'selected' : ''}>${esc(d.label || (t('Микрофон') + ' ' + (i + 1)))}</option>`).join('')
+                  : `<option value="">${t('Устройства не найдены')}</option>`}
+              </select>
+              <label class="cf-mod-sw"><input type="checkbox" id="cfPrefNoise" ${pr.noiseSuppression ? 'checked' : ''}><span>${t('Шумоподавление')}</span></label>
+              <label class="cf-mod-sw"><input type="checkbox" id="cfPrefEcho" ${pr.echoCancellation ? 'checked' : ''}><span>${t('Эхоподавление')}</span></label>
+
+              <label class="lbl" for="cfDevCam">${t('Камера')}</label>
+              <select class="inp" id="cfDevCam">
+                ${C.devices.cams.length
+                  ? C.devices.cams.map((d, i) => `<option value="${esc(d.deviceId)}" ${d.deviceId === C.selectedCamId ? 'selected' : ''}>${esc(d.label || (t('Камера') + ' ' + (i + 1)))}</option>`).join('')
+                  : `<option value="">${t('Камеры не найдены')}</option>`}
+              </select>
+            </div>
 
             <div class="cf-shortcuts">
               <div class="cf-sc-h">${t('Быстрые клавиши')}</div>
@@ -2070,9 +2505,38 @@
               <div><kbd>H</kbd><span>${t('Поднять / опустить руку')}</span></div>
               <div><kbd>F</kbd><span>${t('На весь экран / обычный вид')}</span></div>
             </div>
+
+            <button type="button" class="btn sm wide" id="cfPrefReset">${t('Сбросить настройки по умолчанию')}</button>
           </div>
         </aside>
       `;
+      hostEl.querySelectorAll('[data-cf-theme]').forEach(b => { b.onclick = () => updatePref({ theme: b.dataset.cfTheme }); });
+      hostEl.querySelectorAll('[data-cf-accent]').forEach(b => { b.onclick = () => updatePref({ accent: b.dataset.cfAccent }); });
+      hostEl.querySelectorAll('[data-cf-view]').forEach(b => { b.onclick = () => updatePref({ viewMode: b.dataset.cfView }); });
+      hostEl.querySelectorAll('[data-cf-size]').forEach(b => { b.onclick = () => updatePref({ tileSize: b.dataset.cfSize }); });
+      hostEl.querySelectorAll('[data-cf-rad]').forEach(b => { b.onclick = () => updatePref({ tileRadius: b.dataset.cfRad }); });
+      hostEl.querySelectorAll('[data-cf-hint]').forEach(b => { b.onclick = () => updatePref({ screenHint: b.dataset.cfHint }, { reapplyMedia: true }); });
+      const bindCb = (id, key, opts) => {
+        const el = hostEl.querySelector(id);
+        if (el) el.onchange = () => updatePref({ [key]: el.checked }, opts);
+      };
+      bindCb('#cfPrefMirror', 'mirrorSelf');
+      bindCb('#cfPrefHideNoVid', 'hideNoVideo');
+      bindCb('#cfPrefNames', 'alwaysShowNames');
+      bindCb('#cfPrefLowLat', 'lowLatency', { reapplyMedia: true });
+      bindCb('#cfPrefHandSound', 'handSound');
+      const scrQ = hostEl.querySelector('#cfPrefScrQ');
+      if (scrQ) scrQ.onchange = () => {
+        updatePref({ screenQuality: scrQ.value }, { reapplyMedia: true });
+        toast(t('Качество демонстрации обновлено'));
+      };
+      const reMic = async () => {
+        if (C.micOn) { await acquireMic(C.selectedMicId); syncAllPeerTracks(); }
+      };
+      const nCb = hostEl.querySelector('#cfPrefNoise');
+      if (nCb) nCb.onchange = async () => { updatePref({ noiseSuppression: nCb.checked }); await reMic(); };
+      const eCb = hostEl.querySelector('#cfPrefEcho');
+      if (eCb) eCb.onchange = async () => { updatePref({ echoCancellation: eCb.checked }); await reMic(); };
       const dMic = hostEl.querySelector('#cfDevMic');
       if (dMic) dMic.onchange = async () => {
         C.selectedMicId = dMic.value;
@@ -2082,6 +2546,11 @@
       if (dCam) dCam.onchange = async () => {
         C.selectedCamId = dCam.value;
         if (C.camOn) { await acquireCam(C.selectedCamId); syncAllPeerTracks(); syncMediaElements(); toast(t('Камера переключена')); }
+      };
+      const rst = hostEl.querySelector('#cfPrefReset');
+      if (rst) rst.onclick = () => {
+        updatePref(Object.assign({}, DEFAULT_PREFS), { reapplyMedia: true });
+        toast(t('Настройки конференции сброшены'));
       };
     }
 
