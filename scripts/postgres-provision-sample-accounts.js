@@ -101,11 +101,18 @@ async function main() {
       const { rows: bootstrap } = await client.query('SELECT 1 FROM ku_meta.bootstrap_state WHERE seed_id=$1', ['ku-portal-production-v1']);
       if (!bootstrap.length) throw new Error('The fresh production bootstrap marker is missing; refusing to provision accounts');
       const { rows: marker } = await client.query('SELECT 1 FROM ku_meta.bootstrap_state WHERE seed_id=$1', [seedId]);
+      if (marker.length && fs.existsSync(pendingFile)) fs.renameSync(pendingFile, credentialFile);
       if (marker.length) {
-        if (fs.existsSync(pendingFile)) fs.renameSync(pendingFile, credentialFile);
-        if (!fs.existsSync(credentialFile)) throw new Error('Credential file is missing; reset account passwords through the portal admin instead of reseeding');
-        process.stdout.write(JSON.stringify({ mode:'already-provisioned', database, students:5, teachers:5 }) + '\n');
-        return;
+        const credentialText = fs.existsSync(credentialFile) ? fs.readFileSync(credentialFile, 'utf8') : '';
+        const credentialLogins = new Set(credentialText.split(/\r?\n/).map(line => line.split(' | ')[0]));
+        const { rows: provisioned } = await client.query('SELECT id,login FROM portal.users WHERE id=ANY($1::text[])', [accounts.map(account => account.id)]);
+        const provisionedLogins = new Map(provisioned.map(row => [row.id,row.login]));
+        const databaseReady = accounts.every(account => provisionedLogins.get(account.id) === account.login);
+        const credentialsReady = accounts.every(account => credentialLogins.has(account.login));
+        if (databaseReady && credentialsReady) {
+          process.stdout.write(JSON.stringify({ mode:'already-provisioned', database, students:5, teachers:5 }) + '\n');
+          return;
+        }
       }
       if (!fs.existsSync(credentialFile)) throw new Error('Initial credential file is missing; refusing to change production accounts');
       const oldText = fs.readFileSync(credentialFile, 'utf8');
@@ -115,6 +122,7 @@ async function main() {
         setPasswordSync(account, account.password);
         passwords.set(account.id, account.password);
       }
+      if (fs.existsSync(pendingFile)) fs.rmSync(pendingFile, { force:true });
       writeCredentialFile(passwords, oldText, database);
       pendingWritten = true;
 
@@ -208,7 +216,9 @@ async function main() {
         await client.query(`INSERT INTO results.scores(result_id,component_id,points) VALUES ($1,'seed-reading',$2),($1,'seed-listening',$3)
           ON CONFLICT(result_id,component_id) DO UPDATE SET points=EXCLUDED.points`, [resultId,reading,listening]);
       }
-      await client.query('INSERT INTO ku_meta.bootstrap_state(seed_id,attributes) VALUES ($1,$2::jsonb)', [seedId,JSON.stringify({database,students:5,teachers:5,synthetic:true,importedOldData:false})]);
+      await client.query(`INSERT INTO ku_meta.bootstrap_state(seed_id,attributes) VALUES ($1,$2::jsonb)
+        ON CONFLICT(seed_id) DO UPDATE SET attributes=ku_meta.bootstrap_state.attributes || EXCLUDED.attributes`,
+      [seedId,JSON.stringify({database,students:5,teachers:5,synthetic:true,importedOldData:false})]);
       await client.query('COMMIT');
       committed = true;
       fs.renameSync(pendingFile,credentialFile);
