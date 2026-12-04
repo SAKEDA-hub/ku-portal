@@ -66,6 +66,12 @@ const { fileRef } = require('./files'); // вложения в канале и �
 function createClubs(ctx) {
   const { getDB, saveDB, nid, ok, bad, pushInbox, permsOf } = ctx;
   const markDirty = ctx.markDirty || (() => {});
+  const notifyUsers = (ids, ev, data) => { if (typeof ctx.notifyUsers === 'function') ctx.notifyUsers(ids, ev, data); };
+  const clubListeners = (db, c) => {
+    const ids = new Set(c.members || []);
+    for (const u of db.users || []) if (canManage(c, u)) ids.add(u.id);
+    return [...ids];
+  };
   const userById = (id) => getDB().users.find((x) => x.id === id);
 
   /* База клубов: создать, дополнить поля новых версий, один раз добавить демо-историю */
@@ -226,7 +232,13 @@ function createClubs(ctx) {
   const canManage = (c, u) => !!c && (clubsOf(u).includes('*') || clubsOf(u).includes(c.id));
   const canSee = (c, u) => canManage(c, u) || isMember(c, u); // руководитель клуба видит всё
   const readAt = (db, u, key) => (db.clubReads[u.id] || {})[key] || 0;
-  function markRead(db, u, key) { db.clubReads[u.id] = db.clubReads[u.id] || {}; db.clubReads[u.id][key] = Date.now(); }
+  function markRead(db, u, key, latestAt = null) {
+    db.clubReads[u.id] = db.clubReads[u.id] || {};
+    const prev = db.clubReads[u.id][key] || 0;
+    if (latestAt !== null && (!latestAt || prev >= latestAt)) return false;
+    db.clubReads[u.id][key] = Math.max(Date.now(), latestAt || 0);
+    return true;
+  }
   /* Новое в канале (публикации и объявления глав) и в чате (сообщения других участников) */
   function unreadOf(db, c, u) {
     const rc = readAt(db, u, 'ch:' + c.id), rt = readAt(db, u, 'chat:' + c.id);
@@ -319,7 +331,8 @@ function createClubs(ctx) {
       const c = club(url.searchParams.get('id'));
       if (!c) return bad(res, 404, 'Клуб не найден');
       if (!canSee(c, u)) return bad(res, 403, 'Канал клуба — только для участников');
-      markRead(db, u, 'ch:' + c.id); markDirty();
+      const latestFeed = Math.max(0, ...c.posts.map((x) => x.at || 0), ...c.events.map((e) => e.at || 0));
+      if (markRead(db, u, 'ch:' + c.id, latestFeed)) markDirty();
       const posts = c.posts.map((x) => ({ id: x.id, type: 'post', text: x.text, file: x.file || null, at: x.at, by: person(x.by, c), mine: x.by === u.id }))
         .concat(c.events.filter((e) => e.at && !e.weekly).map((e) => Object.assign(pubEvent(e, c, u), { type: 'event', at: e.at, by: person(e.by, c), past: e.date < today })))
         .sort((a, b) => a.at - b.at).slice(-200);
@@ -333,23 +346,28 @@ function createClubs(ctx) {
       const file = fileRef(db, u, body.fileId);
       if (file === undefined) return bad(res, 400, 'Файл не найден — загрузите его заново');
       if (!text && !file) return bad(res, 400, 'Пустое сообщение');
-      c.posts.push(Object.assign({ id: nid('cp'), by: u.id, text, at: Date.now() }, file ? { file } : {}));
+      const post = Object.assign({ id: nid('cp'), by: u.id, text, at: Date.now() }, file ? { file } : {});
+      c.posts.push(post);
       markRead(db, u, 'ch:' + c.id);
       saveDB();
-      return ok(res);
+      const item = { id: post.id, type: 'post', text: post.text, file: post.file || null, at: post.at, by: person(post.by, c), mine: true };
+      notifyUsers(clubListeners(db, c), 'club_post', { clubId: c.id, id: post.id });
+      return ok(res, { item });
     }
     if (p === '/api/clubs/post/delete' && req.method === 'POST') {
       const c = db.clubs.find((x) => x.posts.some((y) => y.id === body.id));
       const x = c && c.posts.find((y) => y.id === body.id);
       if (!x || (x.by !== u.id && !canManage(c, u))) return bad(res, 403, 'Удалить можно только свою публикацию');
       c.posts = c.posts.filter((y) => y !== x); saveDB();
+      notifyUsers(clubListeners(db, c), 'club_post', { clubId: c.id });
       return ok(res);
     }
     if (p === '/api/clubs/chat' && req.method === 'GET') {
       const c = club(url.searchParams.get('id'));
       if (!c) return bad(res, 404, 'Клуб не найден');
       if (!canSee(c, u)) return bad(res, 403, 'Чат клуба — только для участников');
-      markRead(db, u, 'chat:' + c.id); markDirty();
+      const latestChat = c.chat.length ? (c.chat[c.chat.length - 1].at || 0) : 0;
+      if (markRead(db, u, 'chat:' + c.id, latestChat)) markDirty();
       const ids = new Set(c.chat.slice(-300).map((m) => m.from));
       return ok(res, {
         id: c.id, name: c.name, icon: c.icon, members: c.members.length,
@@ -364,17 +382,21 @@ function createClubs(ctx) {
       const file = fileRef(db, u, body.fileId);
       if (file === undefined) return bad(res, 400, 'Файл не найден — загрузите его заново');
       if (!text && !file) return bad(res, 400, 'Пустое сообщение');
-      c.chat.push(Object.assign({ id: nid('cm'), from: u.id, text, at: Date.now() }, file ? { file } : {}));
+      const m = Object.assign({ id: nid('cm'), from: u.id, text, at: Date.now() }, file ? { file } : {});
+      c.chat.push(m);
       if (c.chat.length > 2000) c.chat.splice(0, c.chat.length - 2000);
       markRead(db, u, 'chat:' + c.id);
       saveDB();
-      return ok(res);
+      const item = { id: m.id, from: m.from, text: m.text, file: m.file || null, at: m.at };
+      notifyUsers(clubListeners(db, c), 'club_chat', { clubId: c.id, item, sender: person(u.id, c) });
+      return ok(res, { item, sender: person(u.id, c) });
     }
     if (p === '/api/clubs/chat/delete' && req.method === 'POST') {
       const c = db.clubs.find((x) => x.chat.some((y) => y.id === body.id));
       const m = c && c.chat.find((y) => y.id === body.id);
       if (!m || (m.from !== u.id && !canManage(c, u))) return bad(res, 403, 'Удалить можно только своё сообщение');
       c.chat = c.chat.filter((y) => y !== m); saveDB();
+      notifyUsers(clubListeners(db, c), 'club_chat_del', { clubId: c.id, id: m.id });
       return ok(res);
     }
     return false;

@@ -177,18 +177,24 @@ async function downloadFile(id, name) {
   } catch (e) { toast(e.message, true); }
 }
 /* Вложение: фото показывается картинкой прямо в сообщении (ревью п.11), остальное — карточкой файла */
+const IMG_CACHE = new Map(); // id → Promise<objectURL>
+const IMG_URLS = new Map();  // id → objectURL (синхронно, чтобы фото не мигали при обновлении списка)
 function fileCard(f) {
-  if (isImageName(f.name)) return `<button class="file-img" type="button" data-file="${esc(f.id)}" data-name="${esc(f.name)}" data-img title="${esc(f.name)}"><img alt="${esc(f.name)}" hidden><span class="file-img-ph">${svg('file')}</span></button>`;
+  if (isImageName(f.name)) {
+    const cached = IMG_URLS.get(f.id);
+    return cached
+      ? `<button class="file-img" type="button" data-file="${esc(f.id)}" data-name="${esc(f.name)}" data-img title="${esc(f.name)}"><img alt="${esc(f.name)}" src="${esc(cached)}"></button>`
+      : `<button class="file-img" type="button" data-file="${esc(f.id)}" data-name="${esc(f.name)}" data-img title="${esc(f.name)}"><img alt="${esc(f.name)}" hidden><span class="file-img-ph">${svg('file')}</span></button>`;
+  }
   const ext = (f.name.split('.').pop() || '').toLowerCase().slice(0, 4);
   return `<button class="file" type="button" data-file="${esc(f.id)}" data-name="${esc(f.name)}"><span class="file-ic">${esc(ext)}</span><span class="file-t"><b>${esc(f.name)}</b><small>${fmtSize(f.size)}</small></span></button>`;
 }
 /* Фото загружаются с сеансом (Authorization) и кешируются как blob: на время открытой вкладки */
-const IMG_CACHE = new Map(); // id → Promise<objectURL>
 function imageUrl(id) {
   if (!IMG_CACHE.has(id)) {
     IMG_CACHE.set(id, fetch((window.KU_BASE_PATH || '') + '/api/files/' + id + '?inline=1', { headers: { Authorization: 'Bearer ' + M.token } })
       .then((r) => { if (!r.ok) throw new Error(t('Файл не найден')); return r.blob(); })
-      .then((b) => URL.createObjectURL(b))
+      .then((b) => { const u = URL.createObjectURL(b); IMG_URLS.set(id, u); return u; })
       .catch((e) => { IMG_CACHE.delete(id); throw e; }));
   }
   return IMG_CACHE.get(id);
@@ -202,9 +208,11 @@ function bindFiles(root) {
   root.querySelectorAll('[data-file]').forEach((b) => {
     if (!('img' in b.dataset)) { b.onclick = () => downloadFile(b.dataset.file, b.dataset.name); return; }
     b.onclick = () => showImage(b.dataset.file, b.dataset.name);
+    if (IMG_URLS.has(b.dataset.file)) return;
     imageUrl(b.dataset.file).then((src) => {
       const img = b.querySelector('img'), ph = b.querySelector('.file-img-ph');
-      img.src = src; img.hidden = false; if (ph) ph.remove();
+      if (img) { img.src = src; img.hidden = false; }
+      if (ph) ph.remove();
     }, () => { b.classList.add('broken'); });
   });
 }

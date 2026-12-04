@@ -43,10 +43,12 @@ function roomHasStudentGroup(room, student) {
   return !groups.length || groups.some(group => groupCode(group) === studentGroup(student));
 }
 function roomOpen(room, now = Date.now()) {
-  if (!room) return false;
-  if (room.durMode !== undefined || Number.isFinite(room.startAt) || Number.isFinite(room.endAt)) {
+  if (!room || room.closedEarly) return false;
+  if (Number.isFinite(room.startAt) || Number.isFinite(room.endAt)) {
     return (!Number.isFinite(room.startAt) || now >= room.startAt) && (!Number.isFinite(room.endAt) || now < room.endAt);
   }
+  if (room.open === false) return false;
+  if (room.durMode !== undefined) return true;
   return room.open === true;
 }
 function publicExam(exam) {
@@ -94,8 +96,8 @@ function view(db, user) {
   const own = {};
   for (const name of ['attempts', 'writings', 'queue', 'grades', 'timers']) own[name] = personal(db[name], user.id);
   const touched = new Set(Object.values(own).flat().map(r => r.roomId));
-  const rooms = values(db.rooms).filter(r => (!Array.isArray(r.groups) || !r.groups.length || r.groups.some(g => groupCode(g) === studentGroup(user))) &&
-    (roomOpen(r) || (Number.isFinite(r.startAt) && r.startAt > Date.now()) || touched.has(r.id))).map(r =>
+  const rooms = values(db.rooms).filter(r => roomHasStudentGroup(r, user) &&
+    (roomOpen(r) || (!r.closedEarly && Number.isFinite(r.startAt) && r.startAt > Date.now()) || touched.has(r.id))).map(r =>
     r.writing?.minutes > 0 && !db.timers.has(timerId(r.id, user.id, 'writing')) && !findWork(db.writings, user.id, r.id)
       ? { ...r, writing: { ...r.writing, prompt: '' } } : r);
   const published = new Set(rooms.filter(r => r.test?.on).flatMap(r => r.test.testIds));

@@ -13,16 +13,147 @@
  */
 const KIND = { lecture: 'Лекция', practice: 'Практика', other: 'Материал' };
 const SPACE_TABS = [['lecture', 'Лекции'], ['practice', 'Практики'], ['task', 'Задания'], ['other', 'Материалы']];
-const T = { list: null, open: null };
+const T = { list: null, open: null, sseRetry: null };
 const POLL_LIST_MS = 6000, POLL_OPEN_MS = 3000;
 const GROUP_MS = 5 * 60e3; // сообщения одного автора ближе 5 минут — одной группой, как в Telegram
-const V = { data: null, sig: '', tab: 'lecture', file: null, sending: false, send: null, reload: null };
+const V = { data: null, sig: '', tab: 'lecture', file: null, uploading: false, reqId: 0, viewKey: '', clubTab: '', pending: [], send: null, reload: null, sseAbort: null, sseOn: false };
 const teacher = () => M.user.role === 'teacher';
 /* Сотрудник (менеджер, руководитель клуба) не ведёт учёбу: у него в мессенджере только клубы */
 const staff = () => M.user.role === 'staff';
 const homeTab = () => (staff() ? 'clubs' : 'chats');
 
-function stopTimers() { Object.keys(T).forEach((k) => { if (T[k]) clearInterval(T[k]); T[k] = null; }); }
+function stopTimers() {
+  Object.keys(T).forEach((k) => { if (T[k]) clearInterval(T[k]); if (T[k]) clearTimeout(T[k]); T[k] = null; });
+  if (V.sseAbort) { try { V.sseAbort.abort(); } catch {} V.sseAbort = null; }
+  V.sseOn = false;
+}
+
+/* Мгновенный SSE-поток сообщений: доставка, удаление и прочтение без ожидания 3-секундного опроса */
+function connectMsgStream() {
+  if (!M.token || typeof fetch !== 'function' || typeof AbortController !== 'function') return;
+  if (V.sseAbort) { try { V.sseAbort.abort(); } catch {} }
+  if (T.sseRetry) { clearTimeout(T.sseRetry); T.sseRetry = null; }
+  const ctrl = new AbortController();
+  V.sseAbort = ctrl;
+  fetch((window.KU_BASE_PATH || '') + '/api/message/events', {
+    method: 'GET',
+    headers: { Authorization: 'Bearer ' + M.token, Accept: 'text/event-stream' },
+    cache: 'no-store',
+    signal: ctrl.signal,
+  }).then(async (res) => {
+    if (!res.ok || !res.body || typeof res.body.getReader !== 'function') throw new Error('SSE ' + res.status);
+    V.sseOn = true;
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    let buf = '';
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let idx;
+      while ((idx = buf.indexOf('\n\n')) !== -1) {
+        const chunk = buf.slice(0, idx);
+        buf = buf.slice(idx + 2);
+        let ev = 'message';
+        const lines = [];
+        for (const line of chunk.split(/\r?\n/)) {
+          if (!line || line.startsWith(':')) continue;
+          if (line.startsWith('event:')) ev = line.slice(6).trim();
+          else if (line.startsWith('data:')) lines.push(line.slice(5).trim());
+        }
+        if (!lines.length) continue;
+        try { onMsgStreamEvent(ev, JSON.parse(lines.join('\n'))); } catch {}
+      }
+    }
+    V.sseOn = false;
+    if (M.token && !ctrl.signal.aborted) T.sseRetry = setTimeout(connectMsgStream, 3000);
+  }).catch(() => {
+    V.sseOn = false;
+    if (M.token && !ctrl.signal.aborted) T.sseRetry = setTimeout(connectMsgStream, 4000);
+  });
+}
+
+function onMsgStreamEvent(ev, d) {
+  if (!d) return;
+  if (ev === 'dm_msg' && d.ch && d.item) {
+    // Обновляем открытый DM сразу без лишнего GET-запроса
+    if (M.ch === d.ch && V.data && V.data.kind === 'dm') {
+      if (!V.data.items.some((x) => x.id === d.item.id)) {
+        V.data.items.push(d.item);
+        V.sig = JSON.stringify(V.data);
+        paintDM(false);
+      }
+      // Сообщение от собеседника в уже открытом чате — тихо отмечаем прочитанным
+      if (d.item.from !== M.user.id) api('/message/open?ch=' + encodeURIComponent(d.ch)).catch(() => {});
+    }
+    updateSidebarLastDM(d.ch, d.item);
+    return;
+  }
+  if (ev === 'dm_del' && d.ch && d.id) {
+    if (M.ch === d.ch && V.data && V.data.kind === 'dm') {
+      V.data.items = V.data.items.filter((x) => x.id !== d.id);
+      V.sig = JSON.stringify(V.data);
+      paintDM(false);
+    }
+    refreshList();
+    return;
+  }
+  if (ev === 'dm_read' && d.ch && d.at) {
+    if (M.ch === d.ch && V.data && V.data.kind === 'dm' && V.data.otherRead !== null) {
+      if (d.at > (V.data.otherRead || 0)) {
+        V.data.otherRead = d.at;
+        V.sig = JSON.stringify(V.data);
+        paintDM(false);
+      }
+    }
+    return;
+  }
+  if (ev === 'club_chat' && d.clubId && d.item) {
+    if (M.ch === 'club:' + d.clubId && V.clubTab === 'chat' && V.data && Array.isArray(V.data.items)) {
+      if (d.sender && Array.isArray(V.data.people) && !V.data.people.some((p) => p.id === d.sender.id)) {
+        V.data.people.push(d.sender);
+      }
+      if (!V.data.items.some((x) => x.id === d.item.id)) {
+        V.data.items.push(d.item);
+        V.sig = JSON.stringify(V.data);
+        const body = document.getElementById('chatBody'), list = document.getElementById('chatList');
+        if (body && list) {
+          const atBottom = body.scrollHeight - body.scrollTop - body.clientHeight < 90;
+          paintClubChat(V.data, list);
+          if (atBottom || d.item.from === M.user.id) body.scrollTop = body.scrollHeight;
+        }
+      }
+    } else {
+      refreshList();
+    }
+    return;
+  }
+  if (ev === 'club_chat_del' && d.clubId && d.id) {
+    if (M.ch === 'club:' + d.clubId && V.clubTab === 'chat' && V.data && Array.isArray(V.data.items)) {
+      V.data.items = V.data.items.filter((x) => x.id !== d.id);
+      V.sig = JSON.stringify(V.data);
+      const list = document.getElementById('chatList');
+      if (list) paintClubChat(V.data, list);
+    }
+    refreshList();
+    return;
+  }
+  if (ev === 'club_post' && d.clubId) {
+    if (M.ch === 'club:' + d.clubId && V.clubTab === 'channel' && V.reload) V.reload();
+    refreshList();
+  }
+}
+
+function updateSidebarLastDM(ch, item) {
+  if (!M.list || !Array.isArray(M.list.contacts)) { refreshList(); return; }
+  const c = M.list.contacts.find((x) => x.ch === ch);
+  if (!c) { refreshList(); return; }
+  c.last = { at: item.at, from: item.from, text: item.text || (item.file ? '📎 ' + item.file.name : '') };
+  if (item.from !== M.user.id && M.ch !== ch) c.unread = (c.unread || 0) + 1;
+  else if (M.ch === ch) c.unread = 0;
+  paintRail();
+  paintList();
+}
 
 /* ============================ Вход ============================ */
 function viewLogin(msg) {
@@ -79,6 +210,7 @@ function startApp() {
   window.onhashchange = route;
   route();
   refreshList();
+  connectMsgStream();
   T.list = setInterval(refreshList, POLL_LIST_MS);
 }
 /* Список чатов и клубов сворачивается до аватарок (ревью п.18): кнопкой в шапке списка или перетаскиванием
@@ -227,19 +359,27 @@ function paintWelcome() {
 
 /* ============================ Открытый предмет / чат ============================ */
 async function openItem() {
-  Object.assign(V, { data: null, sig: '', file: null, sending: false, send: null, reload: () => load(false) });
+  const ch = M.ch;
+  const viewKey = ch + ':' + (++V.reqId);
+  Object.assign(V, { data: null, sig: '', file: null, uploading: false, viewKey, clubTab: '', pending: [], send: null, reload: () => load(false) });
   const main = document.getElementById('main');
   main.innerHTML = `<div class="pane"><header class="pane-h"><a class="ib only-m" href="#/">${svg('back')}</a><div class="pane-t"><b>${t('Загрузка…')}</b></div></header><div class="pane-b"><div class="skel big"></div></div></div>`;
   await load(true);
-  if (V.data) T.open = setInterval(() => load(false), POLL_OPEN_MS);
+  if (V.data && V.viewKey === viewKey && M.ch === ch) T.open = setInterval(() => load(false), POLL_OPEN_MS);
 }
 async function load(first) {
+  const ch = M.ch;
+  const myView = V.viewKey;
+  const reqId = ++V.reqId;
   let d;
-  try { d = await api('/message/open?ch=' + encodeURIComponent(M.ch)); }
-  catch (e) { if (first) noAccess(e); return; }
+  try { d = await api('/message/open?ch=' + encodeURIComponent(ch)); }
+  catch (e) { if (first && M.ch === ch && V.viewKey === myView) noAccess(e); return; }
+  // Защита от гонки: игнорируем устаревший ответ после переключения чата или более свежего запроса
+  if (M.ch !== ch || V.viewKey !== myView || reqId < V.reqId) return;
   if (!document.querySelector('.pane')) return;
+  // Не затираем оптимистично отправляющиеся сообщения во время поллинга
   const sig = JSON.stringify(d);
-  if (sig === V.sig) return;
+  if (sig === V.sig && !V.pending.length) return;
   const firstLoad = !V.data;
   V.data = d; V.sig = sig;
   if (firstLoad) setTimeout(refreshList, 200); // непрочитанное обнулилось
@@ -370,9 +510,9 @@ function msgsHTML(items, o) {
     const read = mine && o.otherRead != null && o.otherRead >= m.at;
     const side = o.group && !mine ? (last ? personIco(p, 'sm') : '<span class="ava-gap"></span>') : '';
     const who = o.group && !mine && first ? `<b class="who" style="--h:${hue(p.id)}">${esc(p.fio)}${p.lead ? `<i>${t('глава клуба')}</i>` : ''}</b>` : '';
-    return `${sep}<div class="msg ${mine ? 'me' : ''} ${first ? 'first' : ''} ${last ? 'last' : ''}">${side}<div class="bub">${who}${m.text ? `<span class="txt">${md(m.text)}</span>` : ''}${m.file ? fileCard(m.file) : ''}
-      <span class="meta">${esc(timeOf(m.at))}${mine && 'otherRead' in o ? `<i class="rc ${read ? 'read' : ''}">${svg(read ? 'checks' : 'check')}</i>` : ''}</span></div>
-      ${mine ? `<button class="ib sm del" data-del="${esc(m.id)}" title="${t('Удалить')}">${svg('trash')}</button>` : ''}</div>`;
+    return `${sep}<div class="msg ${mine ? 'me' : ''} ${m.pending ? 'pending' : ''} ${first ? 'first' : ''} ${last ? 'last' : ''}">${side}<div class="bub">${who}${m.text ? `<span class="txt">${md(m.text)}</span>` : ''}${m.file ? fileCard(m.file) : ''}
+      <span class="meta">${esc(timeOf(m.at))}${mine && 'otherRead' in o ? `<i class="rc ${read ? 'read' : ''}">${svg(m.pending ? 'clock' : read ? 'checks' : 'check')}</i>` : ''}</span></div>
+      ${mine && !m.pending ? `<button class="ib sm del" data-del="${esc(m.id)}" title="${t('Удалить')}">${svg('trash')}</button>` : ''}</div>`;
   }).join('');
 }
 function composerHTML(o) {
@@ -397,7 +537,8 @@ function paintDM(first) {
         <div class="pane-t"><b>${esc(o.fio)}</b><small id="dmSub"></small></div></header>
       <div class="pane-b chat wall" id="chatBody"><div class="col" id="chatList"></div></div>
       ${composerHTML({ attach: true, extra: teacher() ? `<button class="ib" id="quick" title="${t('Быстрые ответы')}">${svg('quote')}</button>` : '' })}`;
-    V.send = (text, file) => api('/message/send', { method: 'POST', body: { ch: M.ch, text, fileId: file ? file.id : '' } });
+    const ch = M.ch;
+    V.send = (text, file) => api('/message/send', { method: 'POST', body: { ch, text, fileId: file ? file.id : '' } });
     bindComposer();
   }
   const sub = document.getElementById('dmSub');
@@ -405,7 +546,8 @@ function paintDM(first) {
   sub.classList.toggle('online', !!o.online);
   const body = document.getElementById('chatBody'), list = document.getElementById('chatList');
   const atBottom = body.scrollHeight - body.scrollTop - body.clientHeight < 90;
-  list.innerHTML = d.items.length ? msgsHTML(d.items, { otherRead: d.otherRead }) : `<div class="empty chip-empty">${svg('chat')}<span>${t(teacher() ? 'Напишите студенту — сообщение увидит только он.' : 'Задайте вопрос — его увидит только преподаватель.')}</span></div>`;
+  const shown = V.pending.length ? d.items.concat(V.pending) : d.items;
+  list.innerHTML = shown.length ? msgsHTML(shown, { otherRead: d.otherRead }) : `<div class="empty chip-empty">${svg('chat')}<span>${t(teacher() ? 'Напишите студенту — сообщение увидит только он.' : 'Задайте вопрос — его увидит только преподаватель.')}</span></div>`;
   bindFiles(list);
   list.querySelectorAll('[data-del]').forEach((b) => (b.onclick = () => confirmDlg(t('Удалить сообщение?'), t('Сообщение исчезнет у обоих.'), () => act('/message/delete', { id: b.dataset.del }))));
   if (first || atBottom) body.scrollTop = body.scrollHeight;
@@ -422,7 +564,18 @@ function bindComposer() {
   const at = document.getElementById('attach');
   if (at) at.onclick = async () => {
     const f = await pickFile(); if (!f) return;
-    try { setPend({ name: f.name, uploading: true }); setPend(await uploadFile(f)); } catch (e) { setPend(null); toast(e.message, true); }
+    const myView = V.viewKey;
+    V.uploading = true;
+    try {
+      setPend({ name: f.name, uploading: true });
+      const uploaded = await uploadFile(f);
+      if (V.viewKey !== myView) return;
+      V.uploading = false;
+      setPend(uploaded);
+    } catch (e) {
+      if (V.viewKey === myView) { V.uploading = false; setPend(null); }
+      toast(e.message, true);
+    }
   };
   const q = document.getElementById('quick');
   if (q) q.onclick = () => modal(t('Быстрые ответы'), `<div class="qr">${getQuick().map((x, i) => `<button data-i="${i}">${esc(x)}</button>`).join('')}</div><p class="muted sm">${t('Шаблоны меняются в настройках.')}</p>`, (box, close) => {
@@ -432,23 +585,80 @@ function bindComposer() {
 }
 function setPend(f) {
   V.file = f && !f.uploading ? f : null;
+  V.uploading = Boolean(f && f.uploading);
   const box = document.getElementById('pend'); if (!box) return;
   box.hidden = !f;
   box.innerHTML = f ? `${svg('clip')}<b>${esc(f.name)}</b><small>${f.uploading ? t('загрузка…') : fmtSize(f.size)}</small>${f.uploading ? '' : `<button class="ib sm" id="unpend">${svg('x')}</button>`}` : '';
   const x = document.getElementById('unpend'); if (x) x.onclick = () => setPend(null);
 }
+function repaintActiveChat(forceBottom) {
+  if (!V.data) return;
+  if (V.data.kind === 'dm') {
+    paintDM(false);
+  } else if (V.clubTab === 'chat') {
+    const list = document.getElementById('chatList');
+    if (list) paintClubChat(V.data, list);
+  }
+  if (forceBottom) {
+    const b = document.getElementById('chatBody');
+    if (b) b.scrollTop = b.scrollHeight;
+  }
+}
 async function sendMsg() {
   const inp = document.getElementById('inp');
+  if (!inp || !V.send) return;
+  if (V.uploading) { toast(t('Файл ещё загружается…')); return; }
   const text = inp.value.trim();
-  if ((!text && !V.file) || V.sending || !V.send) return;
-  V.sending = true;
+  const file = V.file;
+  if (!text && !file) return;
+
+  const targetView = V.viewKey;
+  const targetCh = M.ch;
+  const sendFn = V.send;
+  const optimistic = V.data && Array.isArray(V.data.items);
+  const tempId = 'tmp-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6);
+  const tempMsg = { id: tempId, from: M.user.id, text, file: file || null, at: Date.now(), pending: true };
+
+  // Мгновенно очищаем поле и показываем сообщение — без задержки ожидания сети
+  inp.value = '';
+  inp.style.height = 'auto';
+  setPend(null);
+  if (optimistic) {
+    V.pending.push(tempMsg);
+    repaintActiveChat(true);
+  }
+
   try {
-    await V.send(text, V.file);
-    inp.value = ''; inp.style.height = 'auto'; setPend(null);
-    V.sig = ''; if (V.reload) await V.reload(); refreshList();
-    const b = document.getElementById('chatBody'); if (b) b.scrollTop = b.scrollHeight;
-  } catch (e) { toast(e.message, true); }
-  V.sending = false;
+    const res = await sendFn(text, file);
+    if (V.viewKey === targetView) {
+      V.pending = V.pending.filter((x) => x.id !== tempId);
+      if (optimistic && res && res.item) {
+        if (res.sender && Array.isArray(V.data.people) && !V.data.people.some((p) => p.id === res.sender.id)) {
+          V.data.people.push(res.sender);
+        }
+        if (!V.data.items.some((x) => x.id === res.item.id)) V.data.items.push(res.item);
+        V.sig = JSON.stringify(V.data);
+        repaintActiveChat(true);
+      } else {
+        V.sig = '';
+        if (V.reload) await V.reload();
+      }
+    }
+    if (res && res.item && targetCh && targetCh.startsWith('d:')) updateSidebarLastDM(targetCh, res.item);
+    else refreshList();
+  } catch (e) {
+    if (V.viewKey === targetView) {
+      V.pending = V.pending.filter((x) => x.id !== tempId);
+      if (optimistic) repaintActiveChat(false);
+      const curInp = document.getElementById('inp');
+      if (curInp && !curInp.value.trim() && text) {
+        curInp.value = text;
+        curInp.dispatchEvent(new Event('input'));
+      }
+      if (file && !V.file) setPend(file);
+    }
+    toast(e.message, true);
+  }
 }
 
 /* ============================ Клубы ============================ */
@@ -456,10 +666,12 @@ const clubById = (id) => (M.clubs ? M.clubs.items.find((x) => x.id === id) : nul
 function meetText(m) { return m ? `${weekdayName(m.day)}, ${m.time}${m.endTime ? '–' + m.endTime : ''} · ${tv(m.place)}` : ''; }
 async function refreshClubs() { M.clubs = await api('/clubs'); paintRail(); paintList(); }
 async function openClub(id, tab) {
-  Object.assign(V, { data: null, sig: '', file: null, sending: false, send: null, reload: null });
+  const viewKey = `club:${id}:${tab}:${++V.reqId}`;
+  Object.assign(V, { data: null, sig: '', file: null, uploading: false, viewKey, clubTab: tab, pending: [], send: null, reload: null });
   const main = document.getElementById('main');
   main.innerHTML = `<div class="pane"><header class="pane-h"><a class="ib only-m" href="#/">${svg('back')}</a><div class="pane-t"><b>${t('Загрузка…')}</b></div></header><div class="pane-b"><div class="skel big"></div></div></div>`;
   if (!M.clubs) { try { await refreshClubs(); } catch (e) { return noAccess(e); } }
+  if (V.viewKey !== viewKey) return;
   const c = clubById(id);
   if (!c || (!c.manage && !c.joined)) { main.querySelector('.pane-t b').textContent = t('Клубы'); return noAccess(new Error(t('Клуб появится здесь, когда глава примет вашу заявку в KU Portal.'))); }
   const un = c.unread || { channel: 0, chat: 0 };
@@ -483,16 +695,19 @@ async function openClub(id, tab) {
   }
   V.reload = () => loadClub(c, tab, false);
   await loadClub(c, tab, true);
-  if (V.data) T.open = setInterval(() => loadClub(c, tab, false), POLL_OPEN_MS);
+  if (V.data && V.viewKey === viewKey) T.open = setInterval(() => loadClub(c, tab, false), POLL_OPEN_MS);
 }
 async function loadClub(c, tab, first) {
+  const myView = V.viewKey;
+  const reqId = ++V.reqId;
   let d;
   try { d = await api(`/clubs/${tab === 'chat' ? 'chat' : 'feed'}?id=${encodeURIComponent(c.id)}`); }
-  catch (e) { if (first) noAccess(e); return; }
+  catch (e) { if (first && V.viewKey === myView) noAccess(e); return; }
+  if (V.viewKey !== myView || reqId < V.reqId) return;
   const body = document.getElementById('chatBody'), list = document.getElementById('chatList');
   if (!list) return;
   const sig = JSON.stringify(d);
-  if (sig === V.sig) return;
+  if (sig === V.sig && !V.pending.length) return;
   const firstLoad = !V.data;
   V.data = d; V.sig = sig;
   if (firstLoad) setTimeout(refreshList, 200); // непрочитанное обнулилось
@@ -540,7 +755,8 @@ function eventCard(e) {
 }
 function paintClubChat(d, list) {
   const people = Object.fromEntries(d.people.map((p) => [p.id, p]));
-  list.innerHTML = d.items.length ? msgsHTML(d.items, { group: true, people })
+  const shown = V.pending.length ? d.items.concat(V.pending) : d.items;
+  list.innerHTML = shown.length ? msgsHTML(shown, { group: true, people })
     : `<div class="empty chip-empty">${svg('users')}<span>${t('Здесь участники клуба обмениваются новостями. Напишите первым!')}</span></div>`;
   bindFiles(list);
   list.querySelectorAll('[data-del]').forEach((b) => (b.onclick = () => confirmDlg(t('Удалить сообщение?'), t('Сообщение исчезнет у всех участников.'), () => act('/clubs/chat/delete', { id: b.dataset.del }))));

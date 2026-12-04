@@ -419,3 +419,236 @@ test('KU Message client scripts (core.js + conference.js + views.js) execute cle
   assert.equal(vm.runInContext('window.KUConf.isJoined()', sandbox), false);
   assert.equal(vm.runInContext('window.KUConf.activeCount()', sandbox), 0);
 });
+
+test('conference client routes screen vs camera tracks strictly by midKinds/streamKinds without swapping, preserves video tiles, and keeps audio in #cfAudioBin', async () => {
+  const vm = require('node:vm');
+
+  const elements = new Map();
+  let appendCounts = new WeakMap();
+  const makeEl = (tag = 'div', id = '') => {
+    const el = {
+      tagName: String(tag).toUpperCase(),
+      _id: id,
+      get id() { return this._id; },
+      set id(v) { this._id = String(v || ''); if (this._id) elements.set(this._id, this); },
+      _html: '',
+      get innerHTML() { return this._html; },
+      set innerHTML(val) {
+        this._html = String(val || '');
+        for (const m of this._html.matchAll(/\bid="([^"]+)"/g)) {
+          if (!elements.has(m[1])) makeEl('div', m[1]);
+        }
+      },
+      className: '', textContent: '', value: '', hidden: false, disabled: false,
+      muted: false, autoplay: false, playsInline: false, paused: false, srcObject: null,
+      children: [], dataset: {}, style: {},
+      classList: {
+        _set: new Set(),
+        add(...cs) { cs.forEach(c => this._set.add(c)); },
+        remove(...cs) { cs.forEach(c => this._set.delete(c)); },
+        toggle(c, on) { if (on === undefined ? !this._set.has(c) : on) this._set.add(c); else this._set.delete(c); },
+        contains(c) { return this._set.has(c); }
+      },
+      setAttribute() {},
+      remove() {
+        if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(c => c !== this);
+        this.parentNode = null;
+      },
+      focus() {},
+      play: async () => {},
+      appendChild(child) {
+        if (!child) return child;
+        if (child.parentNode && child.parentNode !== this) {
+          child.parentNode.children = child.parentNode.children.filter(c => c !== child);
+        }
+        const idx = this.children.indexOf(child);
+        if (idx >= 0) this.children.splice(idx, 1);
+        this.children.push(child);
+        child.parentNode = this;
+        appendCounts.set(child, (appendCounts.get(child) || 0) + 1);
+        if (child.id) elements.set(child.id, child);
+        return child;
+      },
+      insertBefore(child, ref) {
+        if (!child) return child;
+        if (child.parentNode && child.parentNode !== this) {
+          child.parentNode.children = child.parentNode.children.filter(c => c !== child);
+        }
+        const cur = this.children.indexOf(child);
+        if (cur >= 0) this.children.splice(cur, 1);
+        const refIdx = ref ? this.children.indexOf(ref) : -1;
+        if (refIdx >= 0) this.children.splice(refIdx, 0, child);
+        else this.children.push(child);
+        child.parentNode = this;
+        appendCounts.set(child, (appendCounts.get(child) || 0) + 1);
+        return child;
+      },
+      addEventListener() {},
+      querySelector(sel) {
+        if (sel.startsWith('#')) return elements.get(sel.slice(1)) || null;
+        if (sel.startsWith('[data-cf-tile=')) return this.children.find(c => sel.includes(c.dataset?.cfTile || '__none__')) || null;
+        if (sel.startsWith('audio[data-peer-audio=')) return this.children.find(c => c.tagName === 'AUDIO' && sel.includes(c.dataset?.peerAudio || '__none__')) || null;
+        if (sel === '.cf-tile-vid') return this._vid || (this._vid = makeEl('video'));
+        if (sel === '.cf-tile-ava') return this._ava || (this._ava = makeEl('div'));
+        if (sel === '.cf-tile-foot') return this._foot || (this._foot = makeEl('div'));
+        if (sel === '.cf-tile-badges') return this._badges || (this._badges = makeEl('div'));
+        if (sel === '.cf-pin-btn') return this._pinBtn || (this._pinBtn = makeEl('button'));
+        return null;
+      },
+      querySelectorAll(sel) {
+        if (sel === '[data-cf-tile]') return this.children.filter(c => c.dataset?.cfTile);
+        return [];
+      }
+    };
+    if (id) elements.set(id, el);
+    return el;
+  };
+
+  class FakeMediaStream {
+    constructor(tracks = []) { this._tracks = [...tracks]; }
+    getTracks() { return [...this._tracks]; }
+    getVideoTracks() { return this._tracks.filter(t => t.kind === 'video'); }
+    getAudioTracks() { return this._tracks.filter(t => t.kind === 'audio'); }
+    addTrack(tr) { if (!this._tracks.includes(tr)) this._tracks.push(tr); }
+  }
+
+  let lastPc = null;
+  class FakeRTCPeerConnection {
+    constructor() {
+      this.signalingState = 'stable';
+      this.connectionState = 'connected';
+      this.iceConnectionState = 'connected';
+      this._transceivers = [];
+      lastPc = this;
+    }
+    getTransceivers() { return this._transceivers; }
+    getSenders() { return []; }
+    async setRemoteDescription() {}
+    async createAnswer() { return { type: 'answer', sdp: 'v=0' }; }
+    async setLocalDescription() {}
+    close() {}
+  }
+
+  const bodyEl = makeEl('body', 'body');
+  const mainEl = makeEl('div', 'main');
+  makeEl('div', 'app'); makeEl('div', 'list'); makeEl('div', 'km');
+
+  const sandbox = {
+    console, setTimeout, clearTimeout, setInterval: () => 0, clearInterval: () => {},
+    AbortController, TextDecoder, URL, URLSearchParams,
+    CSS: { escape: (s) => String(s) },
+    MediaStream: FakeMediaStream,
+    RTCPeerConnection: FakeRTCPeerConnection,
+    RTCSessionDescription: function (d) { return d; },
+    RTCIceCandidate: function (c) { return c; },
+    fetch: async () => ({ ok: true, json: async () => ({ ok: true }) }),
+    localStorage: { _m: {}, getItem(k) { return this._m[k] || null; }, setItem(k, v) { this._m[k] = String(v); }, removeItem(k) { delete this._m[k]; } },
+    sessionStorage: { _m: {}, getItem(k) { return this._m[k] || null; }, setItem(k, v) { this._m[k] = String(v); } },
+    navigator: { mediaDevices: null },
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    location: { origin: 'http://127.0.0.1:3000', hostname: '127.0.0.1', pathname: '/ku-message/', href: 'http://127.0.0.1:3000/ku-message/', hash: '#/conf/c1' },
+    history: { replaceState() {} },
+    document: {
+      title: '', visibilityState: 'visible', activeElement: null,
+      documentElement: { dataset: {}, lang: 'ru' },
+      body: bodyEl,
+      createElement: (tag) => makeEl(tag),
+      getElementById: (id) => elements.get(id) || null,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      addEventListener() {}, removeEventListener() {}
+    },
+    addEventListener() {}, removeEventListener() {}
+  };
+  sandbox.window = sandbox;
+  sandbox.self = sandbox;
+  vm.createContext(sandbox);
+
+  const root = path.join(__dirname, '..');
+  // Подгружаем conference.js с хуком для прямого юнит-теста маршрутизации треков и патча сетки
+  for (const rel of ['public/i18n.js', 'ku-message/core.js']) {
+    vm.runInContext(fs.readFileSync(path.join(root, rel), 'utf8'), sandbox, { filename: rel });
+  }
+  const confCode = fs.readFileSync(path.join(root, 'ku-message/conference.js'), 'utf8')
+    .replace('window.KUConf = {', 'window.__cfTest = { C, ensurePeer, handleSignal, routePeerRemoteTracks, patchStageAndGrid, mountActiveShell, syncMediaElements };\n  window.KUConf = {');
+  vm.runInContext(confCode, sandbox, { filename: 'ku-message/conference.js' });
+
+  vm.runInContext(`
+    M.token = 'tok';
+    M.user = { id: 'u_me', fio: 'Я Студент', role: 'student' };
+    window.__cfTest.C.joined = true;
+    window.__cfTest.C.activeId = 'c1';
+    window.__cfTest.C.viewedId = 'c1';
+    window.__cfTest.C.room = {
+      id: 'c1', title: 'Тест Демки и Камер', subjectTitle: 'Предмет', hostId: 'u_host',
+      mode: 'practice', status: 'live', participantCount: 2,
+      participants: [
+        { userId: 'u_host', fio: 'Преподаватель', role: 'teacher', isHost: true, micOn: true, camOn: true, screenOn: true },
+        { userId: 'u_me', fio: 'Я Студент', role: 'student', isHost: false, micOn: false, camOn: false, screenOn: false }
+      ]
+    };
+    window.__cfTest.mountActiveShell();
+  `, sandbox);
+
+  // Преподаватель сначала включил ДЕМОНСТРАЦИЮ (mid "0"), а потом КАМЕРУ (mid "1"), плюс аудио (mid "2")
+  const screenTrack = { id: 'tr-scr', kind: 'video', readyState: 'live', muted: false };
+  const camTrack = { id: 'tr-cam', kind: 'video', readyState: 'live', muted: false };
+  const audioTrack = { id: 'tr-aud', kind: 'audio', readyState: 'live', muted: false };
+
+  const entry = vm.runInContext(`window.__cfTest.ensurePeer('u_host')`, sandbox);
+  assert.ok(lastPc);
+  lastPc._transceivers = [
+    { mid: '0', currentDirection: 'recvonly', receiver: { track: screenTrack } },
+    { mid: '1', currentDirection: 'recvonly', receiver: { track: camTrack } },
+    { mid: '2', currentDirection: 'recvonly', receiver: { track: audioTrack } }
+  ];
+
+  // Получаем offer с midKinds: 0->screen, 1->cam (обратный порядок, который раньше путал камеру и экран!)
+  await vm.runInContext(`window.__cfTest.handleSignal({
+    from: 'u_host',
+    type: 'offer',
+    data: { type: 'offer', sdp: 'v=0' },
+    meta: { midKinds: { '0': 'screen', '1': 'cam' }, streamKinds: {}, trackKinds: {} }
+  })`, sandbox);
+
+  // Симулируем события ontrack (экран приходит первым, затем камера, затем аудио)
+  lastPc.ontrack({ track: screenTrack, transceiver: lastPc._transceivers[0], streams: [] });
+  lastPc.ontrack({ track: camTrack, transceiver: lastPc._transceivers[1], streams: [] });
+  lastPc.ontrack({ track: audioTrack, transceiver: lastPc._transceivers[2], streams: [] });
+
+  const remoteScreen = vm.runInContext(`window.__cfTest.C.remoteScreen.get('u_host')`, sandbox);
+  const remoteCam = vm.runInContext(`window.__cfTest.C.remoteCam.get('u_host')`, sandbox);
+  const remoteAudio = vm.runInContext(`window.__cfTest.C.remoteAudio.get('u_host')`, sandbox);
+  assert.equal(remoteScreen.getVideoTracks()[0].id, 'tr-scr', 'screen track must stay in remoteScreen even when negotiated first');
+  assert.equal(remoteCam.getVideoTracks()[0].id, 'tr-cam', 'camera track must stay in remoteCam even when negotiated second');
+  assert.equal(remoteAudio.getAudioTracks()[0].id, 'tr-aud', 'audio track must be routed to remoteAudio');
+
+  // Проверяем, что аудио-элемент смонтирован в постоянном #cfAudioBin в body (переживает переход в чаты/PiP)
+  const audioBin = elements.get('cfAudioBin');
+  assert.ok(audioBin && bodyEl.children.includes(audioBin), '#cfAudioBin must live on document.body');
+  assert.equal(audioBin.children.length, 1, 'remote audio element should be mounted inside #cfAudioBin');
+
+  // Проверяем, что на главной сцене показан экран преподавателя, а повторный patchStageAndGrid НЕ перевставляет существующие видеоплитки
+  vm.runInContext(`window.__cfTest.patchStageAndGrid(); window.__cfTest.syncMediaElements();`, sandbox);
+  const stageVid = elements.get('cfStageVideo');
+  assert.equal(stageVid.srcObject, remoteScreen, 'stage video should display screen share stream');
+
+  const gridEl = elements.get('cfGrid');
+  assert.equal(gridEl.children.length, 2);
+  const hostTile = gridEl.children[0];
+  const beforeMoves = appendCounts.get(hostTile);
+  vm.runInContext(`window.__cfTest.patchStageAndGrid(); window.__cfTest.syncMediaElements();`, sandbox);
+  vm.runInContext(`window.__cfTest.patchStageAndGrid(); window.__cfTest.syncMediaElements();`, sandbox);
+  assert.equal(appendCounts.get(hostTile), beforeMoves, 'existing participant tiles must not be re-appended/re-mounted when order is unchanged');
+
+  // Если прикрепить участника без камеры на сцену, отображается заглушка #cfStagePh
+  vm.runInContext(`
+    window.__cfTest.C.room.participants[0].screenOn = false;
+    window.__cfTest.C.pinnedId = 'u_me';
+    window.__cfTest.patchStageAndGrid();
+    window.__cfTest.syncMediaElements();
+  `, sandbox);
+  const stagePh = elements.get('cfStagePh');
+  assert.equal(stagePh.hidden, false, 'stage placeholder must be visible when pinned participant has camera off');
+  assert.equal(stageVid.hidden, true, 'stage video must be hidden when pinned participant has no video stream');
+});

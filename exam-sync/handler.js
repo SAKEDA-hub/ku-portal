@@ -32,16 +32,23 @@ function createExamSync({ base = '/exam-sync', dataFile, demo = false, seedFile 
   const audit = require('../server/audit').createAudit(directory);
   const mediaDirectory = postgres ? path.join(process.env.KU_FILE_STORAGE_DIR || directory, 'exam-media') : path.join(directory, 'exam-media');
   const mediaStore = createMediaStore(mediaDirectory, path.join(directory, 'backups'));
-  const setRoomSchedule = (roomId, patch) => {
+  let examWriteQueue = Promise.resolve();
+  const runExamWrite = (fn) => {
+    if (!postgres) return Promise.resolve(fn());
+    const task = examWriteQueue.catch(() => {}).then(fn);
+    examWriteQueue = task.catch(() => {});
+    return task;
+  };
+  const setRoomSchedule = (roomId, patch) => runExamWrite(async () => {
     const existing = db.rooms.get(roomId);
     if (!existing) return null;
     const next = nextDb();
     const updated = { ...existing, ...patch };
     next.rooms.set(roomId, updated);
-    persist(next);
+    await persist(next);
     return updated;
-  };
-  const clearStudentTimers = (studentId, roomId) => {
+  });
+  const clearStudentTimers = (studentId, roomId) => runExamWrite(async () => {
     let changed = false;
     const next = nextDb();
     for (const [key, tm] of next.timers) {
@@ -50,10 +57,22 @@ function createExamSync({ base = '/exam-sync', dataFile, demo = false, seedFile 
         changed = true;
       }
     }
-    if (changed) persist(next);
+    if (changed) await persist(next);
     return changed;
-  };
-  const proctorHub = createProctorHub({ directory, getDb: () => db, setRoomSchedule, clearStudentTimers });
+  });
+  const clearRoomTimers = (roomId) => runExamWrite(async () => {
+    let changed = false;
+    const next = nextDb();
+    for (const [key, tm] of next.timers) {
+      if (tm && tm.roomId === roomId) {
+        next.timers.delete(key);
+        changed = true;
+      }
+    }
+    if (changed) await persist(next);
+    return changed;
+  });
+  const proctorHub = createProctorHub({ directory, getDb: () => db, setRoomSchedule, clearStudentTimers, clearRoomTimers });
   const index = fs.readFileSync(path.join(__dirname, 'index.html'));
   const policy = htmlPolicy(index);
   const store = postgres ? null : createStore({ file: dataFile, backupDir: path.join(directory, 'backups'), space: 0, valid,
@@ -215,7 +234,8 @@ const canonicalGroup = value => {
       next.tests.set(testId, test);
       next.rooms.set(roomId, { id: roomId, title: `Экзамен — ${course.name}`,
         description: `Плановый демонстрационный экзамен курса для группы ${course.group}. Преподаватель: ${teacher.fio}.`,
-        ownerId: course.teacherId, groups: [course.group], test: { on: true, testIds: [testId], max: 3 },
+        ownerId: course.teacherId, groups: [course.group],
+        test: { on: true, testIds: [testId], max: 3 }, writing: { on: false }, speaking: { on: false },
         open: false, startAt: startsAt, endAt: startsAt + 2 * 3600_000, createdAt: now, demoKey: key });
     }
   }
@@ -515,16 +535,24 @@ const canonicalGroup = value => {
     if (route === '/api/sync' && body.changes.grades) audit('exam.grades', user.id, 'grades');
     return json(res, { ...current(s), ...result });
   }
-  handle.openRooms = user => [...db.rooms.values()].filter(room => {
-    if (!room.open) return false;
-    const groups = Array.isArray(room.groups) && room.groups.length ? room.groups
-      : Array.isArray(room.subgroups) ? room.subgroups : [];
-    if (user?.role === 'teacher') {
-      return room.ownerId === user.id;
-    }
-    if (!groups.length) return true;
-    return groups.some(group => canonicalGroup(group) === canonicalGroup(user?.group));
-  }).map(room => ({ id: room.id, title: room.title }));
+  handle.openRooms = user => {
+    const now = Date.now();
+    return [...db.rooms.values()].filter(room => {
+      if (!room || room.closedEarly) return false;
+      const hasRange = Number.isFinite(room.startAt) || Number.isFinite(room.endAt);
+      const isOpen = hasRange
+        ? (!Number.isFinite(room.startAt) || now >= room.startAt) && (!Number.isFinite(room.endAt) || now < room.endAt)
+        : room.open === true || (room.durMode === 'none' && room.open !== false);
+      if (!isOpen) return false;
+      const groups = Array.isArray(room.groups) && room.groups.length ? room.groups
+        : Array.isArray(room.subgroups) ? room.subgroups : [];
+      if (user?.role === 'teacher') {
+        return room.ownerId === user.id;
+      }
+      if (!groups.length) return true;
+      return groups.some(group => canonicalGroup(group) === canonicalGroup(user?.group));
+    }).map(room => ({ id: room.id, title: room.title }));
+  };
   handle.seedPortalTestExams = seedPortalTestExams;
   handle.ready = ready;
   handle.close = async () => { await sessionSaveQueue; await postgres?.close(); };

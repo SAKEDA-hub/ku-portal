@@ -102,7 +102,7 @@ async function main() {
         await client.query(`INSERT INTO portal.users(id,role,login,email,password_hash,password_salt,password_algorithm,group_code,program,first_name,last_name,department,created_at,attributes)
           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'ku',$9,$10,$11,$12,$13::jsonb)`, [
           account.id, account.role, account.login, account.email, account.passHash, account.salt, account.passAlgo,
-          account.role === 'student' ? account.group : null, account.first, account.last, production ? 'KU Portal' : 'Staging', new Date(), JSON.stringify({ synthetic: true, accountKind: account.kind || account.role }),
+          account.role === 'student' ? account.group : null, account.first, account.last, production ? 'KU Portal' : 'Staging', new Date(), JSON.stringify({ synthetic: true, fio: `${account.last} ${account.first}`, accountKind: account.kind || account.role }),
         ]);
         await client.query('INSERT INTO portal.access_grants(user_id,grant_hash) VALUES ($1,$2)', [account.id, crypto.randomBytes(16).toString('hex')]);
       }
@@ -146,9 +146,46 @@ async function main() {
           VALUES ($1,$1,$2,$3,$4,$5,$6,$7,$8::jsonb)`, [account.id, account.login, `${account.first} ${account.last}`, account.role, account.passHash, account.salt, account.passAlgo, JSON.stringify({ synthetic: true })]);
       }
       await client.query(`INSERT INTO exam_sync.tests(id,owner_id,title,kind,definition,updated_at)
-        VALUES ('seed-exam-test','tch_1','Демонстрационный тест по английскому','quiz',$1::jsonb,now())`, [JSON.stringify({ synthetic: true, questions: [{ id: 'q1', type: 'choice', text: 'Select the correct greeting', options: ['Hello', 'Goodbye'], answer: 0 }] })]);
+        VALUES ('test-session-check-1','tch_1','Тестовый экзамен для проверки сессии','test',$1::jsonb,now())`, [JSON.stringify({
+        id: 'test-session-check-1',
+        ownerId: 'tch_1',
+        title: 'Тестовый экзамен для проверки сессии',
+        description: 'Пробный экзамен без расписания и ограничения по времени — график задаётся преподавателем вручную.',
+        examType: 'session',
+        timeLimit: 0,
+        passPercent: 60,
+        shuffle: false,
+        showAnswers: true,
+        synthetic: true,
+        questions: [
+          { id: 'q1', type: 'single', text: 'Какой протокол используется для защищённой передачи данных в браузере (и обязателен для камеры)?', options: ['HTTP', 'HTTPS', 'FTP', 'Telnet'], correct: 1, points: 2 },
+          { id: 'q2', type: 'tf', text: 'Во время онлайн-сессии преподаватель допускает студентов через зал ожидания.', correct: true, points: 2 },
+          { id: 'q3', type: 'multi', text: 'Выберите элементы, которые проверяются при входе в экзаменационную сессию на ПК:', options: ['Веб-камера', 'Весь экран устройства', 'Доступ к принтеру', 'Согласие на прокторинг'], correct: [0, 1, 3], points: 2 },
+          { id: 'q4', type: 'input', text: 'Сколько будет 7 × 8? Введите число.', answers: ['56'], points: 2 },
+          { id: 'q5', type: 'gaps', text: 'Заполните пропуск в предложении.', body: 'Столица Казахстана — [Астана].', points: 2, caseSensitive: false },
+        ],
+      })]);
       await client.query(`INSERT INTO exam_sync.rooms(id,owner_id,title,starts_at,ends_at,room_data)
-        VALUES ('seed-exam-room','tch_1','Демонстрационная сессия',now()+interval '7 days',now()+interval '8 days',$1::jsonb)`, [JSON.stringify({ synthetic: true, testId: 'seed-exam-test', group: groups[0] })]);
+        VALUES ('room-session-check-1','tch_1','Тестовая сессия (проверка)',NULL,NULL,$1::jsonb)`, [JSON.stringify({
+        id: 'room-session-check-1',
+        ownerId: 'tch_1',
+        title: 'Тестовая сессия (проверка)',
+        description: 'Новая тестовая сессия без графика и ограничения по времени — время и расписание задаются вручную.',
+        forSession: true,
+        open: true,
+        durMode: 'none',
+        examStart: '',
+        startAt: null,
+        endAt: null,
+        groups: [],
+        subgroups: [],
+        courses: [],
+        createdAt: Date.now(),
+        test: { on: true, testIds: ['test-session-check-1'], max: 10 },
+        writing: { on: false, prompt: '', minWords: 0, max: 0, minutes: 0 },
+        speaking: { on: false, prompt: '', minutes: 5, max: 0, order: 'after' },
+        synthetic: true,
+      })]);
 
       for (const student of accounts.filter(row => row.role === 'student')) {
         const match = /^(\D+)(\d{4})-(\d+)$/.exec(student.group);

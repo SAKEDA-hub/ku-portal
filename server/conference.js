@@ -18,9 +18,17 @@ const MAX_CONF_HISTORY = 40;
 const MAX_SIGNAL_BYTES = 64 * 1024;
 const STALE_PEER_MS = 45_000;
 
-const ICE_SERVERS = [
-  { urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] }
-];
+const ICE_SERVERS = (() => {
+  if (process.env.KU_ICE_SERVERS) {
+    try {
+      const parsed = JSON.parse(process.env.KU_ICE_SERVERS);
+      if (Array.isArray(parsed) && parsed.length) return parsed;
+    } catch {}
+  }
+  return [
+    { urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302', 'stun:stun2.l.google.com:19302'] }
+  ];
+})();
 
 const clip = (s, n) => String(s == null ? '' : s).trim().slice(0, n);
 
@@ -267,9 +275,10 @@ function createConferences(ctx) {
       const micOn = typeof body.micOn === 'boolean' ? body.micOn : defaultMic;
       const camOn = typeof body.camOn === 'boolean' ? body.camOn : false;
       const existing = r.peers.get(u.id);
+      const displayFio = u.fio || [u.lastName, u.firstName, u.middleName].filter(Boolean).join(' ') || u.login || u.id;
       const peer = {
         userId: u.id,
-        fio: u.fio,
+        fio: displayFio,
         role: u.role,
         group: u.group || '',
         micOn,

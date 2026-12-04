@@ -129,11 +129,49 @@ function createMessages(ctx) {
     }
     return { unread, last };
   }
-  function markRead(u, ch) {
+  function latestAtInChannel(db, ch) {
+    let max = 0;
+    if (ch.startsWith('s:')) {
+      for (const m of db.chat.materials) if (m.ch === ch && m.at > max) max = m.at;
+      for (const t of db.chat.tasks) if (t.ch === ch && t.at > max) max = t.at;
+    } else {
+      for (const m of db.chat.msgs) if (m.ch === ch && m.at > max) max = m.at;
+    }
+    return max;
+  }
+  function markRead(u, ch, force = false) {
     const db = store();
     db.chat.reads[u.id] = db.chat.reads[u.id] || {};
-    db.chat.reads[u.id][ch] = Date.now();
+    const prev = db.chat.reads[u.id][ch] || 0;
+    const latest = force ? Date.now() : latestAtInChannel(db, ch);
+    if (!force && (!latest || prev >= latest)) return 0;
+    const now = Math.max(Date.now(), latest);
+    db.chat.reads[u.id][ch] = now;
+    return now;
   }
+  /* Лёгкий SSE-поток для мгновенной доставки сообщений, прочтения и обновлений KU Message */
+  const msgStreams = new Set(); // { res, userId }
+  function sendSse(res, event, data) {
+    try { res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`); } catch {}
+  }
+  function notifyUsers(userIds, event, data) {
+    if (!msgStreams.size) return;
+    const targets = new Set((userIds || []).filter(Boolean));
+    if (!targets.size) return;
+    for (const c of [...msgStreams]) {
+      if (!targets.has(c.userId)) continue;
+      try {
+        c.res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+      } catch {
+        msgStreams.delete(c);
+      }
+    }
+  }
+  setInterval(() => {
+    for (const c of [...msgStreams]) {
+      try { c.res.write(': ping\n\n'); } catch { msgStreams.delete(c); }
+    }
+  }, 25_000).unref();
   function notifySubject(sub, item) {
     const db = getDB();
     const groups = new Set(subjectGroups(sub));
@@ -409,15 +447,36 @@ function createMessages(ctx) {
 
   async function message(p, req, res, u, body, url) {
     const db = store();
+    if (p === '/api/message/events' && req.method === 'GET') {
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'Connection': 'keep-alive',
+        'X-Accel-Buffering': 'no',
+      });
+      const mine = [...msgStreams].filter((c) => c.userId === u.id);
+      while (mine.length >= 6) {
+        const old = mine.shift();
+        try { old.res.end(); } catch {}
+        msgStreams.delete(old);
+      }
+      const client = { res, userId: u.id };
+      msgStreams.add(client);
+      sendSse(res, 'connected', { ok: true });
+      req.on('close', () => msgStreams.delete(client));
+      return true;
+    }
     if (p === '/api/message/list' && req.method === 'GET') return ok(res, listView(db, u));
     if (p === '/api/message/overview' && req.method === 'GET') return ok(res, overview(db, u));
     if (p === '/api/message/open' && req.method === 'GET') {
       const ch = url.searchParams.get('ch'), a = access(u, ch);
       if (!a.ok) return bad(res, 403, 'Нет доступа');
-      markRead(u, ch); markDirty();
+      const readTs = markRead(u, ch);
+      if (readTs) markDirty();
       if (a.kind === 'space') return ok(res, spaceView(db, ch, a));
       // «прочитано» — только если оба разрешили отметки о прочтении
       const receipts = settingsOf(u).readReceipts && settingsOf(a.other).readReceipts;
+      if (readTs && receipts) notifyUsers([a.other.id], 'dm_read', { ch, by: u.id, at: readTs });
       return ok(res, { kind: 'dm', other: person(a.other), otherRead: receipts ? ((db.chat.reads[a.other.id] || {})[ch] || 0) : null, items: db.chat.msgs.filter((m) => m.ch === ch).slice(-300).map(pubMsg) });
     }
     if (p === '/api/message/send' && req.method === 'POST') {
@@ -429,15 +488,19 @@ function createMessages(ctx) {
       if (!text && !file) return bad(res, 400, 'Пустое сообщение');
       const m = { id: nid('msg'), ch, from: u.id, text, file, at: Date.now() };
       db.chat.msgs.push(m);
-      markRead(u, ch);
+      markRead(u, ch, true);
       pushInbox(a.other, { type: 'msg', ch, from: u.fio, text: text.slice(0, 80) || (file ? file.name : '') }); // ch — открыть этот чат по уведомлению
       saveDB();
-      return ok(res, { item: pubMsg(m) });
+      const item = pubMsg(m);
+      notifyUsers([u.id, a.other.id], 'dm_msg', { ch, item });
+      return ok(res, { item });
     }
     if (p === '/api/message/delete' && req.method === 'POST') {
       const m = db.chat.msgs.find((x) => x.id === body.id);
       if (!m || m.from !== u.id) return bad(res, 403, 'Удалить можно только своё сообщение');
       db.chat.msgs = db.chat.msgs.filter((x) => x !== m); saveDB();
+      const d = /^d:([^:]+):([^:]+)$/.exec(m.ch || '');
+      if (d) notifyUsers([d[1], d[2]], 'dm_del', { ch: m.ch, id: m.id });
       return ok(res);
     }
     if (p === '/api/message/material' && req.method === 'POST') return postMaterial(db, u, body, res);
@@ -511,6 +574,7 @@ function createMessages(ctx) {
     return false;
   };
   handle.seedDemoMaterials = seedDemoMaterials;
+  handle.notifyUsers = notifyUsers;
   return handle;
 }
 

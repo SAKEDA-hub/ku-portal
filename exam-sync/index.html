@@ -1841,11 +1841,20 @@ function freshDB(){
 function normRoom(r){
   const n = newRoom();
   const legacyOrder = !(r.speaking && r.speaking.order); // старые комнаты: спикинг после теста и письма, как было
-  ['test','reading','listening','writing','speaking'].forEach(k => { r[k] = Object.assign({}, n[k], r[k] || {}); });
+  ['test','reading','listening','writing','speaking'].forEach(k => {
+    const raw = r[k];
+    r[k] = Object.assign({}, n[k], raw || {});
+    if(!raw && (k === 'writing' || k === 'speaking')) r[k].on = false;
+  });
   if(legacyOrder) r.speaking.order = 'after';
   if(!Array.isArray(r.test.testIds)) r.test.testIds = [];
   if(!Array.isArray(r.courses)) r.courses = [];
-  if(!Array.isArray(r.subgroups)) r.subgroups = [];
+  if(!Array.isArray(r.subgroups) || !r.subgroups.length){
+    r.subgroups = Array.isArray(r.groups) ? r.groups.slice() : [];
+  }
+  if(!Array.isArray(r.groups) || !r.groups.length){
+    r.groups = r.subgroups.slice();
+  }
   if(typeof r.examStart !== 'string') r.examStart = '';
   // прежний формат: начало/окончание строками локального времени → метки времени
   if(!('startAt' in r) || !('endAt' in r)){ const s = parseLocal(r.examStart), e = parseLocal(r.examEnd); r.startAt = isNaN(s) ? null : s; r.endAt = isNaN(e) ? null : e; }
@@ -1932,8 +1941,10 @@ const studentLogin = (f, y, g, n) => `${f}-${y}-${g}g-${n}`;
 function courseNo(y){ const d = new Date(), yy = d.getFullYear() % 100, acad = d.getMonth() >= 8 ? yy : yy - 1; return acad - y + 1; }
 const courseLabel = y => { const n = courseNo(y); return n >= 1 && n <= 6 ? n + ' ' + L('курс', 'year', 'курс') : ''; };
 const portalGroupCode = value => {
-  const m = /^(ИСУ|БТ|ISU|BT|BM|BD)-?(20\d{2}|\d{2})-(\d+)$/.exec(String(value || '').normalize('NFKC').trim().toUpperCase());
-  if (!m) return '';
+  const clean = String(value || '').normalize('NFKC').replace(/\s+/g, '').toUpperCase();
+  if (!clean) return '';
+  const m = /^(ИСУ|БТ|ISU|BT|BM|BD)-?(20\d{2}|\d{2})-(\d+)$/.exec(clean);
+  if (!m) return clean;
   const faculty = ({ ISU:'ИСУ', BT:'БТ' })[m[1]] || m[1];
   return groupCode(faculty, Number(m[2]) % 100, Number(m[3]));
 };
@@ -1993,7 +2004,10 @@ const roomEndTs = r => Number.isFinite(r.endAt) ? r.endAt : NaN;
 function roomWindow(r, now = Date.now()){
   const start = roomStartTs(r), end = roomEndTs(r), hasStart = !isNaN(start), hasEnd = !isNaN(end);
   if(r && r.closedEarly) return { state:'ended', start, end: Number.isFinite(r.endedAt) ? r.endedAt : (hasEnd ? end : now - 1000), hasStart, hasEnd:true };
-  if(!hasStart && !hasEnd) return { state:'always', start, end, hasStart, hasEnd };
+  if(!hasStart && !hasEnd){
+    if(r && r.open === false) return { state:'ended', start, end: now - 1000, hasStart, hasEnd:false };
+    return { state:'always', start, end, hasStart, hasEnd };
+  }
   if(hasStart && now < start) return { state:'soon', start, end, hasStart, hasEnd };
   if(hasEnd && now >= end) return { state:'ended', start, end, hasStart, hasEnd };
   return { state:'open', start, end, hasStart, hasEnd };
@@ -5029,8 +5043,15 @@ const ACT = {
     else ask(L('Сдать работу?', 'Submit your work?', 'Жұмысты тапсыру керек пе?'), L('После сдачи изменить текст будет нельзя.', 'You won’t be able to edit it after submitting.', 'Тапсырғаннан кейін мәтінді өзгерту мүмкін болмайды.'), L('Сдать', 'Submit', 'Тапсыру'), doIt);
   },
   // очередь на спикинг
-  startWriting: el => { const r = roomById(el.dataset.room); if(!r || !roomAccess(r) || !roomForUser(r, ME) || writingFor(r.id, ME.id) || progress(r, ME.id).firstLock) return;
-    tmStart(r.id, 'writing', '', +r.writing.minutes || 0, r.title); render(); const e = document.getElementById('essay'); if(e) e.focus(); },
+  startWriting: async el => {
+    const r = roomById(el.dataset.room);
+    if(!r || !roomAccess(r) || !roomForUser(r, ME) || writingFor(r.id, ME.id) || progress(r, ME.id).firstLock) return;
+    if(ME.role === 'student' && window.KUProctorGuard){
+      const ready = await window.KUProctorGuard.ensureReady({ roomId:r.id, testId:'', examTitle:r.title });
+      if(!ready) return;
+    }
+    tmStart(r.id, 'writing', '', +r.writing.minutes || 0, r.title); render(); const e = document.getElementById('essay'); if(e) e.focus();
+  },
   joinQueue: el => addToQueue(el.dataset.room, ME.id),
   leaveQueue: el => { const q = qById(el.dataset.id); if(!q || q.status !== 'waiting') return; ask(L('Выйти из очереди?', 'Leave the queue?', 'Кезектен шығу керек пе?'), '', L('Выйти', 'Leave', 'Шығу'), () => { D.queue = D.queue.filter(x => x !== q); persist(); render(); }); },
   qAdd: el => addToQueue(el.dataset.room, el.dataset.user),

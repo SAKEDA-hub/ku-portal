@@ -59,7 +59,7 @@ function stripFrames(rec) {
  * - зал ожидания до старта и отдельный допуск опоздавших (без лишнего PIN-кода)
  * - парная видеозапись (камера + демонстрация экрана) + снимки камеры и экрана в момент нарушения
  */
-function createProctorHub({ directory, getDb = null, setRoomSchedule = null, clearStudentTimers = null }) {
+function createProctorHub({ directory, getDb = null, setRoomSchedule = null, clearStudentTimers = null, clearRoomTimers = null }) {
   const violationsFile = path.join(directory, 'exam-proctor-violations.json');
   const recordingsIndexFile = path.join(directory, 'exam-proctor-recordings.json');
   const gatesFile = path.join(directory, 'exam-proctor-gates.json');
@@ -207,6 +207,7 @@ function createProctorHub({ directory, getDb = null, setRoomSchedule = null, cle
     if (!record) return false;
     const db = typeof getDb === 'function' ? getDb() : null;
     if (!db || !db.rooms) return true;
+    if (record.roomId && !db.rooms.has(record.roomId)) return false;
     if (record.ownerId) return record.ownerId === teacher.id;
     if (record.roomId) {
       const room = db.rooms.get(record.roomId);
@@ -263,16 +264,31 @@ function createProctorHub({ directory, getDb = null, setRoomSchedule = null, cle
     };
   }
 
+  function groupCode(value) {
+    const text = String(value || '').normalize('NFKC').replace(/\s+/g, '').toUpperCase();
+    const match = /^(ИСУ|БТ|ISU|BT|BM|BD)-?(20\d{2}|\d{2})-(\d+)$/.exec(text);
+    if (!match) return text;
+    const faculty = ({ ISU: 'ИСУ', BT: 'БТ' })[match[1]] || match[1];
+    return faculty + '-' + String(Number(match[2]) % 100).padStart(2, '0') + '-' + String(Number(match[3]));
+  }
+
+  function roomAllowsStudent(room, student) {
+    if (!room) return false;
+    const groups = Array.isArray(room.groups) && room.groups.length ? room.groups
+      : Array.isArray(room.subgroups) && room.subgroups.length ? room.subgroups : [];
+    if (!groups.length) return true;
+    const stGroup = groupCode(student?.portalGroup || student?.group || '');
+    return groups.some(g => groupCode(g) === stGroup);
+  }
+
   function publicGatesForUser(user) {
     const out = {};
     const db = typeof getDb === 'function' ? getDb() : null;
     const now = Date.now();
-    const roomIds = new Set([...gates.keys()]);
-    if (db && db.rooms) {
-      for (const r of db.rooms.values()) roomIds.add(r.id);
-    }
+    const hasDbRooms = Boolean(db && db.rooms);
+    const roomIds = new Set(hasDbRooms ? [...db.rooms.keys()] : [...gates.keys()]);
     for (const roomId of roomIds) {
-      const room = db && db.rooms ? db.rooms.get(roomId) : null;
+      const room = hasDbRooms ? db.rooms.get(roomId) : null;
       const roomEnded = Boolean(room && (room.closedEarly || (Number.isFinite(room.endAt) && room.endAt <= now)));
       const stored = gates.get(roomId);
       const gate = stored
@@ -290,7 +306,7 @@ function createProctorHub({ directory, getDb = null, setRoomSchedule = null, cle
         };
       if (user.role === 'teacher') {
         if (teacherCanManageRoom(user, roomId)) out[roomId] = serializeGateForTeacher(gate);
-      } else {
+      } else if (!room || roomAllowsStudent(room, user)) {
         out[roomId] = serializeGateForStudent(gate, user.id);
       }
     }
@@ -331,7 +347,7 @@ function createProctorHub({ directory, getDb = null, setRoomSchedule = null, cle
       .slice(0, limit);
   }
 
-  function recordAnnulment({ roomId, studentId, studentName, group, examTitle, part = 'test', reason = 'session_expired' }) {
+  function recordAnnulment({ roomId, studentId, studentName, group, examTitle, part = 'test', reason = 'session_expired', skipClearTimer = false }) {
     if (!roomId || !studentId) return null;
     const existing = annulled.find(a => a.roomId === roomId && a.studentId === studentId && a.part === part);
     if (existing) return existing;
@@ -350,14 +366,14 @@ function createProctorHub({ directory, getDb = null, setRoomSchedule = null, cle
     annulled.unshift(entry);
     if (annulled.length > 400) annulled.length = 400;
     saveAnnulled();
-    if (typeof clearStudentTimers === 'function') {
-      try { clearStudentTimers(studentId, roomId); } catch {}
+    if (!skipClearTimer && typeof clearStudentTimers === 'function') {
+      try { Promise.resolve(clearStudentTimers(studentId, roomId)).catch(() => {}); } catch {}
     }
     broadcastToTeachers('work_annulled', entry, entry);
     return entry;
   }
 
-  function expireRoomSession(roomId, reason = 'session_expired') {
+  async function expireRoomSession(roomId, reason = 'session_expired') {
     const now = Date.now();
     const db = typeof getDb === 'function' ? getDb() : null;
     const room = db && db.rooms ? db.rooms.get(roomId) : null;
@@ -404,15 +420,16 @@ function createProctorHub({ directory, getDb = null, setRoomSchedule = null, cle
           group: st.group,
           examTitle: st.examTitle || (room ? room.title : 'Сессия'),
           part: st.kind === 'exam' ? 'exam' : 'test',
-          reason
+          reason,
+          skipClearTimer: true
         });
         broadcastToTeachers('student_update', stripFrames(st), st);
         annulledCount += 1;
       }
     }
 
-    // Также чистим незавершённые серверные таймеры по этой комнате (тест / письмо)
-    if (db && db.timers && typeof clearStudentTimers === 'function') {
+    // Также чистим незавершённые серверные таймеры по этой комнате одной транзакцией (тест / письмо)
+    if (db && db.timers) {
       const staleTimers = [...db.timers.values()].filter(tm => tm && tm.roomId === roomId);
       for (const tm of staleTimers) {
         const u = db.users ? db.users.get(tm.userId) : null;
@@ -423,9 +440,19 @@ function createProctorHub({ directory, getDb = null, setRoomSchedule = null, cle
           group: u ? (u.portalGroup || u.group || '') : '',
           examTitle: tm.title || (room ? room.title : 'Сессия'),
           part: tm.part || 'test',
-          reason
+          reason,
+          skipClearTimer: true
         });
         annulledCount += 1;
+      }
+      if (staleTimers.length) {
+        if (typeof clearRoomTimers === 'function') {
+          try { await clearRoomTimers(roomId); } catch {}
+        } else if (typeof clearStudentTimers === 'function') {
+          for (const tm of staleTimers) {
+            try { await clearStudentTimers(tm.userId, roomId); } catch {}
+          }
+        }
       }
     }
 
@@ -569,7 +596,7 @@ function createProctorHub({ directory, getDb = null, setRoomSchedule = null, cle
         const hasTimers = db.timers && [...db.timers.values()].some(tm => tm && tm.roomId === room.id);
         const hasWaiting = gate && Object.values(gate.entries || {}).some(e => e.status === 'waiting');
         if ((gate && gate.phase !== 'ended') || hasActive || hasTimers || hasWaiting) {
-          expireRoomSession(room.id, 'deadline_reached');
+          expireRoomSession(room.id, 'deadline_reached').catch(() => {});
         }
       }
     }
@@ -747,11 +774,24 @@ function createProctorHub({ directory, getDb = null, setRoomSchedule = null, cle
       const body = await readJson(req, 8192);
       const roomId = String(body.roomId || '').trim();
       if (!SAFE_ROOM_ID_RE.test(roomId)) throw new HttpError(400, 'Некорректная комната');
-      const gate = ensureGate(roomId);
       const db = typeof getDb === 'function' ? getDb() : null;
       const room = db && db.rooms ? db.rooms.get(roomId) : null;
-      if (gate.phase === 'ended' || (room && Number.isFinite(room.endAt) && room.endAt <= Date.now())) {
+      if (db && db.rooms && !room) {
+        throw new HttpError(404, 'Сессия не найдена');
+      }
+      if (room && !roomAllowsStudent(room, user)) {
+        throw new HttpError(403, 'Эта сессия назначена другим группам');
+      }
+      const gate = ensureGate(roomId);
+      const now = Date.now();
+      if (gate.phase === 'ended' || (room && (room.closedEarly || (Number.isFinite(room.endAt) && room.endAt <= now)))) {
         throw new HttpError(403, 'Сессия уже завершена и закрыта');
+      }
+      if (room && Number.isFinite(room.startAt) && now < room.startAt) {
+        throw new HttpError(403, 'Сессия ещё не началась');
+      }
+      if (room && room.open === false && !Number.isFinite(room.startAt) && !Number.isFinite(room.endAt)) {
+        throw new HttpError(403, 'Сессия пока закрыта преподавателем');
       }
       const existing = gate.entries[user.id];
 
@@ -866,9 +906,9 @@ function createProctorHub({ directory, getDb = null, setRoomSchedule = null, cle
         gate.entries = {};
       } else if (action === 'end_session') {
         if (typeof setRoomSchedule === 'function') {
-          setRoomSchedule(roomId, { open: false, endAt: now - 1000, closedEarly: true, endedAt: now });
+          await setRoomSchedule(roomId, { open: false, endAt: now - 1000, closedEarly: true, endedAt: now });
         }
-        const resEnd = expireRoomSession(roomId, 'teacher_ended');
+        const resEnd = await expireRoomSession(roomId, 'teacher_ended');
         return json(res, {
           ok: true,
           gate: serializeGateForTeacher(resEnd.gate),
@@ -917,7 +957,8 @@ function createProctorHub({ directory, getDb = null, setRoomSchedule = null, cle
       if (body.cameraActive !== true) {
         throw new HttpError(403, 'Включённая камера обязательна для прохождения онлайн-экзамена');
       }
-      if (body.screenSurface && body.screenSurface !== 'monitor') {
+      const isMobileOnly = body.deviceType === 'mobile' && !body.screenShareActive && body.screenSurface === 'mobile';
+      if (body.screenSurface && body.screenSurface !== 'monitor' && !isMobileOnly) {
         throw new HttpError(403, 'Для демонстрации необходимо выбрать весь экран устройства');
       }
       const consentAt = savedConsent?.acceptedAt || Date.now();

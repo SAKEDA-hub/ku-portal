@@ -53,9 +53,35 @@
     stageFit: 'contain',
     expanded: false,
     ending: false,
+    busyMic: false,
+    busyCam: false,
+    busyScreen: false,
     unreadChat: 0,
     shellMounted: false
   };
+
+  function ensureAudioBin() {
+    let bin = document.getElementById('cfAudioBin');
+    if (!bin && document.body) {
+      bin = document.createElement('div');
+      bin.id = 'cfAudioBin';
+      bin.hidden = true;
+      document.body.appendChild(bin);
+    }
+    return bin;
+  }
+  function removeRemoteAudioEl(uid) {
+    const bin = document.getElementById('cfAudioBin');
+    if (!bin) return;
+    const el = bin.querySelector(`audio[data-cf-aud="${CSS.escape(uid)}"]`);
+    if (el) { try { el.srcObject = null; } catch {} el.remove(); }
+  }
+  function clearAudioBin() {
+    const bin = document.getElementById('cfAudioBin');
+    if (!bin) return;
+    bin.querySelectorAll('audio').forEach(a => { try { a.srcObject = null; } catch {} });
+    bin.remove();
+  }
 
   const modeMeta = (m) => CONF_MODES[m] || CONF_MODES.audio_lecture;
   const basePath = () => window.KU_BASE_PATH || '';
@@ -620,6 +646,7 @@
     C.remoteAudio.clear();
     C.remoteCam.clear();
     C.remoteScreen.clear();
+    clearAudioBin();
     clearAllAnalysers();
     C.speaking.clear();
 
@@ -783,6 +810,7 @@
     if (ev === 'peer_left' && d.userId) {
       closePeer(d.userId);
       C.remoteAudio.delete(d.userId);
+      removeRemoteAudioEl(d.userId);
       C.remoteCam.delete(d.userId);
       C.remoteScreen.delete(d.userId);
       removeAnalyser(d.userId);
@@ -850,13 +878,24 @@
   }
 
   /* ============================== WebRTC Multi-Track (одновременная камера + экран!) ============================== */
-  function buildTrackMeta() {
+  function buildTrackMeta(entry) {
     const trackKinds = {};
+    const streamKinds = {};
+    const midKinds = {};
     const camTr = C.camOn ? liveTrack(C.camStream, 'video') : null;
     const scrTr = C.screenOn ? liveTrack(C.screenStream, 'video') : null;
     if (camTr) trackKinds[camTr.id] = 'cam';
     if (scrTr) trackKinds[scrTr.id] = 'screen';
-    return { trackKinds };
+    if (C.camOn && C.camStream && C.camStream.id) streamKinds[C.camStream.id] = 'cam';
+    if (C.screenOn && C.screenStream && C.screenStream.id) streamKinds[C.screenStream.id] = 'screen';
+    if (entry && entry.pc && typeof entry.pc.getTransceivers === 'function') {
+      for (const tx of entry.pc.getTransceivers()) {
+        if (!tx || tx.mid == null || !tx.sender) continue;
+        if (entry.camSender && tx.sender === entry.camSender && camTr) midKinds[String(tx.mid)] = 'cam';
+        else if (entry.screenSender && tx.sender === entry.screenSender && scrTr) midKinds[String(tx.mid)] = 'screen';
+      }
+    }
+    return { trackKinds, streamKinds, midKinds };
   }
 
   function sendSignal(to, type, data, meta) {
@@ -864,6 +903,30 @@
     const body = { confId: C.activeId, to, type, data };
     if (meta) body.meta = meta;
     api('/message/conf/signal', { method: 'POST', body }).catch(() => {});
+  }
+
+  async function negotiatePeer(peerId, entry) {
+    const pc = entry && entry.pc;
+    if (!pc || pc.signalingState === 'closed') return;
+    if (entry.makingOffer || pc.signalingState !== 'stable') {
+      entry.pendingNegotiation = true;
+      return;
+    }
+    try {
+      entry.makingOffer = true;
+      entry.pendingNegotiation = false;
+      await pc.setLocalDescription();
+      if (pc.localDescription) {
+        sendSignal(peerId, 'offer', { sdp: pc.localDescription.sdp, type: pc.localDescription.type }, buildTrackMeta(entry));
+      }
+    } catch {}
+    finally {
+      entry.makingOffer = false;
+      if (entry.pendingNegotiation && pc.signalingState === 'stable') {
+        entry.pendingNegotiation = false;
+        negotiatePeer(peerId, entry);
+      }
+    }
   }
 
   function syncPeerTracks(entry) {
@@ -925,34 +988,57 @@
   function routePeerRemoteTracks(peerId, entry) {
     const peerInfo = C.room && (C.room.participants || []).find(p => p.userId === peerId);
     const liveAudioTracks = [];
-    const liveVideoTracks = [];
-    for (const tr of entry.remoteTracks.values()) {
-      if (tr.readyState !== 'live') continue;
+    const liveVideoItems = [];
+
+    // Убираем треки, чьи transceiver'ы перестали принимать (после removeTrack на стороне отправителя)
+    if (entry.pc && typeof entry.pc.getTransceivers === 'function') {
+      const inactiveMids = new Set();
+      for (const tx of entry.pc.getTransceivers()) {
+        if (!tx || tx.mid == null) continue;
+        const dir = tx.currentDirection || tx.direction;
+        if (dir === 'inactive' || dir === 'sendonly') inactiveMids.add(String(tx.mid));
+      }
+      for (const [k, item] of [...entry.remoteTracks.entries()]) {
+        if (!item || !item.track || item.track.readyState !== 'live' || (item.mid && inactiveMids.has(String(item.mid)))) {
+          entry.remoteTracks.delete(k);
+        }
+      }
+    }
+
+    for (const item of entry.remoteTracks.values()) {
+      const tr = item && item.track;
+      if (!tr || tr.readyState !== 'live') continue;
       if (tr.kind === 'audio') liveAudioTracks.push(tr);
-      else if (tr.kind === 'video') liveVideoTracks.push(tr);
+      else if (tr.kind === 'video') liveVideoItems.push(item);
     }
 
     // Аудиопоток
     if (liveAudioTracks.length) {
       let aStream = C.remoteAudio.get(peerId);
       if (!aStream) { aStream = new MediaStream(); C.remoteAudio.set(peerId, aStream); }
-      const latest = liveAudioTracks[liveAudioTracks.length - 1];
+      const latest = liveAudioTracks.find(t => !t.muted) || liveAudioTracks[liveAudioTracks.length - 1];
       aStream.getTracks().filter(t => t.id !== latest.id).forEach(t => aStream.removeTrack(t));
       if (!aStream.getTracks().some(t => t.id === latest.id)) aStream.addTrack(latest);
       attachVoiceMonitor(peerId, aStream);
     } else {
       C.remoteAudio.delete(peerId);
+      removeRemoteAudioEl(peerId);
       removeAnalyser(peerId);
     }
 
-    // Разделяем видео-треки на «Камера» и «Экран» по meta.trackKinds + состоянию peerInfo
+    // Разделяем видео-треки на «Камера» и «Экран» строго по mid -> streamId -> trackId -> fallback
+    // Активные (не muted) треки всегда имеют приоритет над затухшими.
+    liveVideoItems.sort((a, b) => Number(Boolean(a.track.muted)) - Number(Boolean(b.track.muted)));
     let camTrack = null;
     let scrTrack = null;
     const unknown = [];
-    for (const tr of liveVideoTracks) {
-      const role = entry.remoteTrackKinds[tr.id];
-      if (role === 'screen') scrTrack = tr;
-      else if (role === 'cam') camTrack = tr;
+    for (const item of liveVideoItems) {
+      const tr = item.track;
+      const role = (item.mid && entry.remoteMidKinds[String(item.mid)])
+        || (item.streamId && entry.remoteStreamKinds[item.streamId])
+        || entry.remoteTrackKinds[tr.id];
+      if (role === 'screen') { if (!scrTrack || (scrTrack.muted && !tr.muted)) scrTrack = tr; }
+      else if (role === 'cam') { if (!camTrack || (camTrack.muted && !tr.muted)) camTrack = tr; }
       else unknown.push(tr);
     }
     for (const tr of unknown) {
@@ -997,11 +1083,14 @@
       polite,
       makingOffer: false,
       ignoreOffer: false,
+      pendingNegotiation: false,
       iceQueue: [],
       audioSender: null,
       camSender: null,
       screenSender: null,
       remoteTrackKinds: {},
+      remoteStreamKinds: {},
+      remoteMidKinds: {},
       remoteTracks: new Map()
     };
     C.peers.set(peerId, entry);
@@ -1017,22 +1106,25 @@
       if (e.candidate) sendSignal(peerId, 'ice', e.candidate.toJSON ? e.candidate.toJSON() : e.candidate);
     };
 
-    pc.onnegotiationneeded = async () => {
-      try {
-        entry.makingOffer = true;
-        await pc.setLocalDescription();
-        if (pc.localDescription) {
-          sendSignal(peerId, 'offer', { sdp: pc.localDescription.sdp, type: pc.localDescription.type }, buildTrackMeta());
-        }
-      } catch {}
-      finally { entry.makingOffer = false; }
+    pc.onnegotiationneeded = () => {
+      negotiatePeer(peerId, entry);
+    };
+
+    pc.onsignalingstatechange = () => {
+      if (pc.signalingState === 'stable' && entry.pendingNegotiation && !entry.makingOffer) {
+        entry.pendingNegotiation = false;
+        negotiatePeer(peerId, entry);
+      }
     };
 
     pc.ontrack = (e) => {
       const tr = e.track;
-      entry.remoteTracks.set(tr.id, tr);
+      const mid = e.transceiver && e.transceiver.mid != null ? String(e.transceiver.mid) : '';
+      const streamId = (e.streams && e.streams[0] && e.streams[0].id) || '';
+      const key = mid ? 'mid:' + mid : tr.id;
+      entry.remoteTracks.set(key, { track: tr, mid, streamId });
       tr.onended = () => {
-        entry.remoteTracks.delete(tr.id);
+        if (entry.remoteTracks.get(key)?.track === tr) entry.remoteTracks.delete(key);
         routePeerRemoteTracks(peerId, entry);
       };
       tr.onunmute = () => routePeerRemoteTracks(peerId, entry);
@@ -1055,8 +1147,17 @@
     if (!entry) return;
     const { pc, polite } = entry;
 
-    if (sig.meta && sig.meta.trackKinds && typeof sig.meta.trackKinds === 'object') {
-      Object.assign(entry.remoteTrackKinds, sig.meta.trackKinds);
+    if (sig.meta && typeof sig.meta === 'object') {
+      if (sig.meta.trackKinds && typeof sig.meta.trackKinds === 'object') {
+        Object.assign(entry.remoteTrackKinds, sig.meta.trackKinds);
+      }
+      if (sig.meta.streamKinds && typeof sig.meta.streamKinds === 'object') {
+        Object.assign(entry.remoteStreamKinds, sig.meta.streamKinds);
+      }
+      if (sig.meta.midKinds && typeof sig.meta.midKinds === 'object') {
+        // midKinds описывает актуальную раскладку всех видео-transceiver'ов отправителя
+        entry.remoteMidKinds = Object.assign({}, sig.meta.midKinds);
+      }
     }
 
     try {
@@ -1071,7 +1172,7 @@
           syncPeerTracks(entry);
           await pc.setLocalDescription();
           if (pc.localDescription) {
-            sendSignal(sig.from, 'answer', { sdp: pc.localDescription.sdp, type: pc.localDescription.type }, buildTrackMeta());
+            sendSignal(sig.from, 'answer', { sdp: pc.localDescription.sdp, type: pc.localDescription.type }, buildTrackMeta(entry));
           }
         }
         while (entry.iceQueue.length) {
@@ -1079,6 +1180,10 @@
           try { await pc.addIceCandidate(cand); } catch {}
         }
         routePeerRemoteTracks(sig.from, entry);
+        if (pc.signalingState === 'stable' && entry.pendingNegotiation && !entry.makingOffer) {
+          entry.pendingNegotiation = false;
+          negotiatePeer(sig.from, entry);
+        }
       } else if (sig.type === 'ice') {
         if (!pc.remoteDescription) {
           entry.iceQueue.push(sig.data);
@@ -1115,46 +1220,59 @@
   }
 
   async function setMic(on, fromServer) {
-    if (on) {
-      const okMic = await acquireMic();
-      if (!okMic) {
-        toast(t('Нет доступа к микрофону. Разрешите микрофон в браузере.'), true);
-        return;
+    if (C.busyMic && !fromServer) return;
+    C.busyMic = true;
+    try {
+      if (on) {
+        const okMic = await acquireMic();
+        if (!okMic) {
+          toast(t('Нет доступа к микрофону. Разрешите микрофон в браузере.'), true);
+          return;
+        }
+        C.audioStream.getAudioTracks().forEach(tr => { tr.enabled = true; });
+        C.micOn = true;
+      } else {
+        if (C.audioStream) C.audioStream.getAudioTracks().forEach(tr => { tr.enabled = false; });
+        C.micOn = false;
+        C.speaking.delete(M.user.id);
       }
-      C.audioStream.getAudioTracks().forEach(tr => { tr.enabled = true; });
-      C.micOn = true;
-    } else {
-      if (C.audioStream) C.audioStream.getAudioTracks().forEach(tr => { tr.enabled = false; });
-      C.micOn = false;
-      C.speaking.delete(M.user.id);
-    }
-    syncAllPeerTracks();
-    if (!fromServer) {
-      try { await syncMyState(); } catch (e) { toast(e.message, true); }
-    } else {
-      patchActiveRoom();
-      updateMiniBar();
+      syncAllPeerTracks();
+      if (!fromServer) {
+        try { await syncMyState(); } catch (e) { toast(e.message, true); }
+      } else {
+        patchActiveRoom();
+        updateMiniBar();
+      }
+    } finally {
+      C.busyMic = false;
     }
   }
 
   async function toggleCamera() {
-    if (!C.camOn) {
-      const okCam = await acquireCam();
-      if (!okCam) {
-        toast(t('Не удалось включить камеру. Можно продолжать без видео.'), true);
-        return;
+    if (C.busyCam) return;
+    C.busyCam = true;
+    try {
+      if (!C.camOn) {
+        const okCam = await acquireCam();
+        if (!okCam) {
+          toast(t('Не удалось включить камеру. Можно продолжать без видео.'), true);
+          return;
+        }
+        C.camOn = true;
+      } else {
+        stopStream(C.camStream);
+        C.camStream = null;
+        C.camOn = false;
       }
-      C.camOn = true;
-    } else {
-      stopStream(C.camStream);
-      C.camStream = null;
-      C.camOn = false;
+      syncAllPeerTracks();
+      try { await syncMyState(); } catch (e) { toast(e.message, true); }
+    } finally {
+      C.busyCam = false;
     }
-    syncAllPeerTracks();
-    try { await syncMyState(); } catch (e) { toast(e.message, true); }
   }
 
   async function toggleScreenShare() {
+    if (C.busyScreen) return;
     if (C.screenOn) {
       await stopScreenShare(false);
       return;
@@ -1163,27 +1281,32 @@
       toast(t('Преподаватель пока не разрешил демонстрацию экрана для студентов'), true);
       return;
     }
-    const stream = await acquireScreen();
-    if (!stream) {
-      if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
-        toast(t('Демонстрация экрана не поддерживается в этом браузере (требуется HTTPS)'), true);
-      }
-      return;
-    }
-    const vTrack = liveTrack(stream, 'video');
-    if (!vTrack) { stopStream(stream); return; }
-    C.screenStream = stream;
-    C.screenOn = true;
-    vTrack.onended = () => {
-      if (C.screenOn) stopScreenShare(false);
-    };
-    syncAllPeerTracks();
+    C.busyScreen = true;
     try {
-      await syncMyState();
-      toast(t('Демонстрация экрана запущена (камера продолжает работать отдельно)'));
-    } catch (e) {
-      toast(e.message, true);
-      await stopScreenShare(true);
+      const stream = await acquireScreen();
+      if (!stream) {
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
+          toast(t('Демонстрация экрана не поддерживается в этом браузере (требуется HTTPS)'), true);
+        }
+        return;
+      }
+      const vTrack = liveTrack(stream, 'video');
+      if (!vTrack) { stopStream(stream); return; }
+      C.screenStream = stream;
+      C.screenOn = true;
+      vTrack.onended = () => {
+        if (C.screenOn) stopScreenShare(false);
+      };
+      syncAllPeerTracks();
+      try {
+        await syncMyState();
+        toast(t('Демонстрация экрана запущена (камера продолжает работать отдельно)'));
+      } catch (e) {
+        toast(e.message, true);
+        await stopScreenShare(true);
+      }
+    } finally {
+      C.busyScreen = false;
     }
   }
 
@@ -1348,7 +1471,8 @@
                 <button type="button" class="cf-glass-ib" id="cfStageFsBtn" title="${t('На весь экран')}">${svg('expand')}</button>
               </div>
             </div>
-            <video id="cfStageVideo" class="cf-stage-video" autoplay playsinline></video>
+            <video id="cfStageVideo" class="cf-stage-video" autoplay playsinline muted hidden></video>
+            <div class="cf-stage-ph" id="cfStagePh" hidden></div>
           </section>
           <div class="cf-grid" id="cfGrid"></div>
         </div>
@@ -1569,26 +1693,39 @@
     const badge = document.getElementById('cfStageBadge');
     const unpinBtn = document.getElementById('cfStageUnpinBtn');
     const stageVid = document.getElementById('cfStageVideo');
+    const stagePh = document.getElementById('cfStagePh');
 
     if (hasStage) {
       if (sharer) {
         if (badge) badge.innerHTML = `${svg('screen')} <b>${esc(sharer.fio)}</b> · ${t('Демонстрация экрана')}`;
         if (unpinBtn) unpinBtn.hidden = true;
         if (stageVid) {
-          stageVid.muted = sharer.userId === myId;
+          stageVid.muted = true;
+          stageVid.classList.remove('mirror');
+          stageVid.style.objectFit = C.stageFit;
           stageVid.dataset.stageTarget = 'screen:' + sharer.userId;
+        }
+        if (stagePh) {
+          stagePh.innerHTML = `<span class="ava xl" style="--h:${hue(sharer.userId)}">${initials(sharer.fio)}</span><b>${esc(sharer.fio)}</b><small>${t('Подключение демонстрации экрана…')}</small>`;
         }
       } else if (pinnedPeer) {
         if (badge) badge.innerHTML = `${svg('pin')} <b>${esc(pinnedPeer.fio)}</b>`;
         if (unpinBtn) unpinBtn.hidden = false;
         if (stageVid) {
-          stageVid.muted = pinnedPeer.userId === myId;
+          stageVid.muted = true;
+          stageVid.classList.toggle('mirror', pinnedPeer.userId === myId);
+          stageVid.style.objectFit = C.stageFit;
           stageVid.dataset.stageTarget = 'cam:' + pinnedPeer.userId;
+        }
+        if (stagePh) {
+          stagePh.innerHTML = `<span class="ava xxl" style="--h:${hue(pinnedPeer.userId)}">${initials(pinnedPeer.fio)}</span><b>${esc(pinnedPeer.fio)}</b><small>${t(pinnedPeer.camOn ? 'Подключение камеры…' : 'Камера выключена')}</small>`;
         }
       }
     } else if (stageVid) {
       stageVid.dataset.stageTarget = '';
+      stageVid.hidden = true;
       if (stageVid.srcObject) stageVid.srcObject = null;
+      if (stagePh) stagePh.hidden = true;
     }
 
     // Обновляем классы сетки под количество участников (как в Teams / Telegram)
@@ -1596,13 +1733,13 @@
       (hasStage ? ' filmstrip' : '') +
       (!hasStage && people.length === 1 ? ' n1' : !hasStage && people.length === 2 ? ' n2' : !hasStage && people.length <= 4 ? ' n4' : '');
 
-    // Переиспользуем существующие DOM-плитки, чтобы <video> и <audio> НЕ мигали!
+    // Переиспользуем существующие DOM-плитки, чтобы <video> НЕ мигали и НЕ ставились на паузу!
     const wantedIds = new Set(people.map(p => p.userId));
     for (const child of [...grid.children]) {
       if (!wantedIds.has(child.dataset.cfTile)) child.remove();
     }
 
-    for (const p of people) {
+    people.forEach((p, idx) => {
       const isMe = p.userId === myId;
       const isTeacher = p.userId === r.teacherId;
       const isPinned = C.pinnedId === p.userId;
@@ -1612,8 +1749,7 @@
         tile.className = 'cf-tile';
         tile.dataset.cfTile = p.userId;
         tile.innerHTML = `
-          <video class="cf-tile-vid ${isMe ? 'mirror' : ''}" data-cf-vid="${esc(p.userId)}" autoplay playsinline ${isMe ? 'muted' : ''} hidden></video>
-          ${isMe ? '' : `<audio class="cf-tile-aud" data-cf-aud="${esc(p.userId)}" autoplay playsinline></audio>`}
+          <video class="cf-tile-vid ${isMe ? 'mirror' : ''}" data-cf-vid="${esc(p.userId)}" autoplay playsinline muted hidden></video>
           <div class="cf-tile-ava">
             <div class="cf-ava-ring"><span class="ava xl" style="--h:${hue(p.userId)}">${initials(p.fio)}</span></div>
           </div>
@@ -1650,9 +1786,11 @@
         micIc.className = 'cf-mic-ic ' + (p.micOn ? 'on' : 'off');
         micIc.innerHTML = svg(p.micOn ? 'mic' : 'micOff');
       }
-      // Поддерживаем порядок плиток (ведущий/экран/поднятая рука сверху)
-      grid.appendChild(tile);
-    }
+      // Перемещаем узел ТОЛЬКО если порядок реально изменился (безусловный appendChild ставит <video> на паузу!)
+      if (grid.children[idx] !== tile) {
+        grid.insertBefore(tile, grid.children[idx] || null);
+      }
+    });
   }
 
   function patchDrawer() {
@@ -1755,7 +1893,10 @@
         if (!text) return;
         inp.value = '';
         try { await api('/message/conf/chat', { method: 'POST', body: { confId: C.activeId, text } }); }
-        catch (err) { toast(err.message, true); }
+        catch (err) {
+          if (!inp.value) inp.value = text;
+          toast(err.message, true);
+        }
       };
     } else if (C.drawer === 'devices') {
       hostEl.innerHTML = `
@@ -1812,22 +1953,30 @@
 
     // 1. Главная сцена (экран ИЛИ закреплённая камера)
     const stageVid = document.getElementById('cfStageVideo');
+    const stagePh = document.getElementById('cfStagePh');
     if (stageVid && stageVid.dataset.stageTarget) {
-      const [kind, uid] = stageVid.dataset.stageTarget.split(':');
+      const idx = stageVid.dataset.stageTarget.indexOf(':');
+      const kind = stageVid.dataset.stageTarget.slice(0, idx);
+      const uid = stageVid.dataset.stageTarget.slice(idx + 1);
+      const peer = people.find(p => p.userId === uid);
       const stream = kind === 'screen'
         ? (uid === myId ? C.screenStream : C.remoteScreen.get(uid))
         : (uid === myId ? C.camStream : C.remoteCam.get(uid));
-      if (stream && liveTrack(stream, 'video')) {
-        if (stageVid.srcObject !== stream) {
-          stageVid.srcObject = stream;
-          stageVid.play().catch(() => {});
-        }
-      } else if (stageVid.srcObject) {
-        stageVid.srcObject = null;
+      const allowed = kind === 'screen' ? Boolean(!peer || peer.screenOn) : Boolean(!peer || peer.camOn);
+      if (allowed && stream && liveTrack(stream, 'video')) {
+        if (stageVid.srcObject !== stream) stageVid.srcObject = stream;
+        stageVid.hidden = false;
+        if (stagePh) stagePh.hidden = true;
+        if (stageVid.paused) stageVid.play().catch(() => {});
+      } else {
+        if (stageVid.srcObject) stageVid.srcObject = null;
+        stageVid.hidden = true;
+        if (stagePh) stagePh.hidden = false;
       }
     }
 
-    // 2. Плитки участников (камера работает НЕЗАВИСИМО от экрана!)
+    // 2. Плитки участников (камера работает НЕЗАВИСИМО от экрана!) + постоянный аудио-контейнер (работает и в PiP!)
+    const audioBin = ensureAudioBin();
     for (const p of people) {
       const isMe = p.userId === myId;
       const tile = document.querySelector(`[data-cf-tile="${CSS.escape(p.userId)}"]`);
@@ -1836,14 +1985,12 @@
         const stream = isMe ? C.camStream : C.remoteCam.get(p.userId);
         const hasLiveCam = Boolean(p.camOn && stream && liveTrack(stream, 'video'));
         if (hasLiveCam) {
-          if (vid.srcObject !== stream) {
-            vid.srcObject = stream;
-            vid.play().catch(() => {});
-          }
+          if (vid.srcObject !== stream) vid.srcObject = stream;
           vid.hidden = false;
           tile.classList.add('has-vid');
           const ava = tile.querySelector('.cf-tile-ava');
           if (ava) ava.hidden = true;
+          if (vid.paused) vid.play().catch(() => {});
         } else {
           if (vid.srcObject) vid.srcObject = null;
           vid.hidden = true;
@@ -1852,12 +1999,23 @@
           if (ava) ava.hidden = false;
         }
       }
-      if (!isMe && tile) {
-        const aud = tile.querySelector(`audio[data-cf-aud="${CSS.escape(p.userId)}"]`);
+      if (!isMe && audioBin) {
         const aStream = C.remoteAudio.get(p.userId);
-        if (aud && aStream && aud.srcObject !== aStream) {
-          aud.srcObject = aStream;
-          aud.play().catch(() => {});
+        let aud = audioBin.querySelector(`audio[data-cf-aud="${CSS.escape(p.userId)}"]`);
+        if (aStream && liveTrack(aStream, 'audio')) {
+          if (!aud) {
+            aud = document.createElement('audio');
+            aud.className = 'cf-tile-aud';
+            aud.dataset.cfAud = p.userId;
+            aud.autoplay = true;
+            aud.playsInline = true;
+            audioBin.appendChild(aud);
+          }
+          if (aud.srcObject !== aStream) aud.srcObject = aStream;
+          if (aud.paused) aud.play().catch(() => {});
+        } else if (aud) {
+          try { aud.srcObject = null; } catch {}
+          aud.remove();
         }
       }
     }
@@ -1872,12 +2030,6 @@
       return;
     }
     if (!document.getElementById('km')) return;
-    if (!pip) {
-      pip = document.createElement('div');
-      pip.id = 'cfMiniBar';
-      pip.className = 'cf-pip';
-      document.body.appendChild(pip);
-    }
 
     const myId = M.user.id;
     const people = C.room.participants || [];
@@ -1890,36 +2042,60 @@
         : null;
     const hasVid = Boolean(previewStream && liveTrack(previewStream, 'video'));
 
-    pip.innerHTML = `
-      <div class="cf-pip-media" id="cfPipOpen">
-        <video id="cfPipVid" autoplay playsinline muted ${hasVid ? '' : 'hidden'}></video>
-        <div class="cf-pip-ava" ${hasVid ? 'hidden' : ''}>
-          <span class="ava" style="--h:${hue(C.room.ch)}">${initials(C.room.teacherFio)}</span>
+    if (!pip) {
+      pip = document.createElement('div');
+      pip.id = 'cfMiniBar';
+      pip.className = 'cf-pip';
+      pip.innerHTML = `
+        <div class="cf-pip-media" id="cfPipOpen">
+          <video id="cfPipVid" autoplay playsinline muted hidden></video>
+          <div class="cf-pip-ava" id="cfPipAva">
+            <span class="ava" style="--h:${hue(C.room.ch)}">${initials(C.room.teacherFio)}</span>
+          </div>
+          <span class="cf-pip-live" id="cfPipLive"><i class="cf-dot"></i><span id="cfPipCnt"></span></span>
         </div>
-        <span class="cf-pip-live"><i class="cf-dot"></i>${C.room.participantCount}</span>
-      </div>
-      <div class="cf-pip-foot">
-        <div class="cf-pip-meta" id="cfPipMeta">
-          <b>${esc(C.room.title)}</b>
-          <small>${esc(tv(C.room.subjectTitle))}</small>
+        <div class="cf-pip-foot">
+          <div class="cf-pip-meta" id="cfPipMeta">
+            <b id="cfPipTitle"></b>
+            <small id="cfPipSub"></small>
+          </div>
+          <button type="button" class="cf-pip-ib" id="cfMiniMic"></button>
+          <button type="button" class="cf-pip-ib" id="cfMiniBack" title="${t('Развернуть')}">${svg('expand')}</button>
+          <button type="button" class="cf-pip-ib danger" id="cfMiniLeave" title="${t('Выйти')}">${svg('phoneOff')}</button>
         </div>
-        <button type="button" class="cf-pip-ib ${C.micOn ? 'on' : 'off'}" id="cfMiniMic" title="${t(C.micOn ? 'Выключить микрофон' : 'Включить микрофон')}">${svg(C.micOn ? 'mic' : 'micOff')}</button>
-        <button type="button" class="cf-pip-ib" id="cfMiniBack" title="${t('Развернуть')}">${svg('expand')}</button>
-        <button type="button" class="cf-pip-ib danger" id="cfMiniLeave" title="${t('Выйти')}">${svg('phoneOff')}</button>
-      </div>
-    `;
+      `;
+      document.body.appendChild(pip);
+      const goBack = () => { location.hash = '#/conf/' + encodeURIComponent(C.activeId); };
+      pip.querySelector('#cfPipOpen').onclick = goBack;
+      pip.querySelector('#cfPipMeta').onclick = goBack;
+      pip.querySelector('#cfMiniBack').onclick = goBack;
+      pip.querySelector('#cfMiniMic').onclick = () => setMic(!C.micOn, false);
+      pip.querySelector('#cfMiniLeave').onclick = () => leaveConference(false);
+    }
 
     const pv = pip.querySelector('#cfPipVid');
-    if (pv && hasVid) {
-      pv.srcObject = previewStream;
-      pv.play().catch(() => {});
+    const pa = pip.querySelector('#cfPipAva');
+    if (pv) {
+      if (hasVid) {
+        if (pv.srcObject !== previewStream) pv.srcObject = previewStream;
+        pv.hidden = false;
+        if (pa) pa.hidden = true;
+        if (pv.paused) pv.play().catch(() => {});
+      } else {
+        if (pv.srcObject) pv.srcObject = null;
+        pv.hidden = true;
+        if (pa) pa.hidden = false;
+      }
     }
-    const goBack = () => { location.hash = '#/conf/' + encodeURIComponent(C.activeId); };
-    pip.querySelector('#cfPipOpen').onclick = goBack;
-    pip.querySelector('#cfPipMeta').onclick = goBack;
-    pip.querySelector('#cfMiniBack').onclick = goBack;
-    pip.querySelector('#cfMiniMic').onclick = () => setMic(!C.micOn, false);
-    pip.querySelector('#cfMiniLeave').onclick = () => leaveConference(false);
+    const cnt = pip.querySelector('#cfPipCnt'); if (cnt) cnt.textContent = String(C.room.participantCount || people.length);
+    const ttl = pip.querySelector('#cfPipTitle'); if (ttl) ttl.textContent = C.room.title || '';
+    const sub = pip.querySelector('#cfPipSub'); if (sub) sub.textContent = tv(C.room.subjectTitle || '');
+    const mic = pip.querySelector('#cfMiniMic');
+    if (mic) {
+      mic.className = 'cf-pip-ib ' + (C.micOn ? 'on' : 'off');
+      mic.title = t(C.micOn ? 'Выключить микрофон' : 'Включить микрофон');
+      mic.innerHTML = svg(C.micOn ? 'mic' : 'micOff');
+    }
   }
 
   /* ============================== Горячие клавиши (M / V / H / F / Esc) и полноэкранный режим ============================== */

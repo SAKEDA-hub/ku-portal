@@ -35,8 +35,30 @@
     return 'image/jpeg';
   })();
 
-  const isTouch = ('ontouchstart' in window) || (navigator.maxTouchPoints > 0);
+  const isTouch = (() => {
+    try {
+      const coarse = typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches;
+      const fine = typeof window.matchMedia === 'function' && window.matchMedia('(pointer: fine)').matches;
+      const mobileUa = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || '');
+      return Boolean((coarse && !fine) || mobileUa);
+    } catch {
+      return Boolean(('ontouchstart' in window) && !(navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia));
+    }
+  })();
   const supportsScreenShare = () => Boolean(navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia && !isTouch);
+
+  function mountOffscreenVideo(video) {
+    if (!video || !document.body) return;
+    let host = document.getElementById('prHiddenMediaHost');
+    if (!host) {
+      host = document.createElement('div');
+      host.id = 'prHiddenMediaHost';
+      host.setAttribute('aria-hidden', 'true');
+      host.style.cssText = 'position:fixed;left:-9999px;top:-9999px;width:2px;height:2px;opacity:0.01;pointer-events:none;overflow:hidden;';
+      document.body.appendChild(host);
+    }
+    if (video.parentElement !== host) host.appendChild(video);
+  }
 
   let active = false;
   let consentAccepted = false;
@@ -138,7 +160,7 @@
   function isCameraHealthy() {
     if (!camStream || !camVideoEl) return false;
     const track = camStream.getVideoTracks()[0];
-    if (!track || track.readyState !== 'live' || !track.enabled || track.muted) return false;
+    if (!track || track.readyState !== 'live' || !track.enabled) return false;
     if (camVideoEl.readyState < 2 || !camVideoEl.videoWidth || !camVideoEl.videoHeight) return false;
     return true;
   }
@@ -217,6 +239,7 @@
       camVideoEl.playsInline = true;
       camVideoEl.autoplay = true;
       camVideoEl.srcObject = camStream;
+      mountOffscreenVideo(camVideoEl);
       await camVideoEl.play();
       await waitForVideoFrame(camVideoEl);
 
@@ -231,8 +254,8 @@
       track.onended = () => handleCameraLost('Камера была отключена во время экзамена');
       track.onmute = () => {
         setTimeout(() => {
-          if (active && !isCameraHealthy()) handleCameraLost('Сигнал с камеры прерван');
-        }, 1200);
+          if (active && (!isCameraHealthy() || track.muted)) handleCameraLost('Сигнал с камеры прерван');
+        }, 1500);
       };
 
       if (active) {
@@ -276,7 +299,15 @@
         surfaceSwitching: 'exclude',
         monitorTypeSurfaces: 'include'
       };
-      screenStream = await navigator.mediaDevices.getDisplayMedia(displayOpts);
+      try {
+        screenStream = await navigator.mediaDevices.getDisplayMedia(displayOpts);
+      } catch (e) {
+        if (e && (e.name === 'OverconstrainedError' || e.name === 'TypeError')) {
+          screenStream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
+        } else {
+          throw e;
+        }
+      }
       const track = screenStream.getVideoTracks()[0];
       if (!track || track.readyState !== 'live') {
         stopScreenShare();
@@ -315,6 +346,7 @@
       screenVideoEl.playsInline = true;
       screenVideoEl.autoplay = true;
       screenVideoEl.srcObject = screenStream;
+      mountOffscreenVideo(screenVideoEl);
       await screenVideoEl.play();
       await waitForVideoFrame(screenVideoEl);
       screenCanvasEl = document.createElement('canvas');
@@ -460,7 +492,7 @@
       camStream.getTracks().forEach(t => { t.onended = null; t.onmute = null; t.stop(); });
       camStream = null;
     }
-    if (camVideoEl) { camVideoEl.srcObject = null; camVideoEl = null; }
+    if (camVideoEl) { camVideoEl.srcObject = null; try { camVideoEl.remove(); } catch {} camVideoEl = null; }
     camCanvasEl = null;
     camLumaCanvas = null;
   }
@@ -474,7 +506,7 @@
       screenStream.getTracks().forEach(t => { t.onended = null; t.stop(); });
       screenStream = null;
     }
-    if (screenVideoEl) { screenVideoEl.srcObject = null; screenVideoEl = null; }
+    if (screenVideoEl) { screenVideoEl.srcObject = null; try { screenVideoEl.remove(); } catch {} screenVideoEl = null; }
     screenCanvasEl = null;
     screenShareActive = false;
     screenSurface = '';
@@ -1000,6 +1032,7 @@
         clearInterval(pollTimer);
         lobbyListener = null;
         currentLobbyRoomId = '';
+        if (ok && camVideoEl) mountOffscreenVideo(camVideoEl);
         bg.remove();
         readinessPromise = null;
         if (!ok && !active) {
@@ -1065,10 +1098,12 @@
           const r = await proctorFetch('lobby');
           const g = r.ok && r.data && r.data.gates ? r.data.gates[roomId] : null;
           if (g && lobbyListener) lobbyListener(g);
-        }, 3000);
+        }, 1500);
       };
 
-      const requestBothNow = async () => {
+      // Шаг 1: включаем камеру сразу по клику согласия (не вызывая getDisplayMedia после сетевого await,
+      // чтобы браузер не отклонил демонстрацию экрана из-за истекшего user gesture).
+      const startCameraStep = async () => {
         busy = true;
         cameraErrorMsg = '';
         screenErrorMsg = '';
@@ -1077,13 +1112,8 @@
         let camOk = isCameraHealthy();
         if (!camOk) camOk = await enableCamera();
 
-        let scrOk = isScreenHealthy();
-        if (camOk && needScreen && !scrOk) {
-          scrOk = await requestScreenShare({ fromConsentModal: true });
-        }
-
         busy = false;
-        if (camOk && scrOk) {
+        if (camOk && isScreenHealthy()) {
           await joinLobbyNow();
         } else {
           step = 'media';
@@ -1130,10 +1160,13 @@
               <div class="pr-consent-acts">
                 <button type="button" class="btn sec" id="prCancelBtn">${L('Отмена', 'Cancel', 'Бас тарту')}</button>
                 <button type="button" class="btn pr-btn-main" id="prAgreeBtn" ${checked && !busy ? '' : 'disabled'}>${busy
-                  ? L('Подключаем камеру и экран…', 'Connecting camera & screen…', 'Камера мен экран қосылуда…')
-                  : L('Согласен — включить камеру и экран', 'Agree — enable camera & screen', 'Келісемін — камера мен экранды қосу')}</button>
+                  ? L('Подключаем камеру…', 'Connecting camera…', 'Камера қосылуда…')
+                  : (needScreen
+                    ? L('Согласен — подключить камеру', 'Agree — enable camera', 'Келісемін — камераны қосу')
+                    : L('Согласен — включить камеру', 'Agree — enable camera', 'Келісемін — камераны қосу'))}</button>
               </div>
             ` : step === 'media' ? `
+              ${joinError ? `<div class="pr-err-box" style="margin-bottom:10px">${E(joinError)}</div>` : ''}
               <div class="pr-setup-grid">
                 <div class="pr-setup-card ${camOk ? 'ok' : 'req'}">
                   <div class="pr-setup-h">
@@ -1205,14 +1238,15 @@
         bg.querySelector('#prAgreeBtn')?.addEventListener('click', async () => {
           if (!checked || busy) return;
           consentAccepted = true;
-          await proctorPost('consent', {
+          // Запускаем камеру синхронно в рамках клика, согласие отправляем параллельно
+          const consentReq = proctorPost('consent', {
             accepted: true,
             version: CONSENT_VERSION,
             screenConsent: needScreen,
             roomId,
             testId: opts.testId || ''
           });
-          await requestBothNow();
+          await Promise.all([consentReq, startCameraStep()]);
         });
 
         bg.querySelector('#prRetryCam')?.addEventListener('click', async () => {
@@ -1426,29 +1460,23 @@
           </label>
         ` : ''}
         <div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap">
-          <button type="button" class="btn pr-btn-main" id="prGateRestoreBtn" ${needConsent ? 'disabled' : ''}>${L('Восстановить доступ', 'Restore access', 'Қолжетімділікті қалпына келтіру')}</button>
+          ${!camOk ? `<button type="button" class="btn pr-btn-main" id="prGateCamBtn" ${needConsent ? 'disabled' : ''}>🎥 ${L('Включить камеру', 'Enable camera', 'Камераны қосу')}</button>` : ''}
+          ${!scrOk && supportsScreenShare() ? `<button type="button" class="btn pr-btn-main" id="prGateScrBtn" ${needConsent ? 'disabled' : ''}>🖥️ ${L('Выбрать весь экран', 'Select entire screen', 'Бүкіл экранды таңдау')}</button>` : ''}
           <button type="button" class="btn danger" id="prGateFinishBtn">${L('Завершить', 'Finish', 'Аяқтау')}</button>
         </div>
       </div>
     `;
 
     const cb = div.querySelector('#prGateConsentCb');
-    const btn = div.querySelector('#prGateRestoreBtn');
-    cb?.addEventListener('change', () => { if (btn) btn.disabled = !cb.checked; });
-    btn?.addEventListener('click', async () => {
-      if (needConsent) {
-        if (!cb || !cb.checked) return;
-        consentAccepted = true;
-        const snap = extractRunSnapshot() || {};
-        await proctorPost('consent', { accepted: true, version: CONSENT_VERSION, screenConsent: supportsScreenShare(), roomId: snap.roomId || '', testId: snap.testId || '' });
-      }
-      btn.disabled = true;
-      let okCam = isCameraHealthy();
-      if (!okCam) okCam = await enableCamera();
-      let okScr = isScreenHealthy();
-      if (okCam && supportsScreenShare() && !okScr) okScr = await requestScreenShare({ fromConsentModal: true });
+    const camBtn = div.querySelector('#prGateCamBtn');
+    const scrBtn = div.querySelector('#prGateScrBtn');
+    cb?.addEventListener('change', () => {
+      if (camBtn) camBtn.disabled = !cb.checked;
+      if (scrBtn) scrBtn.disabled = !cb.checked;
+    });
 
-      if (okCam && okScr) {
+    const finalizeRestore = async () => {
+      if (isCameraHealthy() && isScreenHealthy()) {
         cameraBlocked = false;
         screenBlocked = false;
         const snap = extractRunSnapshot();
@@ -1466,6 +1494,29 @@
       } else {
         renderMediaGateOverlay();
       }
+    };
+
+    const ensureConsentIfNeeded = () => {
+      if (!needConsent) return true;
+      if (!cb || !cb.checked) return false;
+      consentAccepted = true;
+      const snap = extractRunSnapshot() || {};
+      proctorPost('consent', { accepted: true, version: CONSENT_VERSION, screenConsent: supportsScreenShare(), roomId: snap.roomId || '', testId: snap.testId || '' });
+      return true;
+    };
+
+    camBtn?.addEventListener('click', async () => {
+      if (!ensureConsentIfNeeded()) return;
+      camBtn.disabled = true;
+      await enableCamera();
+      await finalizeRestore();
+    });
+
+    scrBtn?.addEventListener('click', async () => {
+      if (!ensureConsentIfNeeded()) return;
+      scrBtn.disabled = true;
+      await requestScreenShare({ fromConsentModal: true });
+      await finalizeRestore();
     });
     div.querySelector('#prGateFinishBtn')?.addEventListener('click', () => {
       stop('finished');

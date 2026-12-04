@@ -569,3 +569,308 @@ test('ending a session closes the room, annuls unsubmitted active work, hides it
   assert.ok(tProctor.value.annulled.some(a => a.studentId === sLateLogin.value.user.id && a.roomId === 'r-demo'));
   assert.equal(tProctor.value.annulled.some(a => a.studentId === sDoneLogin.value.user.id), false);
 });
+
+test('proctoring allows mobile screenSurface=mobile while blocking desktop partial screen, and lobby/join validates room availability', async t => {
+  const app = installation(t, true);
+  await app.start();
+
+  const teacherLogin = await app.request('/exam-sync/api/login', { body: { login: 'teacher', password: 'admin' } });
+  const studentLogin = await app.request('/exam-sync/api/login', { body: { login: 'user', password: '1' } });
+  const tToken = teacherLogin.value.token;
+  const sToken = studentLogin.value.token;
+
+  // Несуществующая комната в lobby/join отклоняется (404)
+  const missingJoin = await app.request('/exam-sync/api/proctor/lobby/join', {
+    token: sToken,
+    body: { roomId: 'room-does-not-exist', cameraReady: true }
+  });
+  assert.equal(missingJoin.status, 404);
+
+  // Преподаватель создаёт закрытую комнату (open:false, без дат) через /api/sync
+  const state0 = await app.request('/exam-sync/api/state', { token: tToken });
+  assert.equal(state0.status, 200);
+  const syncRes = await app.request('/exam-sync/api/sync', {
+    token: tToken,
+    body: {
+      rev: state0.value.rev,
+      changes: {
+        rooms: {
+          del: [],
+          up: [
+            {
+              id: 'room-closed-none',
+              title: 'Закрытая сессия',
+              forSession: true,
+              open: false,
+              durMode: 'none',
+              groups: [],
+              test: { on: true, testIds: ['t-grammar'], max: 10 },
+              writing: { on: false },
+              speaking: { on: false }
+            }
+          ]
+        }
+      }
+    }
+  });
+  assert.equal(syncRes.status, 200);
+
+  const closedJoin = await app.request('/exam-sync/api/proctor/lobby/join', {
+    token: sToken,
+    body: { roomId: 'room-closed-none', cameraReady: true }
+  });
+  assert.equal(closedJoin.status, 403);
+
+  // Мобильный вход: deviceType='mobile', screenSurface='mobile', screenShareActive=false -> разрешён (200)
+  await app.request('/exam-sync/api/proctor/consent', { token: sToken, body: { accepted: true } });
+  const mobileStart = await app.request('/exam-sync/api/proctor/start', {
+    token: sToken,
+    body: {
+      roomId: 'r-demo',
+      testId: 't-grammar',
+      consentAccepted: true,
+      cameraActive: true,
+      screenShareActive: false,
+      screenSurface: 'mobile',
+      deviceType: 'mobile'
+    }
+  });
+  assert.equal(mobileStart.status, 200);
+  await app.request('/exam-sync/api/proctor/finish', { token: sToken, body: { status: 'finished' } });
+
+  // Но на десктопе попытка подменить screenSurface='mobile' или 'browser' отклоняется (403)
+  const desktopFakeMobile = await app.request('/exam-sync/api/proctor/start', {
+    token: sToken,
+    body: {
+      roomId: 'r-demo',
+      testId: 't-grammar',
+      consentAccepted: true,
+      cameraActive: true,
+      screenShareActive: false,
+      screenSurface: 'mobile',
+      deviceType: 'desktop'
+    }
+  });
+  assert.equal(desktopFakeMobile.status, 403);
+});
+
+test('unscheduled test exam (room-session-check-1 / test-session-check-1) validates, opens without dates, and scores all 5 question types', async () => {
+  const { startTest, submitTest, view, applyChanges, validateTest } = require('../exam-sync/model');
+
+  const db = {
+    users: new Map([
+      ['tch_1', { id: 'tch_1', login: 'teacher', name: 'Teacher', role: 'teacher', groups: ['ИСУ-26-1'] }],
+      ['std_1', { id: 'std_1', login: 'student', name: 'Student', role: 'student', portalGroup: 'ИСУ-26-1' }]
+    ]),
+    tests: new Map(),
+    rooms: new Map(),
+    attempts: new Map(),
+    writings: new Map(),
+    queue: new Map(),
+    grades: new Map(),
+    timers: new Map()
+  };
+
+  const teacher = db.users.get('tch_1');
+  const student = db.users.get('std_1');
+
+  const testDef = {
+    id: 'test-session-check-1',
+    title: 'Тестовый экзамен для проверки сессии',
+    description: 'Пробный экзамен без графика и лимита времени',
+    examType: 'session',
+    timeLimit: 0,
+    passPercent: 60,
+    shuffle: false,
+    showAnswers: true,
+    questions: [
+      { id: 'q1', type: 'single', text: 'Протокол для камеры?', options: ['HTTP', 'HTTPS', 'FTP', 'Telnet'], correct: 1, points: 2 },
+      { id: 'q2', type: 'tf', text: 'Зал ожидания используется?', correct: true, points: 2 },
+      { id: 'q3', type: 'multi', text: 'Что проверяется на ПК?', options: ['Веб-камера', 'Весь экран', 'Принтер', 'Согласие'], correct: [0, 1, 3], points: 2 },
+      { id: 'q4', type: 'input', text: '7 * 8?', answers: ['56'], points: 2 },
+      { id: 'q5', type: 'gaps', text: 'Пропуск', body: 'Столица Казахстана — [Астана].', points: 2, caseSensitive: false }
+    ]
+  };
+  assert.doesNotThrow(() => validateTest(testDef));
+
+  const roomDef = {
+    id: 'room-session-check-1',
+    title: 'Тестовая сессия (проверка)',
+    forSession: true,
+    open: true,
+    durMode: 'none',
+    examStart: '',
+    startAt: null,
+    endAt: null,
+    groups: [],
+    subgroups: [],
+    test: { on: true, testIds: [testDef.id], max: 10 },
+    writing: { on: false, prompt: '', minWords: 0, max: 0, minutes: 0 },
+    speaking: { on: false, prompt: '', minutes: 5, max: 0, order: 'after' }
+  };
+  applyChanges(db, teacher, { uid: teacher.id, gradingUntil: 0 }, {
+    tests: { up: [testDef], del: [] },
+    rooms: { up: [roomDef], del: [] }
+  }, Date.now());
+  const savedTest = db.tests.get('test-session-check-1');
+  const savedRoom = db.rooms.get('room-session-check-1');
+  assert.ok(savedTest && savedRoom);
+
+  const studentView = view(db, student);
+  assert.equal(studentView.rooms.some(r => r.id === savedRoom.id), true);
+  assert.equal(studentView.tests.some(t => t.id === savedTest.id), true);
+
+  // При open:false или closedEarly:true без расписания комната скрывается от студента
+  db.rooms.set(savedRoom.id, { ...savedRoom, open: false });
+  assert.equal(view(db, student).rooms.some(r => r.id === savedRoom.id), false);
+  db.rooms.set(savedRoom.id, { ...savedRoom, open: true, closedEarly: true });
+  assert.equal(view(db, student).rooms.some(r => r.id === savedRoom.id), false);
+  db.rooms.set(savedRoom.id, savedRoom);
+
+  const started = startTest(db, student, { roomId: savedRoom.id, testId: savedTest.id }, Date.now());
+  assert.equal(started.test.questions.length, 5);
+  assert.equal(started.timer.limit, 0);
+
+  const { id: attemptId } = submitTest(db, student, {
+    roomId: savedRoom.id,
+    testId: savedTest.id,
+    answers: [1, true, [0, 1, 3], '56', ['астана']],
+    times: [2, 2, 2, 2, 2]
+  }, Date.now() + 10_000);
+  const attempt = db.attempts.get(attemptId);
+  assert.ok(attempt);
+  assert.equal(attempt.score, 10);
+  assert.equal(attempt.max, 10);
+  assert.equal(attempt.passed, true);
+});
+
+test('guard.js entry modal separates camera and screen-share clicks (preserving user activation) and keeps offscreen camera alive', async () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const vm = require('node:vm');
+
+  let getDisplayCalls = 0;
+  let getUserMediaCalls = 0;
+  const fakeCamTrack = { kind: 'video', readyState: 'live', enabled: true, muted: false, stop() { this.readyState = 'ended'; } };
+  const fakeScreenTrack = {
+    kind: 'video', readyState: 'live', enabled: true, muted: false,
+    getSettings: () => ({ displaySurface: 'monitor' }),
+    stop() { this.readyState = 'ended'; }
+  };
+  const fakeCamStream = { getVideoTracks: () => [fakeCamTrack], getTracks: () => [fakeCamTrack] };
+  const fakeScreenStream = { getVideoTracks: () => [fakeScreenTrack], getTracks: () => [fakeScreenTrack] };
+
+  const byId = new Map();
+  const makeEl = (tag) => {
+    const el = {
+      tagName: String(tag || 'DIV').toUpperCase(),
+      _id: '',
+      get id() { return this._id; },
+      set id(v) { this._id = String(v || ''); if (this._id) byId.set(this._id, this); },
+      className: '',
+      _html: '',
+      get innerHTML() { return this._html; },
+      set innerHTML(val) {
+        this._html = String(val || '');
+        for (const m of this._html.matchAll(/\bid="([^"]+)"/g)) {
+          if (!byId.has(m[1])) {
+            const sub = makeEl('div');
+            sub.id = m[1];
+          }
+        }
+      },
+      textContent: '', disabled: false, checked: false, hidden: false,
+      style: {}, dataset: {}, children: [],
+      classList: { set: new Set(), add(c) { this.set.add(c); }, remove(c) { this.set.delete(c); }, toggle(c, on) { if (on) this.set.add(c); else this.set.delete(c); }, contains(c) { return this.set.has(c); } },
+      setAttribute() {}, removeAttribute() {},
+      appendChild(ch) { this.children.push(ch); ch.parentElement = this; if (ch.id) byId.set(ch.id, ch); return ch; },
+      prepend(ch) { this.children.unshift(ch); ch.parentElement = this; return ch; },
+      remove() { this.removed = true; if (this.parentElement) this.parentElement.children = this.parentElement.children.filter(c => c !== this); },
+      addEventListener(ev, fn) { (this._ev || (this._ev = {}))[ev] = fn; },
+      querySelector(sel) {
+        if (sel.startsWith('#')) return byId.get(sel.slice(1)) || null;
+        return null;
+      },
+      querySelectorAll() { return []; },
+      getContext() { return { drawImage() {}, getImageData() { return { data: new Uint8ClampedArray(32 * 24 * 4).fill(128) }; } }; },
+      toDataURL() { return VALID_JPEG_FRAME; },
+      play: async () => {},
+      videoWidth: 640, videoHeight: 480, readyState: 4
+    };
+    return el;
+  };
+
+  const body = makeEl('body');
+  const appEl = makeEl('div'); appEl.id = 'app';
+  const doc = {
+    body, hidden: false, fullscreenElement: null, activeElement: null,
+    documentElement: { requestFullscreen: async () => {} },
+    createElement: makeEl,
+    getElementById: (id) => byId.get(id) || null,
+    addEventListener() {}, removeEventListener() {}
+  };
+
+  const sandbox = {
+    console, setTimeout, clearTimeout, setInterval: () => 0, clearInterval: () => {},
+    requestAnimationFrame: (fn) => setTimeout(fn, 1),
+    location: { hostname: 'example.edu', search: '' },
+    isSecureContext: true,
+    matchMedia: () => ({ matches: false }),
+    navigator: {
+      onLine: true,
+      maxTouchPoints: 10, // сенсорный ноутбук (не должен считаться телефоном!)
+      userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/130.0.0.0',
+      mediaDevices: {
+        getUserMedia: async () => { getUserMediaCalls++; return fakeCamStream; },
+        getDisplayMedia: async () => { getDisplayCalls++; return fakeScreenStream; }
+      }
+    },
+    screen: { availWidth: 1920, availHeight: 1080 },
+    innerWidth: 1920, innerHeight: 1080,
+    document: doc,
+    addEventListener() {}, removeEventListener() {},
+    fetch: async (url) => {
+      if (url === 'api/proctor/lobby/join') {
+        return { ok: true, json: async () => ({ ok: true, gate: { phase: 'started', myStatus: 'approved', late: false } }) };
+      }
+      return { ok: true, json: async () => ({ ok: true, recordingId: 'rec-0123456789abcdef' }) };
+    },
+    SYNC: { token: 'a'.repeat(64), demo: false },
+    ME: { id: 'u-1', role: 'student', name: 'Тест Студент' },
+    D: { rooms: [{ id: 'r1', title: 'Экзамен 1', forSession: true }] },
+    S: { view: 'rooms' }
+  };
+  sandbox.window = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'exam-sync', 'proctor', 'guard.js'), 'utf8'), sandbox);
+
+  const guard = sandbox.KUProctorGuard;
+  const readyPromise = guard.ensureReady({ roomId: 'r1', testId: 't1', title: 'Экзамен 1' });
+  await new Promise(r => setTimeout(r, 15));
+
+  // Шаг 1: нажатие #prAgreeBtn включает камеру, но НЕ вызывает getDisplayMedia автоматически после await!
+  const chk = byId.get('prConsentCb');
+  const agreeBtn = byId.get('prAgreeBtn');
+  assert.ok(chk && agreeBtn);
+  chk.checked = true;
+  chk._ev.change({ target: chk });
+  await agreeBtn._ev.click();
+  assert.equal(getUserMediaCalls, 1);
+  assert.equal(getDisplayCalls, 0, 'getDisplayMedia must wait for a fresh user click so browser user activation does not expire');
+
+  // Шаг 2: отдельный клик по кнопке выбора экрана вызывает getDisplayMedia и завершает вход
+  const scrBtn = byId.get('prRetryScreen');
+  assert.ok(scrBtn && typeof scrBtn._ev?.click === 'function');
+  await scrBtn._ev.click();
+  assert.equal(getDisplayCalls, 1);
+
+  const ok = await readyPromise;
+  assert.equal(ok, true);
+  assert.equal(guard.isCameraHealthy(), true);
+  assert.equal(guard.isScreenHealthy(), true);
+  // Скрытый хост держит видеопотоки камеры/экрана живыми после закрытия модалки
+  const hiddenHost = byId.get('prHiddenMediaHost');
+  assert.ok(hiddenHost && hiddenHost.children.length >= 2, 'offscreen media host must keep camera & screen video elements mounted');
+
+  guard.stop('finished');
+});

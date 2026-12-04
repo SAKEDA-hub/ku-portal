@@ -66,25 +66,61 @@ if (PORTAL_DRIVER === 'json' && process.env.NODE_ENV !== 'test' && !DEMO_ON) thr
 if (PORTAL_DRIVER === 'postgres' && String(process.env.KU_DB_DRIVER || '').toLowerCase() === 'mysql') throw new Error('MySQL portal storage is not supported; use PostgreSQL');
 let db = null;
 let portalSaveQueue = Promise.resolve();
+let portalSaveInFlight = false;
+let portalSaveNextPromise = null;
 const store = PORTAL_DRIVER === 'json' ? createStore({
   file: DB_FILE, backupDir: path.join(DATA, 'backups'),
   empty: () => ({ users: [], subjects: [], schedule: [], grades: [], seq: {} }),
   valid: d => !!d && ['users', 'grades', 'schedule', 'subjects'].every(k => Array.isArray(d[k])),
 }) : null;
 const portalStore = PORTAL_DRIVER === 'postgres' ? createPortalPostgres() : null;
+function syncSequences(target) {
+  if (!target || typeof target !== 'object') return;
+  target.seq = target.seq || {};
+  const bump = (id) => {
+    const m = /^([a-zA-Z]+)_(\d+)$/.exec(String(id || ''));
+    if (!m) return;
+    const n = Number(m[2]);
+    if (Number.isSafeInteger(n) && n > (target.seq[m[1]] || 0)) target.seq[m[1]] = n;
+  };
+  for (const list of [target.users, target.subjects, target.schedule, target.grades, target.polls, target.help,
+    target.chat?.msgs, target.chat?.materials, target.chat?.tasks, target.dorm?.requests, target.dorm?.news]) {
+    if (Array.isArray(list)) for (const row of list) bump(row?.id);
+  }
+  if (Array.isArray(target.clubs)) {
+    for (const c of target.clubs) {
+      for (const list of [c?.posts, c?.chat, c?.events]) {
+        if (Array.isArray(list)) for (const row of list) bump(row?.id);
+      }
+    }
+  }
+}
 function loadDB() {
-  if (!portalStore) { db = store.load(); return; }
-  return portalStore.load().then(loaded => { db = loaded.db; configurePostgresAccess(loaded.access); });
+  if (!portalStore) { db = store.load(); syncSequences(db); return; }
+  return portalStore.load().then(loaded => { db = loaded.db; syncSequences(db); configurePostgresAccess(loaded.access); });
+}
+function runPortalSave() {
+  portalSaveInFlight = true;
+  portalSaveQueue = portalSaveQueue.catch(() => {}).then(() => portalStore.save(db, postgresAccessState())).catch(error => {
+    const pgLocation = [error.cause?.schema, error.cause?.table, error.cause?.column].filter(Boolean).join('.');
+    console.error('[store] Сбой записи портала, процесс будет перезапущен:', `${error.cause?.code || error.code || 'error'}: ${error.cause?.message || error.message}${pgLocation ? ` at ${pgLocation}` : ''}${error.cause?.query ? `; SQL: ${error.cause.query}` : ''}`);
+    process.nextTick(() => process.exit(1));
+    throw error;
+  }).finally(() => {
+    portalSaveInFlight = false;
+  });
+  return portalSaveQueue;
 }
 function saveDB() {
   if (portalStore) {
-    portalSaveQueue = portalSaveQueue.catch(() => {}).then(() => portalStore.save(db, postgresAccessState())).catch(error => {
-      const pgLocation = [error.cause?.schema, error.cause?.table, error.cause?.column].filter(Boolean).join('.');
-      console.error('[store] Сбой записи портала, процесс будет перезапущен:', `${error.cause?.code || error.code || 'error'}: ${error.cause?.message || error.message}${pgLocation ? ` at ${pgLocation}` : ''}${error.cause?.query ? `; SQL: ${error.cause.query}` : ''}`);
-      process.nextTick(() => process.exit(1));
-      throw error;
-    });
-    return portalSaveQueue;
+    if (!portalSaveInFlight) return runPortalSave();
+    if (!portalSaveNextPromise) {
+      portalSaveNextPromise = portalSaveQueue.catch(() => {}).then(() => {
+        portalSaveNextPromise = null;
+        return runPortalSave();
+      });
+    }
+    return portalSaveNextPromise;
   }
   try { store.save(db); } catch (error) {
     console.error('[store] Сбой записи портала, процесс будет перезапущен:', error.code || error.message);
@@ -154,7 +190,7 @@ async function migrateUsernames() {
 /* -------------------------------- helpers -------------------------------- */
 
 async function send(res, code, obj) {
-  if (portalStore) await portalSaveQueue;
+  if (portalStore) await (portalSaveNextPromise || portalSaveQueue);
   if (res.destroyed || res.headersSent) return;
   const payload = JSON.stringify(obj);
   res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
@@ -470,6 +506,7 @@ const results = require('./server/results').createResults({ dataDir: DATA, porta
 const moduleCtx = { getDB: () => db, saveDB, nid, ok, bad, isOnline, settingsOf, pushInbox, subjName, teacherFio, DATA, FILE_STORAGE, permsOf, teacherGroups, markDirty: () => { dbDirty = true; } };
 const { createMessages, MAX_FILE_BYTES } = require('./server/messages');
 const messages = createMessages(moduleCtx);
+moduleCtx.notifyUsers = messages.notifyUsers;
 const help = require('./server/help').createHelp(moduleCtx); // помощь преподавателю: обращения к администрации (server/help.js)
 const apiModules = [messages, require('./server/clubs').createClubs(moduleCtx), require('./server/dorm').createDorm(moduleCtx),
   require('./server/polls').createPolls(Object.assign({ audit }, moduleCtx)), help.handle]; // голосование (server/polls.js)
