@@ -16,36 +16,19 @@
   };
   const REACTION_LIST = ['👍', '👏', '❤️', '🔥', '❓'];
   const PREFS_KEY = 'ku_conf_prefs_v1';
-  const THEME_PRESETS = [
-    { id: 'zoom', label: 'Zoom Dark' },
-    { id: 'midnight', label: 'Midnight' },
-    { id: 'amoled', label: 'AMOLED' },
-    { id: 'light', label: 'Светлая' }
-  ];
-  const ACCENT_PRESETS = [
-    { id: '#2d8cff', label: 'Zoom Blue' },
-    { id: '#10b981', label: 'Emerald' },
-    { id: '#8b5cf6', label: 'Violet' },
-    { id: '#f59e0b', label: 'Amber' },
-    { id: '#f43f5e', label: 'Rose' }
-  ];
   const SCREEN_QUALITY_PRESETS = {
-    max: { label: 'Максимум (до 4K, 60 fps, чёткий текст)', maxWidth: 3840, maxHeight: 2160, idealWidth: 2560, idealHeight: 1440, idealFps: 30, maxFps: 60, bitrate: 6_500_000 },
-    high: { label: 'Высокое (1080p, 30 fps — рекомендуется)', maxWidth: 1920, maxHeight: 1080, idealWidth: 1920, idealHeight: 1080, idealFps: 30, maxFps: 30, bitrate: 4_500_000 },
+    max: { label: 'Максимум (до 4K, 60 fps)', maxWidth: 3840, maxHeight: 2160, idealWidth: 2560, idealHeight: 1440, idealFps: 30, maxFps: 60, bitrate: 6_500_000 },
+    high: { label: 'Высокое (1080p, 30 fps)', maxWidth: 1920, maxHeight: 1080, idealWidth: 1920, idealHeight: 1080, idealFps: 30, maxFps: 30, bitrate: 4_500_000 },
     balanced: { label: 'Эконом (720p, 24 fps)', maxWidth: 1280, maxHeight: 720, idealWidth: 1280, idealHeight: 720, idealFps: 24, maxFps: 24, bitrate: 2_200_000 }
   };
   const DEFAULT_PREFS = {
-    theme: 'zoom',          // 'zoom' | 'midnight' | 'amoled' | 'light'
-    accent: '#2d8cff',
     viewMode: 'gallery',    // 'gallery' | 'speaker'
     tileSize: 'normal',     // 'compact' | 'normal' | 'large'
-    tileRadius: 'rounded',  // 'rounded' | 'sharp'
     mirrorSelf: true,
     hideNoVideo: false,
     alwaysShowNames: true,
     screenQuality: 'high',  // 'max' | 'high' | 'balanced'
     screenHint: 'detail',   // 'detail' | 'motion'
-    lowLatency: true,
     noiseSuppression: true,
     echoCancellation: true,
     handSound: true
@@ -115,15 +98,10 @@
     const shell = document.getElementById('cfShell');
     if (!shell) return;
     const pr = C.prefs || DEFAULT_PREFS;
-    shell.dataset.cfTheme = pr.theme || 'zoom';
+    const appPrefs = typeof getPrefs === 'function' ? getPrefs() : null;
     shell.dataset.cfTileSize = pr.tileSize || 'normal';
-    shell.dataset.cfRadius = pr.tileRadius || 'rounded';
+    shell.dataset.cfRadius = (appPrefs && appPrefs.uiRadius) || 'rounded';
     shell.dataset.cfNames = pr.alwaysShowNames ? 'always' : 'hover';
-    if (shell.style && typeof shell.style.setProperty === 'function') {
-      shell.style.setProperty('--cf-accent', pr.accent || '#2d8cff');
-    } else if (shell.style) {
-      shell.style['--cf-accent'] = pr.accent || '#2d8cff';
-    }
   }
 
   function updatePref(patch, opts) {
@@ -131,7 +109,6 @@
     savePrefs();
     applyConfPrefs();
     if (opts && opts.reapplyMedia) {
-      // Мгновенно обновляем параметры всех активных WebRTC-отправителей и приёмников без переподключения
       for (const entry of C.peers.values()) {
         if (entry.screenSender) applyScreenSenderParams(entry.screenSender);
         if (entry.camSender) applyCamSenderParams(entry.camSender);
@@ -174,16 +151,12 @@
     } catch {}
   }
 
+  // Минимальная задержка стрима всегда включена автоматически (без лишних переключателей в UI)
   function applyLowLatencyReceiver(tx) {
     const receiver = tx && tx.receiver;
     if (!receiver) return;
-    const target = C.prefs.lowLatency ? 0 : null;
-    try {
-      if ('playoutDelayHint' in receiver) receiver.playoutDelayHint = target === 0 ? 0 : undefined;
-    } catch {}
-    try {
-      if ('jitterBufferTarget' in receiver) receiver.jitterBufferTarget = target;
-    } catch {}
+    try { if ('playoutDelayHint' in receiver) receiver.playoutDelayHint = 0; } catch {}
+    try { if ('jitterBufferTarget' in receiver) receiver.jitterBufferTarget = 0; } catch {}
   }
 
   function applyAudioSenderParams(sender) {
@@ -304,7 +277,7 @@
       echoCancellation: Boolean(C.prefs.echoCancellation),
       noiseSuppression: Boolean(C.prefs.noiseSuppression),
       autoGainControl: true,
-      ...(C.prefs.lowLatency ? { latency: 0.01 } : {})
+      latency: 0.01
     };
     const attempts = [
       { audio: devId ? Object.assign({ deviceId: { exact: devId } }, audioBase) : audioBase, video: false },
@@ -1845,19 +1818,21 @@
         <div class="cf-stage-area" id="cfStageArea">
           <div class="cf-hand-banner" id="cfHandBanner" hidden></div>
           <div class="cf-react-layer" id="cfReactLayer" aria-hidden="true"></div>
-          <section class="cf-stage" id="cfStage" hidden>
-            <div class="cf-stage-bar">
-              <span class="cf-stage-badge" id="cfStageBadge"></span>
-              <div class="cf-stage-acts">
-                <button type="button" class="cf-glass-ib" id="cfStageFitBtn" title="${t('Масштаб экрана')}">${svg('grid')}</button>
-                <button type="button" class="cf-glass-ib" id="cfStageUnpinBtn" title="${t('Открепить')}" hidden>${svg('x')}</button>
-                <button type="button" class="cf-glass-ib" id="cfStageFsBtn" title="${t('На весь экран')}">${svg('expand')}</button>
+          <div class="cf-stage-body" id="cfStageBody">
+            <section class="cf-stage" id="cfStage" hidden>
+              <div class="cf-stage-bar">
+                <span class="cf-stage-badge" id="cfStageBadge"></span>
+                <div class="cf-stage-acts">
+                  <button type="button" class="cf-glass-ib" id="cfStageFitBtn" title="${t('Масштаб экрана')}">${svg('grid')}</button>
+                  <button type="button" class="cf-glass-ib" id="cfStageUnpinBtn" title="${t('Открепить')}" hidden>${svg('x')}</button>
+                  <button type="button" class="cf-glass-ib" id="cfStageFsBtn" title="${t('На весь экран')}">${svg('expand')}</button>
+                </div>
               </div>
-            </div>
-            <video id="cfStageVideo" class="cf-stage-video" autoplay playsinline muted hidden></video>
-            <div class="cf-stage-ph" id="cfStagePh" hidden></div>
-          </section>
-          <div class="cf-grid" id="cfGrid"></div>
+              <video id="cfStageVideo" class="cf-stage-video" autoplay playsinline muted hidden></video>
+              <div class="cf-stage-ph" id="cfStagePh" hidden></div>
+            </section>
+            <div class="cf-grid" id="cfGrid"></div>
+          </div>
         </div>
         <div class="cf-drawer-host" id="cfDrawerHost"></div>
       </div>
@@ -1939,58 +1914,62 @@
     const isSpeaker = C.prefs.viewMode === 'speaker';
     const qPreset = SCREEN_QUALITY_PRESETS[C.prefs.screenQuality] || SCREEN_QUALITY_PRESETS.high;
 
-    // Верхняя панель в стиле Zoom: слева статус/защита + название, справа переключатель «Вид» и полный экран
+    // Верхняя панель в едином стиле KU Message + понятные кнопки вида и полного экрана
     const topbar = document.getElementById('cfTopbar');
     if (topbar) {
       topbar.innerHTML = `
         <div class="cf-tb-l">
-          <a class="cf-glass-ib only-m" href="#/" title="${t('Назад')}">${svg('back')}</a>
-          <span class="cf-live-dot-wrap" title="${t('Прямой эфир с минимальной задержкой')}"><i class="cf-dot"></i></span>
+          <a class="cf-tb-back only-m" href="#/" title="${t('Назад')}">${svg('back')}</a>
+          <span class="cf-live-dot-wrap" title="${t('Идёт эфир')}"><i class="cf-dot"></i></span>
           <div class="cf-tb-title">
             <b>${esc(r.title)}</b>
-            <small>${esc(tv(r.subjectTitle))} · ${esc(t(mm.short))} · <span id="cfClock">${fmtDur(Date.now() - r.createdAt)}</span>${C.prefs.lowLatency ? ` · <span class="cf-ll-tag">⚡ ${t('Без задержки')}</span>` : ''}</small>
+            <small>${esc(tv(r.subjectTitle))} · ${esc(t(mm.short))} · <span id="cfClock">${fmtDur(Date.now() - r.createdAt)}</span></small>
           </div>
         </div>
         <div class="cf-tb-r">
           ${handsCount ? `
-            <button type="button" class="cf-tb-btn cf-tb-hand-alert" id="cfBtnHandsTop" title="${t('Поднятые руки')}">
+            <button type="button" class="cf-tb-btn cf-tb-hand-alert" id="cfBtnHandsTop" title="${t('Показать очередь поднятых рук')}">
               <span>✋ ${handsCount}</span>
             </button>
           ` : ''}
-          <button type="button" class="cf-tb-btn ${isSpeaker ? 'on' : ''}" id="cfBtnViewMode" title="${t('Переключить вид: Галерея / Докладчик')}">
-            ${svg('grid')}<span>${t(isSpeaker ? 'Докладчик' : 'Галерея')}</span>
-          </button>
-          <button type="button" class="cf-tb-btn ${C.expanded ? 'on' : ''}" id="cfBtnExpand" title="${t(C.expanded ? 'Выйти из полноэкранного режима (F)' : 'Развернуть конференцию на весь экран (F)')}">
-            ${svg(C.expanded ? 'minimize' : 'expand')}<span>${t(C.expanded ? 'Обычный вид' : 'На весь экран')}</span>
+          <div class="cf-view-sw" role="group" aria-label="${t('Вид конференции')}">
+            <button type="button" class="cf-vs-btn ${!isSpeaker ? 'on' : ''}" id="cfViewGallery" title="${t('Все участники сеткой')}">
+              ${svg('grid')}<span>${t('Сетка')}</span>
+            </button>
+            <button type="button" class="cf-vs-btn ${isSpeaker ? 'on' : ''}" id="cfViewSpeaker" title="${t('Крупно активный докладчик')}">
+              ${svg('user')}<span>${t('Докладчик')}</span>
+            </button>
+          </div>
+          <button type="button" class="cf-tb-btn ${C.expanded ? 'on' : ''}" id="cfBtnExpand" title="${t(C.expanded ? 'Вернуть обычный размер (F)' : 'Развернуть на весь экран (F)')}">
+            ${svg(C.expanded ? 'minimize' : 'expand')}<span>${t(C.expanded ? 'Свернуть' : 'Во весь экран')}</span>
           </button>
         </div>
       `;
       const topHands = topbar.querySelector('#cfBtnHandsTop');
       if (topHands) topHands.onclick = () => { C.drawer = 'people'; patchHeaderAndDock(); patchDrawer(); };
-      topbar.querySelector('#cfBtnViewMode').onclick = () => {
-        updatePref({ viewMode: C.prefs.viewMode === 'speaker' ? 'gallery' : 'speaker' });
-      };
+      topbar.querySelector('#cfViewGallery').onclick = () => updatePref({ viewMode: 'gallery' });
+      topbar.querySelector('#cfViewSpeaker').onclick = () => updatePref({ viewMode: 'speaker' });
       topbar.querySelector('#cfBtnExpand').onclick = () => toggleFullConference();
     }
 
-    // Нижняя панель управления в стиле Zoom (3 зоны: слева Звук+Видео, в центре Участники/Чат/Зелёная Демка/Реакции/Рука/Права/Настройки, справа красная кнопка Выход/Завершить)
+    // Нижняя панель управления в стиле Zoom (понятные названия и цвета в едином стиле KU Message)
     const dock = document.getElementById('cfDock');
     if (dock) {
       dock.innerHTML = `
         <div class="cf-dock-group cf-dock-left">
           <button type="button" class="cf-d-btn ${C.micOn ? 'on' : 'muted'}" id="cfMicBtn" title="${t(C.micOn ? 'Выключить микрофон (M)' : 'Включить микрофон (M)')}">
             <span class="cf-d-ic">${svg(C.micOn ? 'mic' : 'micOff')}</span>
-            <span class="cf-d-lbl">${t(C.micOn ? 'Выкл. звук' : 'Вкл. звук')}</span>
+            <span class="cf-d-lbl">${t('Микрофон')}</span>
           </button>
 
-          <button type="button" class="cf-d-btn ${C.camOn ? 'on' : 'off-cam'}" id="cfCamBtn" title="${t(C.camOn ? 'Выключить камеру (V)' : 'Включить камеру — необязательно (V)')}">
+          <button type="button" class="cf-d-btn ${C.camOn ? 'on' : 'off-cam'}" id="cfCamBtn" title="${t(C.camOn ? 'Выключить камеру (V)' : 'Включить камеру (V)')}">
             <span class="cf-d-ic">${svg(C.camOn ? 'video' : 'videoOff')}</span>
-            <span class="cf-d-lbl">${t(C.camOn ? 'Остановить' : 'Видео')}</span>
+            <span class="cf-d-lbl">${t('Камера')}</span>
           </button>
         </div>
 
         <div class="cf-dock-group cf-dock-center">
-          <button type="button" class="cf-d-btn ${C.drawer === 'people' ? 'active-tab' : ''}" id="cfBtnPeople" title="${t('Участники')}">
+          <button type="button" class="cf-d-btn ${C.drawer === 'people' ? 'active-tab' : ''}" id="cfBtnPeople" title="${t('Список участников')}">
             <span class="cf-d-ic">
               ${svg('users')}
               <em class="cf-d-cnt">${people.length}</em>
@@ -1999,7 +1978,7 @@
             <span class="cf-d-lbl">${t('Участники')}</span>
           </button>
 
-          <button type="button" class="cf-d-btn ${C.drawer === 'chat' ? 'active-tab' : ''}" id="cfBtnChat" title="${t('Чат эфира')}">
+          <button type="button" class="cf-d-btn ${C.drawer === 'chat' ? 'active-tab' : ''}" id="cfBtnChat" title="${t('Чат конференции')}">
             <span class="cf-d-ic">
               ${svg('chat')}
               ${C.unreadChat ? `<em class="cf-d-badge">${C.unreadChat}</em>` : ''}
@@ -2007,29 +1986,29 @@
             <span class="cf-d-lbl">${t('Чат')}</span>
           </button>
 
-          <button type="button" class="cf-d-btn cf-d-share ${C.screenOn ? 'sharing' : ''} ${!allowScr ? 'locked' : ''}" id="cfScreenBtn" title="${t(C.screenOn ? 'Остановить демонстрацию экрана' : allowScr ? 'Демонстрация экрана без потери качества' : 'Преподаватель может выдать право на экран')} (${esc(qPreset.maxWidth === 3840 ? '4K' : qPreset.maxWidth === 1920 ? '1080p' : '720p')})">
+          <button type="button" class="cf-d-btn cf-d-share ${C.screenOn ? 'sharing' : ''} ${!allowScr ? 'locked' : ''}" id="cfScreenBtn" title="${t(C.screenOn ? 'Остановить демонстрацию экрана' : allowScr ? 'Показать свой экран' : 'Преподаватель может выдать право на экран')} (${esc(qPreset.maxWidth === 3840 ? '4K' : qPreset.maxWidth === 1920 ? '1080p' : '720p')})">
             <span class="cf-d-ic">${svg(C.screenOn ? 'screenOff' : 'screen')}</span>
-            <span class="cf-d-lbl">${t(C.screenOn ? 'Стоп экран' : 'Демонстрация')}</span>
-          </button>
-
-          <button type="button" class="cf-d-btn ${C.popover === 'react' ? 'active-tab' : ''}" id="cfReactBtn" title="${t('Реакции')}">
-            <span class="cf-d-ic">${svg('smile')}</span>
-            <span class="cf-d-lbl">${t('Реакции')}</span>
+            <span class="cf-d-lbl">${t(C.screenOn ? 'Стоп экран' : 'Экран')}</span>
           </button>
 
           <button type="button" class="cf-d-btn ${C.handRaised ? 'hand' : ''}" id="cfHandBtn" title="${t(C.handRaised ? 'Опустить руку (H)' : 'Поднять руку (H)')}">
             <span class="cf-d-ic">${svg('hand')}</span>
-            <span class="cf-d-lbl">${t(C.handRaised ? 'Опустить' : 'Поднять руку')}</span>
+            <span class="cf-d-lbl">${t(C.handRaised ? 'Опустить' : 'Рука')}</span>
+          </button>
+
+          <button type="button" class="cf-d-btn ${C.popover === 'react' ? 'active-tab' : ''}" id="cfReactBtn" title="${t('Отправить реакцию')}">
+            <span class="cf-d-ic">${svg('smile')}</span>
+            <span class="cf-d-lbl">${t('Реакции')}</span>
           </button>
 
           ${host ? `
-            <button type="button" class="cf-d-btn ${C.popover === 'host' || r.allowStudentScreen ? 'active-tab' : ''}" id="cfHostScreenPerm" title="${t('Управление конференцией и правами экрана')}">
+            <button type="button" class="cf-d-btn ${C.popover === 'host' || r.allowStudentScreen ? 'active-tab' : ''}" id="cfHostScreenPerm" title="${t('Управление конференцией и правами студентов')}">
               <span class="cf-d-ic">${svg('shield')}</span>
-              <span class="cf-d-lbl">${t('Безопасность')}</span>
+              <span class="cf-d-lbl">${t('Управление')}</span>
             </button>
           ` : ''}
 
-          <button type="button" class="cf-d-btn ${C.drawer === 'devices' ? 'active-tab' : ''}" id="cfBtnDevices" title="${t('Настройки и оформление конференции')}">
+          <button type="button" class="cf-d-btn ${C.drawer === 'devices' ? 'active-tab' : ''}" id="cfBtnDevices" title="${t('Настройки устройств, экрана и оформления')}">
             <span class="cf-d-ic">${svg('sliders')}</span>
             <span class="cf-d-lbl">${t('Настройки')}</span>
           </button>
@@ -2040,7 +2019,7 @@
             <button type="button" class="cf-zoom-end" id="cfEndAllBtn" title="${t('Завершить конференцию для всех')}">
               ${t('Завершить')}
             </button>
-            <button type="button" class="cf-zoom-leave-sub" id="cfLeaveBtn" title="${t('Выйти из конференции')}">
+            <button type="button" class="cf-zoom-leave-sub" id="cfLeaveBtn" title="${t('Выйти из конференции, не завершая её')}">
               ${svg('phoneOff')}
             </button>
           ` : `
@@ -2166,6 +2145,8 @@
     const stagePeer = pinnedPeer || speakerPeer;
     const hasStage = Boolean(sharer || stagePeer);
     area.classList.toggle('with-stage', hasStage);
+    const stageBody = document.getElementById('cfStageBody');
+    if (stageBody) stageBody.classList.toggle('with-stage', hasStage);
     stage.hidden = !hasStage;
 
     const badge = document.getElementById('cfStageBadge');
@@ -2417,34 +2398,44 @@
       };
     } else if (C.drawer === 'devices') {
       const pr = C.prefs;
+      const appPrefs = typeof getPrefs === 'function' ? getPrefs() : { mode: 'light', palette: 'auto', uiRadius: 'rounded' };
+      const palMap = typeof PALETTES === 'object' && PALETTES ? PALETTES : { ku: '#05a4ba', blue: '#2563eb', emerald: '#1f9d6b', violet: '#6d4bd8', amber: '#d97706', pink: '#d63384' };
+      const curMode = appPrefs.mode || 'light';
+      const curPal = appPrefs.palette || 'auto';
+      const themeOpts = [
+        ['light', 'Светлая'],
+        ['dark', 'Тёмная'],
+        ['midnight', 'Полуночная'],
+        ['amoled', 'AMOLED']
+      ];
       hostEl.innerHTML = `
         <aside class="cf-drawer">
           <div class="cf-drawer-h">
-            <b>${t('Настройки и оформление')}</b>
+            <b>${t('Настройки')}</b>
             <button type="button" class="ib sm" id="cfCloseDrawer" aria-label="${t('Закрыть')}">${svg('x')}</button>
           </div>
           <div class="cf-drawer-b cf-dev-pane">
             <div class="cf-set-sec">
-              <div class="cf-set-h">${t('Оформление конференции')}</div>
+              <div class="cf-set-h">${t('Оформление KU Message')}</div>
               <div class="cf-theme-grid">
-                ${THEME_PRESETS.map(th => `
-                  <button type="button" class="cf-theme-card ${pr.theme === th.id ? 'on' : ''}" data-cf-theme="${th.id}">
-                    <span class="cf-theme-prev cf-tp-${th.id}"></span>
-                    <span>${esc(t(th.label))}</span>
+                ${themeOpts.map(([id, lbl]) => `
+                  <button type="button" class="cf-theme-card ${curMode === id ? 'on' : ''}" data-app-mode="${id}">
+                    <span class="cf-theme-prev cf-tp-${id}"></span>
+                    <span>${esc(t(lbl))}</span>
                   </button>
                 `).join('')}
               </div>
 
               <label class="lbl">${t('Акцентный цвет')}</label>
               <div class="cf-accent-row">
-                ${ACCENT_PRESETS.map(ac => `
-                  <button type="button" class="cf-acc-dot ${pr.accent === ac.id ? 'on' : ''}" data-cf-accent="${ac.id}" style="background:${ac.id}" title="${esc(ac.label)}"></button>
+                ${Object.entries(palMap).map(([k, hex]) => `
+                  <button type="button" class="cf-acc-dot ${curPal === k ? 'on' : ''}" data-app-pal="${k}" style="background:${hex}" title="${esc(k)}"></button>
                 `).join('')}
               </div>
 
-              <label class="lbl">${t('Раскладка и плитки')}</label>
+              <label class="lbl">${t('Вид и плитки')}</label>
               <div class="cf-seg-row">
-                <button type="button" class="cf-seg ${pr.viewMode === 'gallery' ? 'on' : ''}" data-cf-view="gallery">${t('Галерея')}</button>
+                <button type="button" class="cf-seg ${pr.viewMode === 'gallery' ? 'on' : ''}" data-cf-view="gallery">${t('Сетка')}</button>
                 <button type="button" class="cf-seg ${pr.viewMode === 'speaker' ? 'on' : ''}" data-cf-view="speaker">${t('Докладчик')}</button>
               </div>
               <div class="cf-seg-row">
@@ -2453,8 +2444,8 @@
                 <button type="button" class="cf-seg ${pr.tileSize === 'large' ? 'on' : ''}" data-cf-size="large">${t('Крупные')}</button>
               </div>
               <div class="cf-seg-row">
-                <button type="button" class="cf-seg ${pr.tileRadius === 'rounded' ? 'on' : ''}" data-cf-rad="rounded">${t('Скруглённые')}</button>
-                <button type="button" class="cf-seg ${pr.tileRadius === 'sharp' ? 'on' : ''}" data-cf-rad="sharp">${t('Строгие')}</button>
+                <button type="button" class="cf-seg ${appPrefs.uiRadius !== 'sharp' ? 'on' : ''}" data-app-rad="rounded">${t('Скруглённые')}</button>
+                <button type="button" class="cf-seg ${appPrefs.uiRadius === 'sharp' ? 'on' : ''}" data-app-rad="sharp">${t('Строгие')}</button>
               </div>
 
               <label class="cf-mod-sw"><input type="checkbox" id="cfPrefMirror" ${pr.mirrorSelf ? 'checked' : ''}><span>${t('Зеркалить свою камеру')}</span></label>
@@ -2463,8 +2454,8 @@
             </div>
 
             <div class="cf-set-sec">
-              <div class="cf-set-h">${t('Демонстрация экрана и стрим')}</div>
-              <label class="lbl" for="cfPrefScrQ">${t('Качество демонстрации экрана')}</label>
+              <div class="cf-set-h">${t('Демонстрация экрана')}</div>
+              <label class="lbl" for="cfPrefScrQ">${t('Качество показа экрана')}</label>
               <select class="inp" id="cfPrefScrQ">
                 ${Object.entries(SCREEN_QUALITY_PRESETS).map(([k, v]) => `<option value="${k}" ${pr.screenQuality === k ? 'selected' : ''}>${esc(t(v.label))}</option>`).join('')}
               </select>
@@ -2475,12 +2466,11 @@
                 <button type="button" class="cf-seg ${pr.screenHint === 'motion' ? 'on' : ''}" data-cf-hint="motion">${t('Плавное видео')}</button>
               </div>
 
-              <label class="cf-mod-sw"><input type="checkbox" id="cfPrefLowLat" ${pr.lowLatency ? 'checked' : ''}><span>${t('Минимальная задержка стрима')}</span></label>
               <label class="cf-mod-sw"><input type="checkbox" id="cfPrefHandSound" ${pr.handSound ? 'checked' : ''}><span>${t('Звук при поднятии руки')}</span></label>
             </div>
 
             <div class="cf-set-sec">
-              <div class="cf-set-h">${t('Устройства аудио и видео')}</div>
+              <div class="cf-set-h">${t('Микрофон и камера')}</div>
               <label class="lbl" for="cfDevMic">${t('Микрофон')}</label>
               <select class="inp" id="cfDevMic">
                 ${C.devices.mics.length
@@ -2506,15 +2496,24 @@
               <div><kbd>F</kbd><span>${t('На весь экран / обычный вид')}</span></div>
             </div>
 
+            <a class="btn sm wide" href="#/settings/look">${svg('palette')}<span>${t('Все настройки KU Message')}</span></a>
             <button type="button" class="btn sm wide" id="cfPrefReset">${t('Сбросить настройки по умолчанию')}</button>
           </div>
         </aside>
       `;
-      hostEl.querySelectorAll('[data-cf-theme]').forEach(b => { b.onclick = () => updatePref({ theme: b.dataset.cfTheme }); });
-      hostEl.querySelectorAll('[data-cf-accent]').forEach(b => { b.onclick = () => updatePref({ accent: b.dataset.cfAccent }); });
+      const setAppLook = (k, v) => {
+        if (typeof setPref === 'function') {
+          if (typeof getPrefs === 'function' && getPrefs().followPortal) setPref('followPortal', false);
+          setPref(k, v);
+        }
+        applyConfPrefs();
+        patchDrawer();
+      };
+      hostEl.querySelectorAll('[data-app-mode]').forEach(b => { b.onclick = () => setAppLook('mode', b.dataset.appMode); });
+      hostEl.querySelectorAll('[data-app-pal]').forEach(b => { b.onclick = () => setAppLook('palette', b.dataset.appPal); });
+      hostEl.querySelectorAll('[data-app-rad]').forEach(b => { b.onclick = () => setAppLook('uiRadius', b.dataset.appRad); });
       hostEl.querySelectorAll('[data-cf-view]').forEach(b => { b.onclick = () => updatePref({ viewMode: b.dataset.cfView }); });
       hostEl.querySelectorAll('[data-cf-size]').forEach(b => { b.onclick = () => updatePref({ tileSize: b.dataset.cfSize }); });
-      hostEl.querySelectorAll('[data-cf-rad]').forEach(b => { b.onclick = () => updatePref({ tileRadius: b.dataset.cfRad }); });
       hostEl.querySelectorAll('[data-cf-hint]').forEach(b => { b.onclick = () => updatePref({ screenHint: b.dataset.cfHint }, { reapplyMedia: true }); });
       const bindCb = (id, key, opts) => {
         const el = hostEl.querySelector(id);
@@ -2523,7 +2522,6 @@
       bindCb('#cfPrefMirror', 'mirrorSelf');
       bindCb('#cfPrefHideNoVid', 'hideNoVideo');
       bindCb('#cfPrefNames', 'alwaysShowNames');
-      bindCb('#cfPrefLowLat', 'lowLatency', { reapplyMedia: true });
       bindCb('#cfPrefHandSound', 'handSound');
       const scrQ = hostEl.querySelector('#cfPrefScrQ');
       if (scrQ) scrQ.onchange = () => {
@@ -2786,6 +2784,9 @@
     openConference,
     leave: leaveConference,
     updateMiniBar,
-    isJoined: () => C.joined
+    isJoined: () => C.joined,
+    getPrefs: () => Object.assign({}, C.prefs),
+    setPref: (k, v) => updatePref({ [k]: v }, { reapplyMedia: k === 'screenQuality' || k === 'screenHint' }),
+    syncAppearance: () => { applyConfPrefs(); if (C.joined && C.room && C.drawer === 'devices') patchDrawer(); }
   };
 })();

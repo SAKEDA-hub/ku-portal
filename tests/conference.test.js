@@ -1042,17 +1042,24 @@ test('Zoom-style raise-hand queue, lower_all_hands moderation, low-latency WebRT
   assert.equal(lastScreenParams.encodings[0].scaleResolutionDownBy, 1.0);
   assert.ok(lastScreenParams.encodings[0].maxBitrate >= 4_500_000, 'high screen preset should allocate >= 4.5 Mbps');
 
-  // Проверяем кастомизацию: тема, акцент, размер плиток, макс. качество демки и сохранение в localStorage
+  // Проверяем кастомизацию: глобальная тема/цвет KU Message + настройки конференций (размер плиток, макс. качество демки, Speaker View)
   vm.runInContext(`
-    window.__cfZoom.updatePref({ theme: 'midnight', accent: '#8b5cf6', tileSize: 'large', screenQuality: 'max', viewMode: 'speaker' }, { reapplyMedia: true });
+    setPref('followPortal', false);
+    setPref('mode', 'midnight');
+    setPref('palette', 'violet');
+    setPref('uiRadius', 'sharp');
+    window.__cfZoom.updatePref({ tileSize: 'large', screenQuality: 'max', viewMode: 'speaker' }, { reapplyMedia: true });
     window.__cfZoom.applyScreenSenderParams(window.__tx);
   `, sandbox);
   const shell = elements.get('cfShell');
-  assert.equal(shell.dataset.cfTheme, 'midnight');
+  assert.equal(sandbox.document.documentElement.dataset.mode, 'dark');
+  assert.equal(sandbox.document.documentElement.dataset.surface, 'midnight');
+  assert.equal(sandbox.document.documentElement.dataset.palette, 'violet');
+  assert.equal(sandbox.document.documentElement.dataset.radius, 'sharp');
   assert.equal(shell.dataset.cfTileSize, 'large');
-  assert.equal(shell.style._vars['--cf-accent'], '#8b5cf6');
+  assert.equal(shell.dataset.cfRadius, 'sharp');
   assert.equal(lastScreenParams.encodings[0].maxBitrate, 6_500_000);
-  assert.equal(JSON.parse(ls.getItem('ku_conf_prefs_v1')).theme, 'midnight');
+  assert.equal(JSON.parse(ls.getItem('ku_conf_prefs_v1')).screenQuality, 'max');
   // В режиме Speaker View сцена автоматически активируется
   assert.equal(elements.get('cfStage').hidden, false);
 });

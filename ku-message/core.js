@@ -124,9 +124,29 @@ async function api(path, o) {
 }
 
 /* ------------------------------ Оформление ------------------------------
-   По умолчанию — как в KU Portal (тема и цвет приходят при переходе); в настройках можно выбрать свои тему и цвет. */
-const PALETTES = { ku: '#05a4ba', arizona: '#006FBF', emerald: '#1f9d6b', violet: '#6d4bd8', coral: '#e0603f', graphite: '#3f4a56', pink: '#d63384' };
-const PREF_DEFAULTS = { followPortal: true, mode: 'light', palette: 'auto', enterSend: true, previews: true, sound: true, push: false };
+   По умолчанию — как в KU Portal (тема и цвет приходят при переходе); в настройках KU Message можно выбрать свои тему,
+   акцентный цвет и стиль — они применяются ко всему KU Message, включая чаты, предметы и конференции. */
+const PALETTES = {
+  ku: '#05a4ba',
+  arizona: '#006FBF',
+  blue: '#2563eb',
+  emerald: '#1f9d6b',
+  violet: '#6d4bd8',
+  amber: '#d97706',
+  coral: '#e0603f',
+  graphite: '#3f4a56',
+  pink: '#d63384'
+};
+const PREF_DEFAULTS = {
+  followPortal: true,
+  mode: 'light',       // 'light' | 'dark' | 'midnight' | 'amoled' | 'system'
+  palette: 'auto',
+  uiRadius: 'rounded', // 'rounded' | 'sharp'
+  enterSend: true,
+  previews: true,
+  sound: true,
+  push: false
+};
 const prefsKey = () => 'kum_prefs:' + (M.user ? M.user.id : 'guest');
 function getPrefs() { try { return Object.assign({}, PREF_DEFAULTS, JSON.parse(localStorage.getItem(prefsKey()) || '{}')); } catch { return Object.assign({}, PREF_DEFAULTS); } }
 function setPref(k, v) { const p = getPrefs(); p[k] = v; try { localStorage.setItem(prefsKey(), JSON.stringify(p)); } catch { } applyTheme(); }
@@ -138,12 +158,17 @@ function applyTheme() {
   const own = PALETTES[p.palette] ? p.palette : program; // «Авто» — цвет программы пользователя
   const palette = look ? (PALETTES[look.palette] ? look.palette : program) : own;
   const mode = look ? look.mode : p.mode;
-  const dark = mode === 'dark' || (mode === 'system' && matchMedia('(prefers-color-scheme: dark)').matches);
+  const isCustomDark = mode === 'midnight' || mode === 'amoled';
+  const dark = isCustomDark || mode === 'dark' || (mode === 'system' && matchMedia('(prefers-color-scheme: dark)').matches);
   const r = document.documentElement;
   if (palette !== 'ku') r.dataset.palette = palette; else delete r.dataset.palette;
   if (dark) r.dataset.mode = 'dark'; else delete r.dataset.mode;
-  const meta = document.querySelector('meta[name="theme-color"]'); if (meta) meta.content = dark ? '#16191d' : '#ffffff';
-  try { localStorage.setItem('kum_theme', JSON.stringify({ palette, dark })); } catch { }
+  if (isCustomDark) r.dataset.surface = mode; else delete r.dataset.surface;
+  if (p.uiRadius === 'sharp') r.dataset.radius = 'sharp'; else delete r.dataset.radius;
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.content = mode === 'amoled' ? '#000000' : mode === 'midnight' ? '#0d1526' : (dark ? '#16191d' : '#ffffff');
+  try { localStorage.setItem('kum_theme', JSON.stringify({ palette, dark, surface: isCustomDark ? mode : '' })); } catch { }
+  if (window.KUConf && typeof window.KUConf.syncAppearance === 'function') window.KUConf.syncAppearance();
 }
 matchMedia('(prefers-color-scheme: dark)').addEventListener('change', applyTheme);
 
