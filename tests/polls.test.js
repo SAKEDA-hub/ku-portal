@@ -4,7 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const { installation } = require('./harness');
+const { installation, enableAdminMfa } = require('./harness');
 
 const person = (email, role, group = '') => ({ lastName: 'Test', firstName: role, email, role, group, password: 'password-' + email });
 
@@ -18,7 +18,7 @@ test('polls: admin publishes, students vote once and anonymously, others cannot 
   for (const [key, p] of Object.entries(people)) {
     const id = users.find(u => u.email === p.email).id;
     app.cli('approve', id); if (key === 'admin') app.cli('role', id, 'admin');
-    token[key] = (await call('/api/auth/login', { body: p })).value.token;
+    token[key] = key === 'admin' ? await enableAdminMfa(app, p) : (await call('/api/auth/login', { body: p })).value.token;
   }
   const post = (who, route, body) => call('/api/polls/' + route, { token: token[who], body });
 

@@ -143,11 +143,69 @@ function deviceId() {
     return d;
   } catch { return ''; }
 }
-/* Вход: пароль → (если включена двухфакторная аутентификация) код из приложения-аутентификатора */
+/* Вход: пароль → код из приложения-аутентификатора, если он включён. */
 async function loginWith(identifier, password, code) {
   const d = await api('/auth/login', { method: 'POST', body: { identifier, password, code, deviceId: deviceId() } });
   if (d.need2fa) return showCodeStep(identifier, password);
-  S.token = d.token; localStorage.setItem('ku_token', d.token); S.user = d.user; goHome();
+  S.token = d.token; localStorage.setItem('ku_token', d.token); S.user = d.user;
+  if (d.user.mustSetup2fa && !d.user.mustChangePassword) showRequiredMfaSetup(); else goHome();
+}
+
+function showRequiredMfaSetup() {
+  if (!S.user || !S.user.mustSetup2fa || requiredMfaScreenOpen) return;
+  requiredMfaScreenOpen = true;
+  authShell('Обязательная двухфакторная защита', `
+    <p class="tx">${t('Для доступа к административным функциям настройте приложение-аутентификатор и подтвердите код.')}</p>
+    <div id="requiredMfa">
+      <input class="inp" id="mfaAdminPassword" type="password" required maxlength="256" autocomplete="current-password" placeholder="${t('Текущий пароль')}">
+      <button class="btn pri" id="mfaSetupBtn">${t('Продолжить')}</button>
+    </div>
+    <button class="btn ghost" id="mfaLogout" style="margin-top:8px">${t('Выйти')}</button>`);
+  document.getElementById('backToLogin')?.remove();
+  document.getElementById('mfaLogout').onclick = () => logout();
+  const setupRoot = document.getElementById('requiredMfa');
+  const setup = async () => {
+    const button = document.getElementById('mfaSetupBtn');
+    const password = document.getElementById('mfaAdminPassword').value;
+    if (!password) { document.getElementById('mfaAdminPassword').focus(); return authErr(t('Введите текущий пароль')); }
+    authErr(''); button.disabled = true;
+    try {
+      const d = await api('/2fa/setup', { method: 'POST', body: { password } });
+      setupRoot.innerHTML = `
+        <ol class="tf-steps">
+          <li>${t('Установите приложение-аутентификатор: Google Authenticator, Microsoft Authenticator, Aegis и т.п.')}</li>
+          <li>${t('Добавьте аккаунт по ключу (ввести вручную) или откройте ссылку на телефоне:')}
+            <div class="tf-key">${esc(d.secret.replace(/(.{4})/g, '$1 ').trim())}</div>
+            <div class="row2"><button class="btn ghost" id="mfaCopy">${t('Скопировать ключ')}</button><a class="btn ghost" href="${esc(d.uri)}">${t('Открыть в приложении')}</a></div></li>
+          <li>${t('Введите 6-значный код из приложения:')}</li>
+        </ol>
+        <input class="inp" id="mfaCode" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="000000">
+        <button class="btn pri" id="mfaEnableBtn">${t('Подтвердить и включить')}</button>`;
+      document.getElementById('mfaCopy').onclick = () => {
+        if (!navigator.clipboard || !navigator.clipboard.writeText) return;
+        navigator.clipboard.writeText(d.secret).then(() => toast(t('Ключ скопирован'))).catch(() => {});
+      };
+      const enable = async () => {
+        const code = document.getElementById('mfaCode').value.trim();
+        if (!/^\d{6}$/.test(code)) return authErr(t('Введите 6-значный код из приложения-аутентификатора'));
+        const enableButton = document.getElementById('mfaEnableBtn');
+        enableButton.disabled = true; authErr('');
+        try {
+          await api('/2fa/enable', { method: 'POST', body: { code, password } });
+          const current = await api('/me');
+          S.user = current.user;
+          if (S.user.mustSetup2fa) throw new Error(t('Не удалось подтвердить настройку. Попробуйте ещё раз.'));
+          requiredMfaScreenOpen = false;
+          history.replaceState(null, '', location.pathname + location.search + '#/');
+          route();
+        } catch (e) { authErr(e.message); enableButton.disabled = false; }
+      };
+      document.getElementById('mfaEnableBtn').onclick = enable;
+      document.getElementById('mfaCode').onkeydown = e => { if (e.key === 'Enter') enable(); };
+    } catch (e) { authErr(e.message); button.disabled = false; }
+  };
+  document.getElementById('mfaSetupBtn').onclick = setup;
+  document.getElementById('mfaAdminPassword').onkeydown = e => { if (e.key === 'Enter') setup(); };
 }
 function showCodeStep(identifier, password) {
   const box = document.getElementById('authform');

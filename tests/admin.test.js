@@ -4,7 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const { installation } = require('./harness');
+const { installation, enableAdminMfa } = require('./harness');
 const { scrubUsers, purgeDemo } = require('../server/cleanup');
 
 const person = (email, role, extra = {}) => ({ lastName: 'Test', firstName: role, email, role, group: role === 'student' ? 'ИСУ2025-1' : '', password: 'password-' + role, ...extra });
@@ -18,7 +18,7 @@ async function setup(t) {
   const users = JSON.parse(fs.readFileSync(path.join(app.data, 'db.json'))).users;
   const id = email => users.find(u => u.email === email).id;
   app.cli('approve', id(ADMIN.email)); app.cli('role', id(ADMIN.email), 'admin');
-  const admin = (await call('/api/auth/login', { body: ADMIN })).value.token;
+  const admin = await enableAdminMfa(app, ADMIN);
   return { app, call, id, admin };
 }
 const login = (call, p, password = p.password) => call('/api/auth/login', { body: { email: p.email, password } });

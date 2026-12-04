@@ -10,7 +10,7 @@ const { deviceLabel } = require('./http');
 
 function createAccount(ctx) {
   const { getDB, saveDB, ok, bad, sec, audit, passError, reqToken, dropSession, dropUserSessions, pubUser, settingsOf,
-    SETTING_DEFAULTS, SETTING_TEXT_MAX, PASS_SHORT, subjName, teacherFio, WEEKDAYS } = ctx;
+    SETTING_DEFAULTS, SETTING_TEXT_MAX, PASS_SHORT, subjName, teacherFio, WEEKDAYS, requiresAdminMfa = () => false } = ctx;
   return async function handle(p, req, res, u, body) {
     const db = getDB();
     /* ---------- Настройки: конфиденциальность и оповещения ---------- */
@@ -60,7 +60,12 @@ function createAccount(ctx) {
     }
     if (p === '/api/2fa/setup' && req.method === 'POST') {
       if (u.totp && u.totp.enabled) return bad(res, 400, 'Двухфакторная аутентификация уже включена');
-      const secret = b32enc(crypto.randomBytes(20));
+      if (requiresAdminMfa(u)) {
+        if (typeof body.password !== 'string' || body.password.length > 256) return bad(res, 400, 'Введите текущий пароль');
+        const pe = await passError(u, body.password);
+        if (pe) return bad(res, pe[0], pe[1] || 'Неверный пароль');
+      }
+      const secret = u.totp && u.totp.secret && !u.totp.enabled ? u.totp.secret : b32enc(crypto.randomBytes(20));
       u.totp = { secret, enabled: false };
       saveDB();
       const label = encodeURIComponent('KU Portal:' + u.email);
@@ -68,13 +73,22 @@ function createAccount(ctx) {
     }
     if (p === '/api/2fa/enable' && req.method === 'POST') {
       if (!u.totp || !u.totp.secret) return bad(res, 400, 'Сначала получите ключ');
+      if (u.totp.enabled) return bad(res, 400, 'Двухфакторная аутентификация уже включена');
+      if (requiresAdminMfa(u)) {
+        if (typeof body.password !== 'string' || body.password.length > 256) return bad(res, 400, 'Введите текущий пароль');
+        const pe = await passError(u, body.password);
+        if (pe) return bad(res, pe[0], pe[1] || 'Неверный пароль');
+      }
       if (codeBlocked(u.id)) return bad(res, 429, 'Слишком много попыток. Попробуйте через 5 минут');
       if (!totpOk(u.totp.secret, body.code)) { codeFail(u.id); return bad(res, 400, 'Неверный код подтверждения'); }
-      u.totp.enabled = true; codeReset(u.id); saveDB();
+      u.totp.enabled = true; codeReset(u.id);
+      if (requiresAdminMfa(u)) dropUserSessions(u.id, reqToken(req));
+      saveDB();
       audit('portal.2fa.enable', u.id, u.id);
       return ok(res, { twoFactor: true });
     }
     if (p === '/api/2fa/disable' && req.method === 'POST') {
+      if (requiresAdminMfa(u)) return bad(res, 403, 'Администратор не может отключить двухфакторную защиту');
       const pe = await passError(u, String(body.password || ''));
       if (pe) return bad(res, pe[0], pe[1] || 'Неверный пароль');
       delete u.totp; saveDB();

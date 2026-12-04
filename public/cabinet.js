@@ -63,6 +63,7 @@ function paintProfile(section) {
   const u = S.user, p = getPrefs(), pr = programOf(u);
   const autoName = t(PALETTES[pr.palette].name);
   const srv = SRV || { settings: {}, twoFactor: false, passChangedAt: null, demo: false };
+  const adminMfaRequired = !!(permsOf(u).admin || permsOf(u).groupAdminGroups?.length);
   app.innerHTML = `
     ${miniHead('Личный кабинет')}
     <div id="pagebody" class="cab">
@@ -118,7 +119,7 @@ function paintProfile(section) {
         <section class="card set-sec" id="set-security">
           ${secHead('security', 'Безопасность')}
           ${linkRow('lock', 'Сменить пароль', esc(srv.passChangedAt ? t('Последнее изменение: {d}', { d: fmtWhen(srv.passChangedAt) }) : t('Последнее изменение: при регистрации')), 'password')}
-          ${linkRow('shield', 'Двухфакторная аутентификация', esc(srv.twoFactor ? t('Включена · код из приложения при входе') : t('Выключена · код из приложения при входе')), 'twofa')}
+          ${linkRow('shield', 'Двухфакторная аутентификация', esc(srv.twoFactor ? (adminMfaRequired ? t('Включена · обязательна для администратора') : t('Включена · код из приложения при входе')) : (adminMfaRequired ? t('Обязательна · требуется настройка') : t('Выключена · код из приложения при входе'))), 'twofa')}
           ${swRow('loginAlerts', 'bell', 'Оповещать о новом входе', 'Уведомление в портале при входе с нового устройства')}
           ${linkRow('device', 'Активные сеансы', esc(t('Устройства, где выполнен вход')), 'sessions')}
         </section>
@@ -212,6 +213,9 @@ function changePasswordDlg(done) {
 }
 function twoFactorDlg(done) {
   if (SRV && SRV.twoFactor) {
+    if (permsOf(S.user).admin || permsOf(S.user).groupAdminGroups?.length) {
+      return modal(t('Двухфакторная аутентификация'), `<div class="tx">${t('Для администраторов двухфакторная защита обязательна. Для восстановления обратитесь к оператору портала.')}</div>`);
+    }
     return modal(t('Двухфакторная аутентификация'), `
       <div class="tx">${t('Чтобы выключить, введите пароль от аккаунта.')}</div>
       <input class="inp" id="tfPass" type="password" autocomplete="current-password" placeholder="${t('Пароль')}">

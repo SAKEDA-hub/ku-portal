@@ -85,7 +85,13 @@ async function api(path, o) {
   const r = await fetch(API_BASE + '/api' + path, o);
   if (r.status === 401 && S.token) { S.token = null; localStorage.removeItem('ku_token'); S.user = null; route(); throw new Error(t('Сессия истекла')); }
   const j = await r.json().catch(() => ({ error: 'Ошибка сервера' }));
-  if (!r.ok) throw new Error(tv(j.error || 'Ошибка сервера')); // ошибки сервера — на русском, переводим по словарю
+  if (!r.ok) {
+    if (r.status === 403 && j.mfaRequired && S.user) {
+      S.user.mustSetup2fa = true;
+      if (!requiredMfaScreenOpen) showRequiredMfaSetup();
+    }
+    throw new Error(tv(j.error || 'Ошибка сервера')); // ошибки сервера — на русском, переводим по словарю
+  }
   return j;
 }
 
@@ -639,13 +645,13 @@ function viewStub(name) {
 
 /* ============================ Роутер ============================ */
 let askedNewPassword = false;
+let requiredMfaScreenOpen = false;
 function route() {
   stopPoll();
   applyTheme(); // цвета пользователя; до входа и после выхода — KU
   const resetMatch = /^#\/reset\/([0-9a-f]{48})$/.exec(location.hash); // ссылка из письма восстановления (public/auth.js)
   if (resetMatch && !S.user) { stopNotif(); return viewReset(resetMatch[1]); }
-  if (!S.user) { stopNotif(); return location.hash === '#/forgot' ? viewForgot() : viewAuth(); }
-  startNotif();
+  if (!S.user) { requiredMfaScreenOpen = false; stopNotif(); return location.hash === '#/forgot' ? viewForgot() : viewAuth(); }
   const h = location.hash.replace(/^#\/?/, '');
   const parts = h.split('/').filter(Boolean);
   // пароль сброшен администратором — сначала свой пароль вместо временного
@@ -657,6 +663,13 @@ function route() {
     }
     return viewProfile('security');
   }
+  if (S.user.mustSetup2fa) {
+    stopNotif();
+    if (!requiredMfaScreenOpen) showRequiredMfaSetup();
+    return;
+  }
+  requiredMfaScreenOpen = false;
+  startNotif();
   switch (parts[0]) {
     case undefined: return viewHome();
     case 'schedule': return S.user.role === 'staff' ? viewHome() : viewSchedule();

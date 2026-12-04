@@ -325,9 +325,16 @@ function trackOf(u) {
   const g = String(u.group || '').trim().toUpperCase();
   return /^БТ/.test(g) ? 'bio' : /^(ИСУ|ИС|ВТ|IT)/.test(g) ? 'it' : '';
 }
+function adminMfaRequired(user) {
+  if (!user || user.demo) return false;
+  const p = permsOf(user);
+  return p.admin || p.groupAdminGroups.length > 0;
+}
+function adminMfaSetupPending(user) { return adminMfaRequired(user) && !(user.totp && user.totp.enabled); }
 function pubUser(u) {
   if (!u) return null;
-  return { id: u.id, role: u.role, fio: u.fio, firstName: u.firstName, email: u.email, login: u.login || '', group: u.group || '', groups: u.role === 'teacher' ? groupsOf(u) || [] : [], program: programOf(u), track: trackOf(u), perms: permsOf(u), mustChangePassword: !!u.mustChangePassword, demo: DEMO_ON && !!u.demo };
+  const permissions = permsOf(u);
+  return { id: u.id, role: u.role, fio: u.fio, firstName: u.firstName, email: u.email, login: u.login || '', group: u.group || '', groups: u.role === 'teacher' ? groupsOf(u) || [] : [], program: programOf(u), track: trackOf(u), perms: permissions, mustChangePassword: !!u.mustChangePassword, mustSetup2fa: adminMfaSetupPending(u), demo: DEMO_ON && !!u.demo };
 }
 
 const MONTHS = ['Январь', 'Февраль', 'Март', 'Апрель', 'Май', 'Июнь', 'Июль', 'Август', 'Сентябрь', 'Октябрь', 'Ноябрь', 'Декабрь'];
@@ -515,13 +522,17 @@ const apiModules = [messages, require('./server/clubs').createClubs(moduleCtx), 
 const recovery = require('./server/recovery').createRecovery({ getDB: () => db, saveDB, ok, bad, sec, audit, grantOf, clientIp, dropUserSessions });
 /* Аккаунт (настройки, 2FA, сеансы, выгрузка, удаление) и учёба (расписание, оценки, рейтинг) — server/account.js, server/study.js */
 const account = require('./server/account').createAccount({ getDB: () => db, saveDB, ok, bad, sec, audit, passError, reqToken, dropSession, dropUserSessions,
-  pubUser, settingsOf, SETTING_DEFAULTS, SETTING_TEXT_MAX, PASS_SHORT, subjName, teacherFio, WEEKDAYS });
+  pubUser, settingsOf, SETTING_DEFAULTS, SETTING_TEXT_MAX, PASS_SHORT, subjName, teacherFio, WEEKDAYS, requiresAdminMfa: adminMfaRequired });
 const study = require('./server/study').createStudy({ getDB: () => db, saveDB, ok, bad, audit, nid, isOnline, settingsOf, pushInbox, subjName, teacherFio,
   avgOf, nextLesson, detectDiscipline, teacherHasGroup, teacherGroups, WEEKDAYS });
 const admin = require('./server/admin').createAdmin({ getDB: () => db, saveDB, nid, ok, bad, sec, audit, passError, reqToken, dropUserSessions, isOnline, DATA, help,
   FILE_STORAGE, allowDocumentSnapshots: PORTAL_DRIVER === 'json',
   provisionQueue: portalStore, clearRotationBackups: () => store?.clearBackups(), seedTestExams: () => examSync.seedPortalTestExams?.(), getTeacherGroups: teacherGroups });
 const MUST_CHANGE_ALLOWED = new Set(['/api/auth/password', '/api/settings', '/api/sessions', '/api/inbox']);
+const MFA_ENROLL_ALLOWED = new Map([
+  ['/api/auth/login', 'POST'], ['/api/auth/logout', 'POST'], ['/api/auth/password', 'POST'], ['/api/me', 'GET'],
+  ['/api/settings', 'GET'], ['/api/2fa/setup', 'POST'], ['/api/2fa/enable', 'POST'],
+]);
 const publicAIRate = sec.createLimiter({ max: 30, windowMs: 60_000 });
 const handoffCodes = new Map(); // одноразовые коды перехода в KU Message: code → { uid, exp }
 const HANDOFF_CODE_MS = 60 * 1000;
@@ -576,6 +587,15 @@ async function handleRequest(req, res) {
     if (req.method === 'OPTIONS') {
       if (!allowedOrigins.has(origin)) { res.writeHead(403); res.end(); return; }
       res.writeHead(204); res.end(); return;
+    }
+  }
+
+  // Keep administrator sessions inside the password and MFA enrollment flow until TOTP is active.
+  if (p.startsWith('/api/') && req.headers.authorization) {
+    const sessionUser = userOf(req);
+    if (adminMfaSetupPending(sessionUser) && MFA_ENROLL_ALLOWED.get(p) !== req.method) {
+      req.resume();
+      return send(res, 403, { error: 'Для доступа администратора включите двухфакторную защиту', mfaRequired: true });
     }
   }
 

@@ -5,7 +5,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const { installation } = require('./harness');
+const { installation, enableAdminMfa } = require('./harness');
 const { fileProblem } = require('../server/files');
 
 const person = (email, role, group = '') => ({ lastName: 'Test', firstName: role, email, role, group, password: 'password-' + role + '-1' });
@@ -26,7 +26,7 @@ async function setup(t) {
   for (const p of people) app.cli('approve', id(p));
   app.cli('role', id(ADMIN), 'admin');
   const tok = {};
-  for (const p of people) tok[p.email] = (await call('/api/auth/login', { body: p })).value.token;
+  for (const p of people) tok[p.email] = p === ADMIN ? await enableAdminMfa(app, p) : (await call('/api/auth/login', { body: p })).value.token;
   const as = (p, route, body) => call(route, { token: tok[p.email], body });
   return { app, id, as };
 }
