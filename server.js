@@ -147,7 +147,7 @@ function nid(prefix) {
   return prefix + '_' + db.seq[prefix];
 }
 
-const USERNAME_RE = /^[A-Z]{2,5}[0-9]{4}$/;
+const USERNAME_RE = /^[A-Z]{2,5}[0-9]{3,4}$/;
 const CYRILLIC_LATIN = Object.freeze({
   А:'A', Б:'B', В:'V', Г:'G', Д:'D', Е:'E', Ё:'E', Ж:'ZH', З:'Z', И:'I', Й:'I', К:'K', Л:'L', М:'M', Н:'N', О:'O', П:'P', Р:'R', С:'S', Т:'T', У:'U', Ф:'F', Х:'KH', Ц:'TS', Ч:'CH', Ш:'SH', Щ:'SHCH', Ъ:'', Ы:'Y', Ь:'', Э:'E', Ю:'YU', Я:'YA',
   Ә:'A', Ғ:'G', Қ:'K', Ң:'N', Ө:'O', Ұ:'U', Ү:'U', Һ:'H', І:'I',
