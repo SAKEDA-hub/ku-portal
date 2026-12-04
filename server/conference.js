@@ -9,13 +9,15 @@
 const crypto = require('node:crypto');
 
 const MODES = new Set(['audio_lecture', 'practice', 'video']);
-const SIGNAL_TYPES = new Set(['offer', 'answer', 'ice']);
+const SIGNAL_TYPES = new Set(['offer', 'answer', 'ice', 'meta']);
 const REACTIONS = new Set(['👍', '👏', '❤️', '🔥', '❓']);
 const MAX_TITLE = 140;
 const MAX_CHAT = 800;
 const MAX_CHAT_HISTORY = 120;
 const MAX_CONF_HISTORY = 40;
 const MAX_SIGNAL_BYTES = 64 * 1024;
+const MAX_PENDING_SIGNALS = 64;
+const PENDING_SIGNAL_TTL_MS = 20_000;
 const STALE_PEER_MS = 45_000;
 
 const ICE_SERVERS = (() => {
@@ -26,7 +28,16 @@ const ICE_SERVERS = (() => {
     } catch {}
   }
   return [
-    { urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302', 'stun:stun2.l.google.com:19302'] }
+    {
+      urls: [
+        'stun:stun.l.google.com:19302',
+        'stun:stun1.l.google.com:19302',
+        'stun:stun2.l.google.com:19302',
+        'stun:stun3.l.google.com:19302',
+        'stun:stun4.l.google.com:19302',
+        'stun:stun.cloudflare.com:3478'
+      ]
+    }
   ];
 })();
 
@@ -126,6 +137,7 @@ function createConferences(ctx) {
   function removePeer(r, userId, reason = 'left') {
     if (!r || !r.peers.has(userId)) return false;
     r.peers.delete(userId);
+    if (r.pendingSignals) r.pendingSignals.delete(userId);
     for (const c of streams) {
       if (c.confId === r.id && c.userId === userId) {
         try { c.res.end(); } catch {}
@@ -163,6 +175,7 @@ function createConferences(ctx) {
       }
     }
     r.peers.clear();
+    if (r.pendingSignals) r.pendingSignals.clear();
     live.delete(r.id);
     history.unshift(summary);
     if (history.length > MAX_CONF_HISTORY) history.length = MAX_CONF_HISTORY;
@@ -246,6 +259,7 @@ function createConferences(ctx) {
         endedAt: 0,
         peakParticipants: 0,
         peers: new Map(),
+        pendingSignals: new Map(),
         messages: []
       };
       live.set(id, room);
@@ -470,14 +484,30 @@ function createConferences(ctx) {
       if (serialized.length > MAX_SIGNAL_BYTES) return bad(res, 413, 'Слишком большой сигнал');
       const peer = r.peers.get(u.id);
       if (peer) peer.lastSeen = Date.now();
-      broadcast(r.id, 'signal', {
+      const payload = {
         confId: r.id,
         from: u.id,
         type,
         data: body.data,
         ...(meta ? { meta } : {})
-      }, c => c.userId === to);
-      return ok(res, { ok: true });
+      };
+      let delivered = false;
+      for (const c of streams) {
+        if (c.confId === r.id && c.userId === to) {
+          sendSse(c.res, 'signal', payload);
+          delivered = true;
+        }
+      }
+      // Если SSE-поток собеседника ещё открывается после /join — буферизуем сигнал, чтобы не терять ранний offer/ICE
+      if (!delivered) {
+        if (!r.pendingSignals) r.pendingSignals = new Map();
+        const now = Date.now();
+        const q = (r.pendingSignals.get(to) || []).filter(item => now - item.at < PENDING_SIGNAL_TTL_MS);
+        q.push({ at: now, payload });
+        if (q.length > MAX_PENDING_SIGNALS) q.splice(0, q.length - MAX_PENDING_SIGNALS);
+        r.pendingSignals.set(to, q);
+      }
+      return ok(res, { ok: true, queued: !delivered });
     }
 
     // --- SSE-поток событий конференции (авторизация через Authorization: Bearer) ---
@@ -504,6 +534,15 @@ function createConferences(ctx) {
       const client = { res, confId, userId: u.id, role: u.role };
       streams.add(client);
       sendSse(res, 'connected', { room: roomFull(r, u) });
+      // Мгновенно доставляем сигналы (offer/answer/ice), пришедшие пока SSE ещё устанавливался
+      if (r.pendingSignals && r.pendingSignals.has(u.id)) {
+        const now = Date.now();
+        const queued = r.pendingSignals.get(u.id) || [];
+        r.pendingSignals.delete(u.id);
+        for (const item of queued) {
+          if (now - item.at < PENDING_SIGNAL_TTL_MS) sendSse(res, 'signal', item.payload);
+        }
+      }
 
       req.on('close', () => {
         streams.delete(client);

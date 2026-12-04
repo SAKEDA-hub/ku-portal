@@ -598,10 +598,6 @@
       updateMiniBar();
       refreshConfs();
       refreshDevices();
-
-      for (const p of C.room.participants || []) {
-        if (p.userId !== M.user.id) ensurePeer(p.userId);
-      }
     } catch (e) {
       toast(e.message, true);
       stopLocalMedia();
@@ -794,7 +790,13 @@
     if (ev === 'connected' && d.room) {
       C.room = d.room;
       for (const p of C.room.participants || []) {
-        if (p.userId !== M.user.id) ensurePeer(p.userId);
+        if (p.userId === M.user.id) continue;
+        const existing = C.peers.get(p.userId);
+        if (existing && (existing.pc.signalingState === 'closed' || existing.pc.connectionState === 'failed')) {
+          closePeer(p.userId);
+        }
+        const entry = ensurePeer(p.userId);
+        if (entry) routePeerRemoteTracks(p.userId, entry);
       }
       patchActiveRoom();
       updateMiniBar();
@@ -825,9 +827,10 @@
     }
     if (ev === 'peer_state' && d.peer) {
       upsertParticipant(d.peer);
-      // Если пир выключил экран — перераспределяем его оставшиеся треки корректно
-      const entry = C.peers.get(d.peer.userId);
-      if (entry) routePeerRemoteTracks(d.peer.userId, entry);
+      if (d.peer.userId !== M.user.id) {
+        const entry = ensurePeer(d.peer.userId);
+        if (entry) routePeerRemoteTracks(d.peer.userId, entry);
+      }
       patchActiveRoom();
       updateMiniBar();
       return;
@@ -905,7 +908,7 @@
     api('/message/conf/signal', { method: 'POST', body }).catch(() => {});
   }
 
-  async function negotiatePeer(peerId, entry) {
+  async function negotiatePeer(peerId, entry, forceIceRestart) {
     const pc = entry && entry.pc;
     if (!pc || pc.signalingState === 'closed') return;
     if (entry.makingOffer || pc.signalingState !== 'stable') {
@@ -915,58 +918,98 @@
     try {
       entry.makingOffer = true;
       entry.pendingNegotiation = false;
-      await pc.setLocalDescription();
+      entry.negotiatedVersion = entry.trackVersion || 0;
+      if (forceIceRestart && typeof pc.createOffer === 'function') {
+        const offer = await pc.createOffer({ iceRestart: true });
+        await pc.setLocalDescription(offer);
+      } else {
+        try {
+          await pc.setLocalDescription();
+        } catch {
+          const offer = await pc.createOffer();
+          await pc.setLocalDescription(offer);
+        }
+      }
       if (pc.localDescription) {
         sendSignal(peerId, 'offer', { sdp: pc.localDescription.sdp, type: pc.localDescription.type }, buildTrackMeta(entry));
       }
-    } catch {}
-    finally {
+    } catch (err) {
+      if (typeof console !== 'undefined' && console.warn) {
+        console.warn('[KUConf] WebRTC negotiate error:', err && err.message || err);
+      }
+    } finally {
       entry.makingOffer = false;
-      if (entry.pendingNegotiation && pc.signalingState === 'stable') {
+      if (pc.signalingState === 'stable' && (entry.pendingNegotiation || (entry.trackVersion || 0) !== (entry.negotiatedVersion || 0))) {
         entry.pendingNegotiation = false;
         negotiatePeer(peerId, entry);
       }
     }
   }
 
-  function syncPeerTracks(entry) {
+  function hasUnnegotiatedLocalSender(entry) {
+    const pc = entry && entry.pc;
+    if (!pc || pc.signalingState !== 'stable' || typeof pc.getTransceivers !== 'function') return false;
+    const senders = [entry.audioSender, entry.camSender, entry.screenSender].filter(s => s && s.track && s.track.readyState === 'live');
+    if (!senders.length) return false;
+    const txs = pc.getTransceivers();
+    for (const s of senders) {
+      const tx = txs.find(t => t && t.sender === s);
+      if (!tx) continue;
+      if (tx.mid == null) return true;
+      if (tx.currentDirection !== 'sendonly' && tx.currentDirection !== 'sendrecv') return true;
+    }
+    return false;
+  }
+
+  function syncPeerTracks(entry, peerId) {
     const pc = entry.pc;
     if (!pc || pc.signalingState === 'closed') return;
 
     const wantAudio = C.micOn ? liveTrack(C.audioStream, 'audio') : null;
     const wantCam = C.camOn ? liveTrack(C.camStream, 'video') : null;
     const wantScreen = C.screenOn ? liveTrack(C.screenStream, 'video') : null;
+    let metaChanged = false;
+    let structureChanged = false;
 
-    // Аудио
+    // Аудио: используем replaceTrack(null) при выключении, чтобы не пересогласовывать SDP на каждый Mute/Unmute
     if (wantAudio) {
       if (entry.audioSender) {
         if (entry.audioSender.track !== wantAudio) entry.audioSender.replaceTrack(wantAudio).catch(() => {});
       } else {
         entry.audioSender = pc.addTrack(wantAudio, C.audioStream);
+        structureChanged = true;
       }
     } else if (entry.audioSender) {
-      try { pc.removeTrack(entry.audioSender); } catch {}
-      entry.audioSender = null;
+      if (entry.audioSender.track) entry.audioSender.replaceTrack(null).catch(() => {});
     }
 
     // Камера (отдельный поток и отдельный sender!)
     if (wantCam) {
       if (entry.camSender) {
-        if (entry.camSender.track !== wantCam) entry.camSender.replaceTrack(wantCam).catch(() => {});
+        if (entry.camSender.track !== wantCam) {
+          entry.camSender.replaceTrack(wantCam).catch(() => {});
+          metaChanged = true;
+        }
       } else {
         entry.camSender = pc.addTrack(wantCam, C.camStream);
+        structureChanged = true;
       }
     } else if (entry.camSender) {
       try { pc.removeTrack(entry.camSender); } catch {}
       entry.camSender = null;
+      structureChanged = true;
     }
 
     // Демонстрация экрана (НЕЗАВИСИМЫЙ sender — работает параллельно с камерой!)
     if (wantScreen) {
       if (entry.screenSender) {
-        if (entry.screenSender.track !== wantScreen) entry.screenSender.replaceTrack(wantScreen).catch(() => {});
+        if (entry.screenSender.track !== wantScreen) {
+          entry.screenSender.replaceTrack(wantScreen).catch(() => {});
+          metaChanged = true;
+        }
       } else {
         entry.screenSender = pc.addTrack(wantScreen, C.screenStream);
+        structureChanged = true;
         // Поднимаем битрейт для чёткого текста и слайдов
         try {
           const params = entry.screenSender.getParameters();
@@ -978,34 +1021,70 @@
     } else if (entry.screenSender) {
       try { pc.removeTrack(entry.screenSender); } catch {}
       entry.screenSender = null;
+      structureChanged = true;
+    }
+
+    if (metaChanged && peerId && pc.signalingState === 'stable') {
+      sendSignal(peerId, 'meta', { ok: true }, buildTrackMeta(entry));
+    }
+    if (structureChanged) {
+      entry.trackVersion = (entry.trackVersion || 0) + 1;
+      if (peerId) {
+        if (pc.signalingState === 'stable' && !entry.makingOffer) {
+          negotiatePeer(peerId, entry);
+        } else {
+          entry.pendingNegotiation = true;
+        }
+      }
     }
   }
 
   function syncAllPeerTracks() {
-    for (const entry of C.peers.values()) syncPeerTracks(entry);
+    for (const [peerId, entry] of C.peers.entries()) syncPeerTracks(entry, peerId);
   }
 
   function routePeerRemoteTracks(peerId, entry) {
     const peerInfo = C.room && (C.room.participants || []).find(p => p.userId === peerId);
+    const pc = entry && entry.pc;
+    const isStable = !pc || pc.signalingState === 'stable';
     const liveAudioTracks = [];
     const liveVideoItems = [];
+    const inactiveMids = new Set();
+    const candidates = new Map();
 
-    // Убираем треки, чьи transceiver'ы перестали принимать (после removeTrack на стороне отправителя)
-    if (entry.pc && typeof entry.pc.getTransceivers === 'function') {
-      const inactiveMids = new Set();
-      for (const tx of entry.pc.getTransceivers()) {
+    // 1. Собираем актуальные входящие треки из pc.getTransceivers() (единый источник истины).
+    // ВАЖНО: проверяем currentDirection ТОЛЬКО в состоянии 'stable'!
+    // Во время pc.ontrack (внутри setRemoteDescription(offer), ДО setLocalDescription(answer))
+    // currentDirection старого transceiver'а ещё равен 'sendonly' — отсекать его нельзя!
+    if (pc && typeof pc.getTransceivers === 'function') {
+      for (const tx of pc.getTransceivers()) {
         if (!tx || tx.mid == null) continue;
-        const dir = tx.currentDirection || tx.direction;
-        if (dir === 'inactive' || dir === 'sendonly') inactiveMids.add(String(tx.mid));
-      }
-      for (const [k, item] of [...entry.remoteTracks.entries()]) {
-        if (!item || !item.track || item.track.readyState !== 'live' || (item.mid && inactiveMids.has(String(item.mid)))) {
-          entry.remoteTracks.delete(k);
+        const mid = String(tx.mid);
+        if (isStable && (tx.currentDirection === 'inactive' || tx.currentDirection === 'sendonly')) {
+          inactiveMids.add(mid);
+          continue;
+        }
+        const tr = tx.receiver && tx.receiver.track;
+        if (tr && tr.readyState === 'live') {
+          const saved = entry.remoteTracks.get('mid:' + mid) || entry.remoteTracks.get(tr.id);
+          candidates.set('mid:' + mid, { track: tr, mid, streamId: saved ? saved.streamId : '' });
         }
       }
     }
 
-    for (const item of entry.remoteTracks.values()) {
+    // 2. Дополняем треками из ontrack (никогда не удаляем из entry.remoteTracks по временному currentDirection)
+    for (const [k, item] of [...entry.remoteTracks.entries()]) {
+      const tr = item && item.track;
+      if (!tr || tr.readyState !== 'live') {
+        entry.remoteTracks.delete(k);
+        continue;
+      }
+      if (item.mid && inactiveMids.has(String(item.mid))) continue;
+      const key = item.mid ? 'mid:' + String(item.mid) : tr.id;
+      if (!candidates.has(key)) candidates.set(key, item);
+    }
+
+    for (const item of candidates.values()) {
       const tr = item && item.track;
       if (!tr || tr.readyState !== 'live') continue;
       if (tr.kind === 'audio') liveAudioTracks.push(tr);
@@ -1084,6 +1163,10 @@
       makingOffer: false,
       ignoreOffer: false,
       pendingNegotiation: false,
+      trackVersion: 0,
+      negotiatedVersion: 0,
+      sigChain: Promise.resolve(),
+      disconnectTimer: null,
       iceQueue: [],
       audioSender: null,
       camSender: null,
@@ -1100,20 +1183,24 @@
       try { pc.createDataChannel('keepalive'); } catch {}
     }
 
-    syncPeerTracks(entry);
+    syncPeerTracks(entry, peerId);
 
     pc.onicecandidate = (e) => {
       if (e.candidate) sendSignal(peerId, 'ice', e.candidate.toJSON ? e.candidate.toJSON() : e.candidate);
     };
 
     pc.onnegotiationneeded = () => {
+      if (entry.makingOffer && (entry.trackVersion || 0) === (entry.negotiatedVersion || 0)) return;
       negotiatePeer(peerId, entry);
     };
 
     pc.onsignalingstatechange = () => {
-      if (pc.signalingState === 'stable' && entry.pendingNegotiation && !entry.makingOffer) {
-        entry.pendingNegotiation = false;
-        negotiatePeer(peerId, entry);
+      if (pc.signalingState === 'stable') {
+        routePeerRemoteTracks(peerId, entry);
+        if ((entry.pendingNegotiation || (entry.trackVersion || 0) !== (entry.negotiatedVersion || 0) || hasUnnegotiatedLocalSender(entry)) && !entry.makingOffer) {
+          entry.pendingNegotiation = false;
+          negotiatePeer(peerId, entry);
+        }
       }
     };
 
@@ -1132,20 +1219,58 @@
       routePeerRemoteTracks(peerId, entry);
     };
 
+    const scheduleIceRecovery = () => {
+      if (entry.disconnectTimer) clearTimeout(entry.disconnectTimer);
+      entry.disconnectTimer = setTimeout(() => {
+        if (!C.joined || C.peers.get(peerId) !== entry) return;
+        if (pc.connectionState === 'disconnected' || pc.connectionState === 'failed' || pc.iceConnectionState === 'failed') {
+          try { if (typeof pc.restartIce === 'function') pc.restartIce(); } catch {}
+          negotiatePeer(peerId, entry);
+        }
+      }, 4500);
+    };
+
     pc.onconnectionstatechange = () => {
-      if (pc.connectionState === 'failed') {
-        try { pc.restartIce(); } catch {}
+      if (pc.connectionState === 'connected') {
+        if (entry.disconnectTimer) { clearTimeout(entry.disconnectTimer); entry.disconnectTimer = null; }
+        routePeerRemoteTracks(peerId, entry);
+      } else if (pc.connectionState === 'failed') {
+        try { if (typeof pc.restartIce === 'function') pc.restartIce(); } catch {}
+        negotiatePeer(peerId, entry);
+      } else if (pc.connectionState === 'disconnected') {
+        scheduleIceRecovery();
+      }
+    };
+
+    pc.oniceconnectionstatechange = () => {
+      if (pc.iceConnectionState === 'failed') {
+        try { if (typeof pc.restartIce === 'function') pc.restartIce(); } catch {}
+        negotiatePeer(peerId, entry);
+      } else if (pc.iceConnectionState === 'disconnected') {
+        scheduleIceRecovery();
+      } else if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
+        if (entry.disconnectTimer) { clearTimeout(entry.disconnectTimer); entry.disconnectTimer = null; }
+        routePeerRemoteTracks(peerId, entry);
       }
     };
 
     return entry;
   }
 
-  async function handleSignal(sig) {
-    if (!sig || !sig.from || !sig.type) return;
+  function handleSignal(sig) {
+    if (!sig || !sig.from || !sig.type) return Promise.resolve();
     const entry = ensurePeer(sig.from);
-    if (!entry) return;
+    if (!entry) return Promise.resolve();
+
+    // Последовательно обрабатываем все сигналы каждого пира, чтобы offer/answer/ice никогда не конфликтовали!
+    entry.sigChain = entry.sigChain.then(() => processSignal(sig, entry)).catch(() => {});
+    return entry.sigChain;
+  }
+
+  async function processSignal(sig, entry) {
+    if (!C.joined || C.peers.get(sig.from) !== entry) return;
     const { pc, polite } = entry;
+    if (!pc || pc.signalingState === 'closed') return;
 
     if (sig.meta && typeof sig.meta === 'object') {
       if (sig.meta.trackKinds && typeof sig.meta.trackKinds === 'object') {
@@ -1155,9 +1280,13 @@
         Object.assign(entry.remoteStreamKinds, sig.meta.streamKinds);
       }
       if (sig.meta.midKinds && typeof sig.meta.midKinds === 'object') {
-        // midKinds описывает актуальную раскладку всех видео-transceiver'ов отправителя
         entry.remoteMidKinds = Object.assign({}, sig.meta.midKinds);
       }
+    }
+
+    if (sig.type === 'meta') {
+      routePeerRemoteTracks(sig.from, entry);
+      return;
     }
 
     try {
@@ -1167,10 +1296,18 @@
         entry.ignoreOffer = !polite && offerCollision;
         if (entry.ignoreOffer) return;
 
+        // Если вежливый пир откатил свой offer (glare) — после ответа обязательно пересогласуем свои треки!
+        if (polite && offerCollision) entry.pendingNegotiation = true;
+
         await pc.setRemoteDescription(desc);
         if (desc.type === 'offer') {
           syncPeerTracks(entry);
-          await pc.setLocalDescription();
+          try {
+            await pc.setLocalDescription();
+          } catch {
+            const ans = await pc.createAnswer();
+            await pc.setLocalDescription(ans);
+          }
           if (pc.localDescription) {
             sendSignal(sig.from, 'answer', { sdp: pc.localDescription.sdp, type: pc.localDescription.type }, buildTrackMeta(entry));
           }
@@ -1180,7 +1317,7 @@
           try { await pc.addIceCandidate(cand); } catch {}
         }
         routePeerRemoteTracks(sig.from, entry);
-        if (pc.signalingState === 'stable' && entry.pendingNegotiation && !entry.makingOffer) {
+        if (pc.signalingState === 'stable' && (entry.pendingNegotiation || (entry.trackVersion || 0) !== (entry.negotiatedVersion || 0) || hasUnnegotiatedLocalSender(entry)) && !entry.makingOffer) {
           entry.pendingNegotiation = false;
           negotiatePeer(sig.from, entry);
         }
@@ -1191,12 +1328,17 @@
           try { await pc.addIceCandidate(sig.data); } catch (e) { if (!entry.ignoreOffer) throw e; }
         }
       }
-    } catch {}
+    } catch (err) {
+      if (typeof console !== 'undefined' && console.warn) {
+        console.warn('[KUConf] WebRTC signal error:', sig.type, err && err.message || err);
+      }
+    }
   }
 
   function closePeer(peerId) {
     const entry = C.peers.get(peerId);
     if (!entry) return;
+    if (entry.disconnectTimer) { clearTimeout(entry.disconnectTimer); entry.disconnectTimer = null; }
     try { entry.pc.close(); } catch {}
     C.peers.delete(peerId);
   }
@@ -1236,13 +1378,13 @@
         C.micOn = false;
         C.speaking.delete(M.user.id);
       }
-      syncAllPeerTracks();
       if (!fromServer) {
         try { await syncMyState(); } catch (e) { toast(e.message, true); }
       } else {
         patchActiveRoom();
         updateMiniBar();
       }
+      syncAllPeerTracks();
     } finally {
       C.busyMic = false;
     }
@@ -1264,8 +1406,9 @@
         C.camStream = null;
         C.camOn = false;
       }
-      syncAllPeerTracks();
+      // Сначала сообщаем серверу новое состояние camOn, чтобы собеседник уже знал о включённой камере при приходе WebRTC offer
       try { await syncMyState(); } catch (e) { toast(e.message, true); }
+      syncAllPeerTracks();
     } finally {
       C.busyCam = false;
     }
@@ -1297,9 +1440,9 @@
       vTrack.onended = () => {
         if (C.screenOn) stopScreenShare(false);
       };
-      syncAllPeerTracks();
       try {
         await syncMyState();
+        syncAllPeerTracks();
         toast(t('Демонстрация экрана запущена (камера продолжает работать отдельно)'));
       } catch (e) {
         toast(e.message, true);
@@ -1982,6 +2125,7 @@
       const tile = document.querySelector(`[data-cf-tile="${CSS.escape(p.userId)}"]`);
       const vid = tile && tile.querySelector(`video[data-cf-vid="${CSS.escape(p.userId)}"]`);
       if (vid) {
+        vid.muted = true;
         const stream = isMe ? C.camStream : C.remoteCam.get(p.userId);
         const hasLiveCam = Boolean(p.camOn && stream && liveTrack(stream, 'video'));
         if (hasLiveCam) {
@@ -2012,7 +2156,14 @@
             audioBin.appendChild(aud);
           }
           if (aud.srcObject !== aStream) aud.srcObject = aStream;
-          if (aud.paused) aud.play().catch(() => {});
+          if (aud.paused) {
+            aud.play().catch((err) => {
+              if (err && err.name === 'NotAllowedError' && !C.audioUnlockToastShown) {
+                C.audioUnlockToastShown = true;
+                toast(t('Нажмите в любом месте экрана, чтобы включить звук конференции'));
+              }
+            });
+          }
         } else if (aud) {
           try { aud.srcObject = null; } catch {}
           aud.remove();
@@ -2097,6 +2248,27 @@
       mic.innerHTML = svg(C.micOn ? 'mic' : 'micOff');
     }
   }
+
+  function unlockConfMedia() {
+    if (!C.joined) return;
+    const bin = document.getElementById('cfAudioBin');
+    if (bin) {
+      bin.querySelectorAll('audio').forEach(a => {
+        if (a.srcObject && a.paused) a.play().catch(() => {});
+      });
+    }
+    const shell = document.getElementById('cfShell');
+    if (shell) {
+      shell.querySelectorAll('video').forEach(v => {
+        if (v.srcObject && !v.hidden && v.paused) v.play().catch(() => {});
+      });
+    }
+    for (const a of C.analysers.values()) {
+      if (a && a.ctx && a.ctx.state === 'suspended') a.ctx.resume().catch(() => {});
+    }
+    C.audioUnlockToastShown = false;
+  }
+  document.addEventListener('pointerdown', unlockConfMedia, { passive: true });
 
   /* ============================== Горячие клавиши (M / V / H / F / Esc) и полноэкранный режим ============================== */
   document.addEventListener('fullscreenchange', () => {

@@ -487,7 +487,7 @@ test('conference client routes screen vs camera tracks strictly by midKinds/stre
       querySelector(sel) {
         if (sel.startsWith('#')) return elements.get(sel.slice(1)) || null;
         if (sel.startsWith('[data-cf-tile=')) return this.children.find(c => sel.includes(c.dataset?.cfTile || '__none__')) || null;
-        if (sel.startsWith('audio[data-peer-audio=')) return this.children.find(c => c.tagName === 'AUDIO' && sel.includes(c.dataset?.peerAudio || '__none__')) || null;
+        if (sel.startsWith('audio[data-cf-aud=')) return this.children.find(c => c.tagName === 'AUDIO' && sel.includes(c.dataset?.cfAud || '__none__')) || null;
         if (sel === '.cf-tile-vid') return this._vid || (this._vid = makeEl('video'));
         if (sel === '.cf-tile-ava') return this._ava || (this._ava = makeEl('div'));
         if (sel === '.cf-tile-foot') return this._foot || (this._foot = makeEl('div'));
@@ -651,4 +651,218 @@ test('conference client routes screen vs camera tracks strictly by midKinds/stre
   const stagePh = elements.get('cfStagePh');
   assert.equal(stagePh.hidden, false, 'stage placeholder must be visible when pinned participant has camera off');
   assert.equal(stageVid.hidden, true, 'stage video must be hidden when pinned participant has no video stream');
+});
+
+test('teacher receives student camera, screen, and audio even when ontrack fires mid-offer on reused sendonly transceivers, and server queues early signals before SSE opens', async (t) => {
+  const vm = require('node:vm');
+
+  // Часть 1: серверная буферизация раннего WebRTC-сигнала до открытия SSE-потока собеседником
+  const app = installation(t, true);
+  await app.start();
+  const baseMatch = /KU Portal: (http:\/\/127\.0\.0\.1:\d+)/.exec(app.output());
+  assert.ok(baseMatch);
+  const baseUrl = baseMatch[1];
+  const creds = demoCredentials(app);
+  const teacher = await loginPortal(app, 'teacher@demo.kz', creds['teacher@demo.kz']);
+  const student = await loginPortal(app, 'student@demo.kz', creds['student@demo.kz']);
+  const tList = await app.request('/api/message/list', { token: teacher.token });
+  const space = tList.value.spaces[0];
+
+  const created = await app.request('/api/message/conf/create', {
+    token: teacher.token,
+    body: { ch: space.id, mode: 'video', title: 'Early Signal Queue Test', allowStudentScreen: true }
+  });
+  const confId = created.value.room.id;
+  await app.request('/api/message/conf/join', { token: teacher.token, body: { confId, micOn: true, camOn: true } });
+  await app.request('/api/message/conf/join', { token: student.token, body: { confId, micOn: true, camOn: true } });
+
+  // Преподаватель отправляет offer СРАЗУ после /join студента, пока SSE студента ещё не открыт!
+  const earlySig = await app.request('/api/message/conf/signal', {
+    token: teacher.token,
+    body: {
+      confId,
+      to: student.user.id,
+      type: 'offer',
+      data: { type: 'offer', sdp: 'v=0\r\nearly-offer-sdp' },
+      meta: { midKinds: { '1': 'cam' } }
+    }
+  });
+  assert.equal(earlySig.status, 200);
+  assert.equal(earlySig.value.queued, true, 'signal sent before recipient SSE opens must be queued');
+
+  // Студент открывает SSE и сразу получает connected + буферизованный early-offer-sdp!
+  const sseAbort = new AbortController();
+  const sseRes = await fetch(baseUrl + '/api/message/conf/events?id=' + encodeURIComponent(confId), {
+    headers: { Authorization: 'Bearer ' + student.token },
+    signal: sseAbort.signal
+  });
+  assert.equal(sseRes.status, 200);
+  const reader = sseRes.body.getReader();
+  const dec = new TextDecoder();
+  let sseBuf = '';
+  for (let i = 0; i < 4 && !sseBuf.includes('early-offer-sdp'); i++) {
+    const chunk = await reader.read();
+    if (chunk.done) break;
+    sseBuf += dec.decode(chunk.value, { stream: true });
+  }
+  sseAbort.abort();
+  assert.match(sseBuf, /event: connected/);
+  assert.match(sseBuf, /early-offer-sdp/, 'queued early offer must be flushed immediately when SSE connects');
+
+  // Часть 2: клиент преподавателя (sendonly transceivers -> offer студента -> ontrack во время have-remote-offer!)
+  const elements = new Map();
+  const makeEl = (tag = 'div', id = '') => {
+    const el = {
+      tagName: String(tag).toUpperCase(),
+      _id: id,
+      get id() { return this._id; },
+      set id(v) { this._id = String(v || ''); if (this._id) elements.set(this._id, this); },
+      _html: '',
+      get innerHTML() { return this._html; },
+      set innerHTML(val) {
+        this._html = String(val || '');
+        for (const m of this._html.matchAll(/\bid="([^"]+)"/g)) {
+          if (!elements.has(m[1])) makeEl('div', m[1]);
+        }
+      },
+      className: '', textContent: '', value: '', hidden: false, disabled: false,
+      muted: false, autoplay: false, playsInline: false, paused: false, srcObject: null,
+      children: [], dataset: {}, style: {},
+      classList: { _set: new Set(), add(...cs) { cs.forEach(c => this._set.add(c)); }, remove(...cs) { cs.forEach(c => this._set.delete(c)); }, toggle(c, on) { if (on === undefined ? !this._set.has(c) : on) this._set.add(c); else this._set.delete(c); }, contains(c) { return this._set.has(c); } },
+      setAttribute() {}, remove() {}, focus() {}, play: async () => {},
+      appendChild(ch) { if (ch) { this.children.push(ch); ch.parentNode = this; if (ch.id) elements.set(ch.id, ch); } return ch; },
+      insertBefore(ch) { if (ch && !this.children.includes(ch)) this.children.push(ch); return ch; },
+      addEventListener() {},
+      querySelector(sel) {
+        if (sel.startsWith('#')) return elements.get(sel.slice(1)) || null;
+        if (sel.startsWith('[data-cf-tile=')) return this.children.find(c => sel.includes(c.dataset?.cfTile || '__none__')) || null;
+        if (sel.startsWith('audio[data-cf-aud=')) return this.children.find(c => c.tagName === 'AUDIO' && sel.includes(c.dataset?.cfAud || '__none__')) || null;
+        if (sel === '.cf-tile-vid') return this._vid || (this._vid = makeEl('video'));
+        if (sel === '.cf-tile-ava') return this._ava || (this._ava = makeEl('div'));
+        if (sel === '.cf-pin-btn') return this._pinBtn || (this._pinBtn = makeEl('button'));
+        return null;
+      },
+      querySelectorAll() { return []; }
+    };
+    if (id) elements.set(id, el);
+    return el;
+  };
+
+  class FakeMediaStream {
+    constructor(tracks = []) { this._tracks = [...tracks]; }
+    getTracks() { return [...this._tracks]; }
+    getVideoTracks() { return this._tracks.filter(t => t.kind === 'video'); }
+    getAudioTracks() { return this._tracks.filter(t => t.kind === 'audio'); }
+    addTrack(tr) { if (!this._tracks.includes(tr)) this._tracks.push(tr); }
+    removeTrack(tr) { this._tracks = this._tracks.filter(t => t !== tr); }
+  }
+
+  const studentAudTr = { id: 'st-aud', kind: 'audio', readyState: 'live', muted: false };
+  const studentCamTr = { id: 'st-cam', kind: 'video', readyState: 'live', muted: false };
+  const studentScrTr = { id: 'st-scr', kind: 'video', readyState: 'live', muted: false };
+
+  let pcRef = null;
+  class ReusedSendonlyPC {
+    constructor() {
+      this.signalingState = 'stable';
+      this.connectionState = 'connected';
+      this.iceConnectionState = 'connected';
+      // Преподаватель уже отправляет свой звук (mid 0) и камеру (mid 1) как sendonly!
+      this._transceivers = [
+        { mid: '0', direction: 'sendonly', currentDirection: 'sendonly', sender: { track: { id: 't-aud', kind: 'audio', readyState: 'live' } }, receiver: { track: studentAudTr } },
+        { mid: '1', direction: 'sendonly', currentDirection: 'sendonly', sender: { track: { id: 't-cam', kind: 'video', readyState: 'live' } }, receiver: { track: studentCamTr } },
+        { mid: '2', direction: 'recvonly', currentDirection: 'sendonly', sender: { track: null }, receiver: { track: studentScrTr } }
+      ];
+      pcRef = this;
+    }
+    getTransceivers() { return this._transceivers; }
+    getSenders() { return []; }
+    async setRemoteDescription(desc) {
+      this.remoteDescription = desc;
+      // В реальном браузере ontrack срабатывает ВО ВРЕМЯ setRemoteDescription, когда currentDirection ещё 'sendonly'!
+      this.signalingState = 'have-remote-offer';
+      this.ontrack({ track: studentAudTr, transceiver: this._transceivers[0], streams: [] });
+      this.ontrack({ track: studentCamTr, transceiver: this._transceivers[1], streams: [] });
+      this.ontrack({ track: studentScrTr, transceiver: this._transceivers[2], streams: [] });
+    }
+    async setLocalDescription() {
+      // Только ПОСЛЕ setLocalDescription(answer) currentDirection меняется на sendrecv/recvonly
+      this._transceivers[0].currentDirection = 'sendrecv';
+      this._transceivers[1].currentDirection = 'sendrecv';
+      this._transceivers[2].currentDirection = 'recvonly';
+      this.localDescription = { type: 'answer', sdp: 'v=0' };
+      this.signalingState = 'stable';
+    }
+    close() {}
+  }
+
+  const bodyEl = makeEl('body', 'body');
+  makeEl('div', 'main'); makeEl('div', 'app'); makeEl('div', 'list'); makeEl('div', 'km');
+  const sandbox = {
+    console, setTimeout, clearTimeout, setInterval: () => 0, clearInterval: () => {},
+    AbortController, TextDecoder, URL, URLSearchParams,
+    CSS: { escape: (s) => String(s) },
+    MediaStream: FakeMediaStream,
+    RTCPeerConnection: ReusedSendonlyPC,
+    fetch: async () => ({ ok: true, json: async () => ({ ok: true }) }),
+    localStorage: { _m: {}, getItem(k) { return this._m[k] || null; }, setItem(k, v) { this._m[k] = String(v); }, removeItem(k) { delete this._m[k]; } },
+    sessionStorage: { _m: {}, getItem(k) { return this._m[k] || null; }, setItem(k, v) { this._m[k] = String(v); } },
+    navigator: { mediaDevices: null },
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    location: { origin: 'http://127.0.0.1:3000', hostname: '127.0.0.1', pathname: '/ku-message/', href: 'http://127.0.0.1:3000/ku-message/', hash: '#/conf/c1' },
+    history: { replaceState() {} },
+    document: {
+      title: '', visibilityState: 'visible', activeElement: null,
+      documentElement: { dataset: {}, lang: 'ru' },
+      body: bodyEl,
+      createElement: (tag) => makeEl(tag),
+      getElementById: (id) => elements.get(id) || null,
+      querySelector: () => null, querySelectorAll: () => [],
+      addEventListener() {}, removeEventListener() {}
+    },
+    addEventListener() {}, removeEventListener() {}
+  };
+  sandbox.window = sandbox; sandbox.self = sandbox;
+  vm.createContext(sandbox);
+  const root = path.join(__dirname, '..');
+  for (const rel of ['public/i18n.js', 'ku-message/core.js']) {
+    vm.runInContext(fs.readFileSync(path.join(root, rel), 'utf8'), sandbox, { filename: rel });
+  }
+  const confCode = fs.readFileSync(path.join(root, 'ku-message/conference.js'), 'utf8')
+    .replace('window.KUConf = {', 'window.__cfTest = { C, ensurePeer, handleSignal, mountActiveShell, patchStageAndGrid, syncMediaElements };\n  window.KUConf = {');
+  vm.runInContext(confCode, sandbox, { filename: 'ku-message/conference.js' });
+
+  vm.runInContext(`
+    M.token = 'tok';
+    M.user = { id: 'tch_1', fio: 'Преподаватель', role: 'teacher' };
+    window.__cfTest.C.joined = true;
+    window.__cfTest.C.activeId = 'c1';
+    window.__cfTest.C.viewedId = 'c1';
+    window.__cfTest.C.room = {
+      id: 'c1', title: 'Урок', subjectTitle: 'Предмет', teacherId: 'tch_1',
+      mode: 'video', status: 'live', participantCount: 2,
+      participants: [
+        { userId: 'tch_1', fio: 'Преподаватель', role: 'teacher', micOn: true, camOn: true, screenOn: false },
+        { userId: 'std_1', fio: 'Ученик', role: 'student', micOn: true, camOn: true, screenOn: true }
+      ]
+    };
+    window.__cfTest.mountActiveShell();
+    window.__cfTest.ensurePeer('std_1');
+  `, sandbox);
+
+  // Студент присылает offer с камерой (mid 1), экраном (mid 2) и микрофоном (mid 0)
+  await vm.runInContext(`window.__cfTest.handleSignal({
+    from: 'std_1',
+    type: 'offer',
+    data: { type: 'offer', sdp: 'v=0' },
+    meta: { midKinds: { '1': 'cam', '2': 'screen' }, streamKinds: {}, trackKinds: {} }
+  })`, sandbox);
+
+  assert.ok(pcRef);
+  const stCam = vm.runInContext(`window.__cfTest.C.remoteCam.get('std_1')`, sandbox);
+  const stScr = vm.runInContext(`window.__cfTest.C.remoteScreen.get('std_1')`, sandbox);
+  const stAud = vm.runInContext(`window.__cfTest.C.remoteAudio.get('std_1')`, sandbox);
+  assert.equal(stCam?.getVideoTracks()[0]?.id, 'st-cam', 'teacher must receive student camera track after sendonly->sendrecv renegotiation');
+  assert.equal(stScr?.getVideoTracks()[0]?.id, 'st-scr', 'teacher must receive student screen track after renegotiation');
+  assert.equal(stAud?.getAudioTracks()[0]?.id, 'st-aud', 'teacher must receive student audio track after sendonly->sendrecv renegotiation');
 });
