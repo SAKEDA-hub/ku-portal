@@ -110,7 +110,7 @@ async function main() {
         const databaseReady = accounts.every(account => provisionedLogins.get(account.id) === account.login);
         const credentialsReady = accounts.every(account => credentialLogins.has(account.login));
         if (databaseReady && credentialsReady) {
-          process.stdout.write(JSON.stringify({ mode:'already-provisioned', database, students:5, teachers:5 }) + '\n');
+          process.stdout.write(JSON.stringify({ mode:'already-provisioned', database, students:5, teachers:5, credentialLogins:accounts.map(account => account.login) }) + '\n');
           return;
         }
       }
@@ -223,7 +223,10 @@ async function main() {
       committed = true;
       fs.renameSync(pendingFile,credentialFile);
       pendingWritten = false;
-      process.stdout.write(JSON.stringify({mode:'production-samples-provisioned',database,students:5,teachers:5,subjects:subjects.length,importedOldData:false})+'\n');
+      const savedLogins = fs.readFileSync(credentialFile,'utf8').split(/\r?\n/).map(line => line.split(' | ')[0]);
+      const credentialLogins = accounts.map(account => account.login);
+      if (!credentialLogins.every(login => savedLogins.includes(login))) throw new Error('The sample account credentials file is missing expected logins after commit');
+      process.stdout.write(JSON.stringify({mode:'production-samples-provisioned',database,students:5,teachers:5,subjects:subjects.length,credentialLogins,importedOldData:false})+'\n');
     } catch (error) {
       try { await client.query('ROLLBACK'); } catch {}
       throw error;
