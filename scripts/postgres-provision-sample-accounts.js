@@ -79,7 +79,7 @@ function writeCredentialFile(passwords, oldText, database) {
     ...adminAccounts.map(admin => [admin.login, admin.role, admin.fio, admin.group, oldAdminRows.get(admin.login)].join(' | ')),
     '',
   ];
-  fs.writeFileSync(pendingFile, lines.join('\n'), { mode:0o600, flag:'wx' });
+  fs.writeFileSync(pendingFile, output.join('\n'), { mode:0o600, flag:'wx' });
   fs.chmodSync(pendingFile, 0o600);
 }
 function installCredentialFile() {
