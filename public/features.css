@@ -456,3 +456,39 @@ textarea.inp { font-family: inherit; resize: vertical; }
   .ctb-actions { width: 100%; }
   .ctb-join { flex: 1; }
 }
+
+/* ---------- Улучшенная адаптация всего KU Portal под телефоны ---------- */
+@media (max-width: 640px) {
+  #app { min-height: 100dvh; overflow-x: clip; }
+  .hrow { padding-top: max(14px, env(safe-area-inset-top, 14px)); gap: 10px; }
+  .hrow > div:first-child { min-width: 0; }
+  .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .mini-top { padding-top: env(safe-area-inset-top, 0px); }
+  /* 16px на полях ввода, чтобы iOS Safari не зумил страницу при фокусе */
+  .inp, select.inp, textarea.inp { font-size: max(16px, calc(15px * var(--fs))); }
+  .inbox-perm { flex-direction: column; align-items: stretch; }
+  .inbox-perm .btn { width: 100% !important; }
+  .svc-room { grid-template-columns: repeat(2, 1fr); }
+  .bnav a { font-size: calc(11px * var(--fs)); padding: 0 2px; }
+  .bnav a .ic { width: 48px; height: 28px; }
+}
+@media (max-width: 420px) {
+  :root { --gut: 10px; }
+  .card, .lesson, .news, .srv-grid, .oe-feat { margin-left: var(--gut); margin-right: var(--gut); }
+  .uni { margin-left: var(--gut); margin-right: var(--gut); }
+  .hrow { padding-left: 12px; padding-right: 12px; }
+  .section-label { margin-left: 12px; margin-right: 12px; }
+  .ptitle { padding-left: 12px; padding-right: 12px; font-size: calc(19.5px * var(--fs)); }
+  .back { padding-left: 12px; }
+  .scorecard { gap: 10px; }
+  .profcard { flex-direction: column; align-items: flex-start; gap: 10px; }
+  .row2 { flex-direction: column; }
+  .srv-grid { gap: 8px; }
+  .srv { padding: 13px 4px 11px; gap: 7px; }
+  .srv span { font-size: calc(11.5px * var(--fs)); }
+  .bnav a { font-size: calc(10.5px * var(--fs)); }
+}
+@media (max-width: 350px) {
+  .srv-grid { grid-template-columns: repeat(2, 1fr); }
+  .svc-room { grid-template-columns: 1fr; }
+}

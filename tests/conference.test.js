@@ -729,7 +729,7 @@ test('teacher receives student camera, screen, and audio even when ontrack fires
       muted: false, autoplay: false, playsInline: false, paused: false, srcObject: null,
       children: [], dataset: {}, style: {},
       classList: { _set: new Set(), add(...cs) { cs.forEach(c => this._set.add(c)); }, remove(...cs) { cs.forEach(c => this._set.delete(c)); }, toggle(c, on) { if (on === undefined ? !this._set.has(c) : on) this._set.add(c); else this._set.delete(c); }, contains(c) { return this._set.has(c); } },
-      setAttribute() {}, remove() {}, focus() {}, play: async () => {},
+      setAttribute() {}, remove() { if (this.parentNode) { const i = this.parentNode.children.indexOf(this); if (i >= 0) this.parentNode.children.splice(i, 1); } }, focus() {}, play: async () => {},
       appendChild(ch) { if (ch) { this.children.push(ch); ch.parentNode = this; if (ch.id) elements.set(ch.id, ch); } return ch; },
       insertBefore(ch) { if (ch && !this.children.includes(ch)) this.children.push(ch); return ch; },
       addEventListener() {},
@@ -923,9 +923,9 @@ test('Zoom-style raise-hand queue, lower_all_hands moderation, low-latency WebRT
       className: '', textContent: '', value: '', hidden: false, disabled: false,
       muted: false, autoplay: false, playsInline: false, paused: false, srcObject: null,
       children: [], dataset: {},
-      style: { _vars: {}, setProperty(k, v) { this._vars[k] = v; } },
+      style: { _vars: {}, setProperty(k, v) { this._vars[k] = v; }, removeProperty(k) { delete this._vars[k]; } },
       classList: { _set: new Set(), add(...cs) { cs.forEach(c => this._set.add(c)); }, remove(...cs) { cs.forEach(c => this._set.delete(c)); }, toggle(c, on) { if (on === undefined ? !this._set.has(c) : on) this._set.add(c); else this._set.delete(c); }, contains(c) { return this._set.has(c); } },
-      setAttribute() {}, remove() {}, focus() {}, play: async () => {},
+      setAttribute() {}, remove() { if (this.parentNode) { const i = this.parentNode.children.indexOf(this); if (i >= 0) this.parentNode.children.splice(i, 1); } }, focus() {}, play: async () => {},
       appendChild(ch) { if (ch) { this.children.push(ch); ch.parentNode = this; if (ch.id) elements.set(ch.id, ch); } return ch; },
       insertBefore(ch, ref) {
         if (!ch) return ch;
@@ -1042,24 +1042,57 @@ test('Zoom-style raise-hand queue, lower_all_hands moderation, low-latency WebRT
   assert.equal(lastScreenParams.encodings[0].scaleResolutionDownBy, 1.0);
   assert.ok(lastScreenParams.encodings[0].maxBitrate >= 4_500_000, 'high screen preset should allocate >= 4.5 Mbps');
 
-  // Проверяем кастомизацию: глобальная тема/цвет KU Message + настройки конференций (размер плиток, макс. качество демки, Speaker View)
+  // Проверяем, что бесполезная кнопка приближения (#cfStageFitBtn) удалена, а Zoom-разделитель (#cfSplitter) присутствует
+  assert.equal(elements.has('cfStageFitBtn'), false, 'useless zoom/fit button must be removed');
+  assert.ok(elements.has('cfSplitter'), 'Zoom split-screen divider should be mounted');
+  assert.equal(elements.get('cfSplitter').hidden, true, 'splitter hidden when stage is inactive');
+
+  // Проверяем глобальную тему KU Message + практичные настройки конференций (макс. качество демки, Speaker View) без лишней кастомизации
   vm.runInContext(`
     setPref('followPortal', false);
     setPref('mode', 'midnight');
     setPref('palette', 'violet');
-    setPref('uiRadius', 'sharp');
-    window.__cfZoom.updatePref({ tileSize: 'large', screenQuality: 'max', viewMode: 'speaker' }, { reapplyMedia: true });
+    window.__cfZoom.updatePref({ screenQuality: 'max', viewMode: 'speaker' }, { reapplyMedia: true });
     window.__cfZoom.applyScreenSenderParams(window.__tx);
+    window.__cfZoom.C.drawer = 'devices';
+    window.__cfZoom.patchActiveRoom();
   `, sandbox);
-  const shell = elements.get('cfShell');
   assert.equal(sandbox.document.documentElement.dataset.mode, 'dark');
   assert.equal(sandbox.document.documentElement.dataset.surface, 'midnight');
   assert.equal(sandbox.document.documentElement.dataset.palette, 'violet');
-  assert.equal(sandbox.document.documentElement.dataset.radius, 'sharp');
-  assert.equal(shell.dataset.cfTileSize, 'large');
-  assert.equal(shell.dataset.cfRadius, 'sharp');
   assert.equal(lastScreenParams.encodings[0].maxBitrate, 6_500_000);
   assert.equal(JSON.parse(ls.getItem('ku_conf_prefs_v1')).screenQuality, 'max');
-  // В режиме Speaker View сцена автоматически активируется
+  // В режиме Speaker View сцена и Zoom-разделитель автоматически активируются
   assert.equal(elements.get('cfStage').hidden, false);
+  assert.equal(elements.get('cfSplitter').hidden, false);
+  // В шторке настроек нет лишних пунктов кастомизации плиток/тем
+  const drawerHTML = elements.get('cfDrawerHost').innerHTML;
+  assert.doesNotMatch(drawerHTML, /data-cf-size|data-app-rad|cfPrefMirror|cfPrefHideNoVid|cfPrefNames|cf-theme-grid|cfPrefReset/);
+  assert.match(drawerHTML, /cfDevMic/);
+  assert.match(drawerHTML, /cfDevCam/);
+
+  // Проверяем Zoom-пагинацию камер на телефоне (по 4 камеры на экран при > 4 участниках в сетке)
+  sandbox.matchMedia = (q) => ({ matches: q.includes('max-width: 720px'), addEventListener() {} });
+  vm.runInContext(`
+    window.__cfZoom.C.drawer = '';
+    window.__cfZoom.C.room.participants = [
+      { userId: 'tch_1', fio: 'Преподаватель', role: 'teacher', micOn: true, camOn: true, screenOn: false, handRaised: false, joinedAt: 1 },
+      { userId: 's1', fio: 'Студент 1', role: 'student', micOn: false, camOn: true, screenOn: false, handRaised: false, joinedAt: 2 },
+      { userId: 's2', fio: 'Студент 2', role: 'student', micOn: false, camOn: true, screenOn: false, handRaised: false, joinedAt: 3 },
+      { userId: 's3', fio: 'Студент 3', role: 'student', micOn: false, camOn: true, screenOn: false, handRaised: false, joinedAt: 4 },
+      { userId: 's4', fio: 'Студент 4', role: 'student', micOn: false, camOn: true, screenOn: false, handRaised: false, joinedAt: 5 },
+      { userId: 's5', fio: 'Студент 5', role: 'student', micOn: false, camOn: true, screenOn: false, handRaised: false, joinedAt: 6 }
+    ];
+    window.__cfZoom.updatePref({ viewMode: 'gallery' });
+  `, sandbox);
+  const mobileGrid = elements.get('cfGrid');
+  const pager = elements.get('cfPager');
+  assert.equal(pager.hidden, false, 'mobile gallery pager should appear for >4 participants');
+  assert.equal(mobileGrid.children.filter(c => !c.hidden).length, 4, 'page 1 should display 4 camera tiles');
+  assert.equal(mobileGrid.children.filter(c => c.hidden).length, 2, 'off-page tiles stay mounted but hidden');
+  vm.runInContext(`
+    window.__cfZoom.C.mobilePage = 1;
+    window.__cfZoom.patchActiveRoom();
+  `, sandbox);
+  assert.equal(mobileGrid.children.filter(c => !c.hidden).length, 2, 'page 2 should display remaining 2 tiles');
 });

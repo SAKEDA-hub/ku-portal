@@ -41,8 +41,6 @@
   --bub: #12151c; --bub-me: color-mix(in srgb, var(--accent) 36%, #0a0c10);
   --wall: #000000;
 }
-:root[data-radius="sharp"] .bub { border-radius: 7px; }
-:root[data-radius="sharp"] .set-card, :root[data-radius="sharp"] .set-grp, :root[data-radius="sharp"] .btn { border-radius: 7px; }
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
 html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); font-size: 15px; -webkit-font-smoothing: antialiased; }
@@ -428,6 +426,9 @@ textarea.inp { resize: vertical; line-height: 1.5; }
   .swatches { grid-template-columns: repeat(4, 1fr); gap: 12px 6px; }
   .swatch span { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .set-inline { flex-direction: column; align-items: stretch; } .set-inline .inp { min-width: 0; } .set-inline .btn { width: 100%; }
+  .set-row.wrap-m { flex-wrap: wrap; align-items: flex-start; gap: 8px; }
+  .set-row.wrap-m .sr-t { flex: 1 1 100%; }
+  .set-row.wrap-m .cf-set-ctl { width: 100%; }
   .qr-row .inp { min-width: 0; flex: 1; }
 }
 
@@ -544,13 +545,7 @@ textarea.inp { resize: vertical; line-height: 1.5; }
   --cf-canvas: var(--bg);
   --cf-tile-surface: var(--panel);
 }
-.cf-room[data-cf-tile-size="compact"] { --cf-tile-min: 185px; }
-.cf-room[data-cf-tile-size="large"] { --cf-tile-min: 300px; }
-.cf-room[data-cf-radius="sharp"] { --cf-tile-radius: 7px; }
-.cf-room[data-cf-names="hover"] .cf-tile-foot { opacity: 0; transition: opacity .15s; }
-.cf-room[data-cf-names="hover"] .cf-tile:hover .cf-tile-foot,
-.cf-room[data-cf-names="hover"] .cf-tile.speaking .cf-tile-foot,
-.cf-room[data-cf-names="hover"] .cf-tile.hand-raised .cf-tile-foot { opacity: 1; }
+.cf-set-ctl { width: 210px; flex-shrink: 0; }
 
 .cf-room.cf-expanded, .cf-room:fullscreen { position: fixed; inset: 0; z-index: 80; width: 100vw; height: 100dvh; max-width: none; max-height: none; border-radius: 0; }
 .cf-room.cf-expanded .cf-grid.n1 { max-width: 960px; }
@@ -595,12 +590,13 @@ textarea.inp { resize: vertical; line-height: 1.5; }
 .cf-workspace { flex: 1; min-height: 0; display: flex; overflow: hidden; position: relative; }
 .cf-stage-area { container-type: inline-size; position: relative; flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; padding: 12px; gap: 10px; overflow: hidden; background: var(--cf-canvas); }
 .cf-stage-body { flex: 1 1 0%; min-width: 0; min-height: 0; display: flex; flex-direction: column; gap: 10px; overflow: hidden; }
-/* Когда включён экран или закреплён докладчик — сцена слева, лента участников справа */
-.cf-stage-body.with-stage { flex-direction: row; align-items: stretch; }
-.cf-stage { position: relative; flex: 1 1 0%; min-width: 0; min-height: 0; background: #0b0e14; border-radius: var(--cf-tile-radius, 14px); overflow: hidden; border: 1px solid var(--line); box-shadow: var(--shadow); display: flex; align-items: center; justify-content: center; }
+/* Zoom Side-by-Side разделение экрана: демонстрация слева, камеры справа + перетаскиваемый разделитель */
+.cf-stage-body.with-stage { flex-direction: row; align-items: stretch; gap: 0; }
+.cf-stage-body.with-stage .cf-stage { flex: 0 0 var(--cf-split-h, 74%); min-width: 240px; }
+.cf-stage { position: relative; flex: 1 1 0%; min-width: 0; min-height: 0; background: #0b0e14; border-radius: 14px; overflow: hidden; border: 1px solid var(--line); box-shadow: var(--shadow); display: flex; align-items: center; justify-content: center; }
 .cf-stage:fullscreen { width: 100vw; height: 100vh; border-radius: 0; border: 0; }
 .cf-stage-bar { position: absolute; top: 10px; left: 10px; right: 10px; z-index: 3; display: flex; align-items: center; justify-content: space-between; gap: 8px; pointer-events: none; }
-.cf-stage-badge { pointer-events: auto; display: inline-flex; align-items: center; gap: 7px; max-width: calc(100% - 120px); padding: 6px 12px; border-radius: 999px; background: rgba(13, 16, 22, .78); border: 1px solid rgba(255, 255, 255, .14); color: #f8fafc; font-size: 12.5px; backdrop-filter: blur(12px); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cf-stage-badge { pointer-events: auto; display: inline-flex; align-items: center; gap: 7px; max-width: calc(100% - 88px); padding: 6px 12px; border-radius: 999px; background: rgba(13, 16, 22, .78); border: 1px solid rgba(255, 255, 255, .14); color: #f8fafc; font-size: 12.5px; backdrop-filter: blur(12px); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .cf-stage-badge svg { width: 16px; height: 16px; color: #38bdf8; }
 .cf-stage-acts { pointer-events: auto; display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
 .cf-stage-video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; background: #0b0e14; }
@@ -608,6 +604,39 @@ textarea.inp { resize: vertical; line-height: 1.5; }
 .cf-stage-ph { position: relative; z-index: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; padding: 24px; text-align: center; color: #eef2f7; }
 .cf-stage-ph b { font-size: 16px; }
 .cf-stage-ph small { font-size: 13px; color: rgba(238, 242, 247, .68); }
+
+/* Перетаскиваемый Zoom-разделитель между экраном и камерами */
+.cf-splitter {
+  flex: 0 0 14px;
+  display: flex; align-items: center; justify-content: center;
+  cursor: col-resize; touch-action: none; user-select: none;
+}
+.cf-splitter[hidden] { display: none; }
+.cf-splitter i {
+  display: block; width: 4px; height: 42px; border-radius: 99px;
+  background: var(--line); transition: background .15s, transform .15s;
+}
+.cf-splitter:hover i, .cf-splitter.drag i { background: var(--accent); transform: scaleX(1.3); }
+
+/* Обёртка сетки и Zoom-пагинатор страниц камер для телефонов */
+.cf-grid-wrap { flex: 1 1 0%; min-width: 0; min-height: 0; display: flex; flex-direction: column; gap: 8px; overflow: hidden; }
+.cf-grid-wrap.filmstrip-wrap { flex: 1 1 0%; min-width: 180px; }
+.cf-pager {
+  flex-shrink: 0; display: flex; align-items: center; justify-content: center; gap: 10px; padding: 2px 0;
+}
+.cf-pager[hidden] { display: none; }
+.cf-pg-btn {
+  width: 30px; height: 30px; border-radius: 999px; border: 1px solid var(--line);
+  background: var(--panel); color: var(--text); display: inline-flex; align-items: center; justify-content: center; cursor: pointer;
+}
+.cf-pg-btn:disabled { opacity: .35; cursor: default; }
+.cf-pg-btn svg { width: 15px; height: 15px; }
+.cf-pg-dots { display: flex; align-items: center; gap: 7px; }
+.cf-pg-dot {
+  width: 8px; height: 8px; padding: 0; border-radius: 999px; border: 0;
+  background: var(--line); cursor: pointer; transition: width .18s, background .18s;
+}
+.cf-pg-dot.on { width: 20px; background: var(--accent); }
 
 /* Баннер поднятой руки в потоке сверху сцены — никогда не перекрывает видео и кнопки! */
 .cf-hand-banner { flex-shrink: 0; display: flex; align-items: center; justify-content: space-between; gap: 10px; width: 100%; padding: 8px 12px; border-radius: 12px; background: color-mix(in srgb, #f59e0b 14%, var(--panel)); border: 1.5px solid #f59e0b; box-shadow: 0 4px 14px rgba(245, 158, 11, .16); color: var(--text); }
@@ -627,14 +656,15 @@ textarea.inp { resize: vertical; line-height: 1.5; }
 @keyframes cfHandPulse { 0%, 100% { box-shadow: 0 0 0 0 rgba(245, 158, 11, .35); } 50% { box-shadow: 0 0 0 5px rgba(245, 158, 11, 0); } }
 
 /* Сетка участников и боковая плёнка (filmstrip) */
-.cf-grid { flex: 1 1 0%; min-width: 0; min-height: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, var(--cf-tile-min, 230px)), 1fr)); gap: 10px; align-content: start; align-content: safe center; overflow: auto; padding: 2px; }
+.cf-grid { flex: 1 1 0%; min-width: 0; min-height: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 230px), 1fr)); gap: 10px; align-content: start; align-content: safe center; overflow: auto; padding: 2px; }
 .cf-grid.n1 { max-width: 720px; width: 100%; margin: 0 auto; grid-template-columns: 1fr; place-items: center; }
 .cf-grid.n1 .cf-tile { width: 100%; max-height: min(68vh, 520px); }
 .cf-grid.n2 { max-width: 1080px; width: 100%; margin: 0 auto; grid-template-columns: repeat(2, minmax(0, 1fr)); }
-.cf-grid.n4 { max-width: 1080px; width: 100%; margin: 0 auto; grid-template-columns: repeat(2, minmax(0, 1fr)); }
-.cf-grid.filmstrip { flex: 0 0 244px; width: 244px; max-height: 100%; grid-template-columns: 1fr; align-content: start; gap: 8px; overflow-y: auto; overflow-x: hidden; padding-right: 2px; }
+.cf-grid.n3, .cf-grid.n4 { max-width: 1080px; width: 100%; margin: 0 auto; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.cf-grid.filmstrip { width: 100%; max-height: 100%; grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr)); align-content: start; gap: 8px; overflow-y: auto; overflow-x: hidden; padding-right: 2px; }
 
-.cf-tile { position: relative; min-width: 0; min-height: 0; width: 100%; aspect-ratio: 16 / 10; background: var(--cf-tile-surface); border: 1.5px solid var(--line); border-radius: var(--cf-tile-radius, 14px); overflow: hidden; display: grid; place-items: center; box-shadow: var(--shadow); transition: border-color .2s, box-shadow .2s; }
+.cf-tile { position: relative; min-width: 0; min-height: 0; width: 100%; aspect-ratio: 16 / 10; background: var(--cf-tile-surface); border: 1.5px solid var(--line); border-radius: 14px; overflow: hidden; display: grid; place-items: center; box-shadow: var(--shadow); transition: border-color .2s, box-shadow .2s; }
+.cf-tile[hidden] { display: none !important; }
 .cf-tile.has-vid { background: #0b0e14; }
 .cf-tile:hover { border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); }
 .cf-tile.pinned { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
@@ -709,23 +739,10 @@ textarea.inp { resize: vertical; line-height: 1.5; }
 .cf-chat-form { display: flex; align-items: center; gap: 6px; padding: 10px; border-top: 1px solid var(--line); }
 .cf-chat-form .inp { padding: 8px 11px; font-size: 13.5px; }
 
-/* Панель настроек и кастомизации */
+/* Панель настроек устройств */
 .cf-dev-pane { gap: 12px; }
 .cf-set-sec { display: flex; flex-direction: column; gap: 8px; padding: 11px; border-radius: 12px; background: var(--hover); border: 1px solid var(--line); }
 .cf-set-h { font-size: 11.5px; font-weight: 700; text-transform: uppercase; letter-spacing: .4px; color: var(--muted); }
-.cf-theme-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 7px; }
-.cf-theme-card { display: flex; flex-direction: column; align-items: flex-start; gap: 5px; padding: 7px; border-radius: 10px; border: 1.5px solid var(--line); background: var(--panel); color: var(--text); font-size: 12px; font-weight: 600; cursor: pointer; transition: border-color .15s; }
-.cf-theme-card:hover { border-color: var(--accent); }
-.cf-theme-card.on { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
-.cf-theme-prev { width: 100%; height: 22px; border-radius: 6px; border: 1px solid rgba(128, 128, 128, .22); }
-.cf-tp-light { background: linear-gradient(135deg, #ffffff 0%, #e5eaef 100%); }
-.cf-tp-dark { background: linear-gradient(135deg, #1f252b 0%, #0e1114 100%); }
-.cf-tp-midnight { background: linear-gradient(135deg, #1e3a8a 0%, #0a1020 100%); }
-.cf-tp-amoled { background: #000000; }
-.cf-accent-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
-.cf-acc-dot { width: 26px; height: 26px; border-radius: 50%; border: 2px solid transparent; cursor: pointer; transition: transform .12s; }
-.cf-acc-dot:hover { transform: scale(1.12); }
-.cf-acc-dot.on { border-color: var(--text); box-shadow: 0 0 0 2px var(--panel) inset; transform: scale(1.12); }
 .cf-seg-row { display: flex; gap: 5px; }
 .cf-seg { flex: 1; padding: 6px 8px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel); color: var(--text); font-size: 12px; font-weight: 600; cursor: pointer; transition: background .14s, border-color .14s, color .14s; white-space: nowrap; }
 .cf-seg.on { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
@@ -808,18 +825,27 @@ textarea.inp { resize: vertical; line-height: 1.5; }
 .cf-pip-ib.danger { background: #dc2626; color: #fff; }
 .cf-pip-ib svg { width: 16px; height: 16px; }
 
-/* ========== Адаптивность под сжатые окна, планшеты и телефоны ========== */
-/* Контейнерный адаптив: если сцена узкая (сжато окно или открыта правая шторка) — демка сверху, камеры горизонтальной лентой снизу */
+/* ========== Адаптивность под сжатые окна, планшеты и телефоны (Zoom-стиль) ========== */
+/* Контейнерный адаптив: на узком окне — разделение экрана по вертикали (сверху экран, снизу камеры с прокруткой) */
 @container (max-width: 780px) {
   .cf-stage-body.with-stage { flex-direction: column; }
-  .cf-stage { min-height: 180px; }
-  .cf-grid.filmstrip { display: flex; flex-direction: row; flex-wrap: nowrap; flex: 0 0 auto; width: 100%; max-height: none; overflow-x: auto; overflow-y: hidden; gap: 8px; padding: 2px 0; scrollbar-width: thin; }
-  .cf-grid.filmstrip .cf-tile { flex: 0 0 168px; width: 168px; aspect-ratio: 16 / 10; }
+  .cf-stage-body.with-stage .cf-stage { flex: 0 0 var(--cf-split-v, 58%); min-width: 0; min-height: 150px; }
+  .cf-splitter { flex: 0 0 16px; cursor: row-resize; }
+  .cf-splitter i { width: 44px; height: 4px; }
+  .cf-splitter:hover i, .cf-splitter.drag i { transform: scaleY(1.3); }
+  .cf-grid-wrap.filmstrip-wrap { flex: 1 1 0%; min-width: 0; min-height: 96px; }
+  .cf-grid.filmstrip {
+    display: flex; flex-direction: row; flex-wrap: nowrap;
+    width: 100%; height: 100%; max-height: none;
+    overflow-x: auto; overflow-y: hidden; scroll-snap-type: x mandatory;
+    gap: 8px; padding: 2px 0; scrollbar-width: none;
+  }
+  .cf-grid.filmstrip::-webkit-scrollbar { display: none; }
+  .cf-grid.filmstrip .cf-tile {
+    flex: 0 0 calc(50% - 4px); width: calc(50% - 4px); height: 100%; aspect-ratio: auto;
+    min-height: 86px; scroll-snap-align: start;
+  }
   .cf-hand-banner { flex-wrap: wrap; gap: 8px; }
-}
-@container (max-width: 520px) {
-  .cf-grid.n2, .cf-grid.n4 { grid-template-columns: 1fr; }
-  .cf-grid.filmstrip .cf-tile { flex: 0 0 144px; width: 144px; }
 }
 
 /* Средние и сжатые окна: шторка открывается поверх сбоку (не сжимает видео до нуля!), панель кнопок прокручивается без наложений */
@@ -832,11 +858,24 @@ textarea.inp { resize: vertical; line-height: 1.5; }
 }
 
 @media (max-width: 960px) {
-  .cf-lobby-card { grid-template-columns: 1fr; max-width: 520px; padding: 16px; }
+  .cf-lobby-card { grid-template-columns: 1fr; max-width: 520px; padding: 14px; gap: 14px; }
+  .cf-pre-preview { aspect-ratio: 16 / 10; min-height: 190px; }
   .cf-stage-body.with-stage { flex-direction: column; }
-  .cf-stage { min-height: 170px; }
-  .cf-grid.filmstrip { display: flex; flex-direction: row; flex-wrap: nowrap; flex: 0 0 auto; width: 100%; max-height: none; overflow-x: auto; overflow-y: hidden; gap: 8px; padding: 2px 0; }
-  .cf-grid.filmstrip .cf-tile { flex: 0 0 156px; width: 156px; aspect-ratio: 16 / 10; }
+  .cf-stage-body.with-stage .cf-stage { flex: 0 0 var(--cf-split-v, 58%); min-width: 0; min-height: 150px; }
+  .cf-splitter { flex: 0 0 16px; cursor: row-resize; }
+  .cf-splitter i { width: 44px; height: 4px; }
+  .cf-grid-wrap.filmstrip-wrap { flex: 1 1 0%; min-width: 0; min-height: 96px; }
+  .cf-grid.filmstrip {
+    display: flex; flex-direction: row; flex-wrap: nowrap;
+    width: 100%; height: 100%; max-height: none;
+    overflow-x: auto; overflow-y: hidden; scroll-snap-type: x mandatory;
+    gap: 8px; padding: 2px 0; scrollbar-width: none;
+  }
+  .cf-grid.filmstrip::-webkit-scrollbar { display: none; }
+  .cf-grid.filmstrip .cf-tile {
+    flex: 0 0 calc(50% - 4px); width: calc(50% - 4px); height: 100%; aspect-ratio: auto;
+    min-height: 86px; scroll-snap-align: start;
+  }
   /* Правая шторка на узком экране — аккуратная панель поверх, видео не сплющивается! */
   .cf-drawer-host { position: absolute; top: 0; right: 0; bottom: 0; z-index: 32; width: 0; max-width: 100%; }
   .cf-drawer-host.open { width: min(340px, 100%); box-shadow: -10px 0 36px rgba(0, 0, 0, .24); }
@@ -845,6 +884,7 @@ textarea.inp { resize: vertical; line-height: 1.5; }
 
 @media (max-width: 860px) {
   .cf-mode-grid { grid-template-columns: 1fr; }
+  .cf-shortcuts { display: none; }
   .cf-topbar { padding: max(6px, env(safe-area-inset-top)) 10px 6px; gap: 6px; min-height: 48px; }
   .cf-tb-title b { font-size: 13.5px; }
   .cf-tb-title small { font-size: 11px; }
@@ -852,30 +892,71 @@ textarea.inp { resize: vertical; line-height: 1.5; }
   .cf-tb-btn span { display: none; }
   .cf-tb-btn.cf-tb-hand-alert span { display: inline; }
   .cf-vs-btn { padding: 0 8px; font-size: 11.5px; }
-  .cf-stage-area { padding: 8px; gap: 8px; }
-  .cf-grid.n2, .cf-grid.n4 { grid-template-columns: 1fr; }
+  .cf-stage-area { padding: 8px; gap: 6px; }
   .cf-d-btn { min-width: 56px; padding: 6px 5px; }
   .cf-d-lbl { display: block; font-size: 10px; }
-  .cf-zoom-end { height: 34px; padding: 0 12px; font-size: 12px; }
-  .cf-zoom-leave-sub { width: 34px; height: 34px; }
+  .cf-zoom-end { height: 36px; padding: 0 12px; font-size: 12px; }
+  .cf-zoom-leave-sub { width: 36px; height: 36px; }
   .cf-hand-banner { flex-wrap: wrap; padding: 7px 10px; gap: 6px; }
   .cf-hb-acts { width: 100%; justify-content: flex-end; }
-  .cf-space-banner { padding: 10px 12px; }
+  .cf-space-banner { flex-wrap: wrap; padding: 10px 12px; gap: 8px; }
+  .cf-space-banner .btn { margin-left: auto; }
   .cf-head-start span { display: none; }
-  .cf-pip { width: 240px; right: 12px; bottom: calc(68px + env(safe-area-inset-bottom)); }
+  .cf-pip { width: 224px; right: 10px; bottom: calc(68px + env(safe-area-inset-bottom)); }
+}
+
+/* Zoom-раскладка камер для телефонов (портрет <= 720px):
+   1 камера — весь экран, 2 камеры — 1×2 ровно пополам, 3–4+ камер — чёткая сетка 2×2 постранично со свайпом */
+@media (max-width: 720px) {
+  #cfBtnExpand { display: none; }
+  .cf-grid:not(.filmstrip) {
+    height: 100%;
+    overflow: hidden;
+    align-content: stretch;
+    gap: 8px;
+    padding: 0;
+  }
+  .cf-grid:not(.filmstrip) .cf-tile {
+    height: 100%;
+    max-height: none;
+    aspect-ratio: auto;
+    border-radius: 13px;
+  }
+  .cf-grid.n1 { grid-template-columns: 1fr; grid-template-rows: 1fr; max-width: none; }
+  .cf-grid.n2 { grid-template-columns: 1fr; grid-template-rows: repeat(2, minmax(0, 1fr)); max-width: none; }
+  .cf-grid.n3 { grid-template-columns: repeat(2, minmax(0, 1fr)); grid-template-rows: repeat(2, minmax(0, 1fr)); max-width: none; }
+  .cf-grid.n3 .cf-tile:nth-of-type(3) { grid-column: 1 / -1; width: 64%; justify-self: center; }
+  .cf-grid.n4 { grid-template-columns: repeat(2, minmax(0, 1fr)); grid-template-rows: repeat(2, minmax(0, 1fr)); max-width: none; }
+  .cf-tile .cf-ava-ring .ava.xl { width: 52px; height: 52px; font-size: 18px; }
+  .cf-tile-top { top: 6px; left: 6px; right: 6px; }
+  .cf-tile-foot { left: 6px; right: 6px; bottom: 6px; padding: 4px 7px; font-size: 11px; gap: 5px; }
+  .cf-role-tag, .cf-grp-tag { display: none; }
+  .cf-pin-btn { opacity: .88; width: 28px; height: 28px; }
+  /* На телефоне боковая шторка выезжает снизу как мобильная шторка Zoom */
+  .cf-drawer-host {
+    top: auto; left: 0; right: 0; bottom: 0;
+    width: 100% !important; height: 0; max-height: 78dvh;
+    transition: height .22s ease;
+  }
+  .cf-drawer-host.open {
+    height: 76dvh;
+    border-radius: 18px 18px 0 0;
+    box-shadow: 0 -10px 36px rgba(0, 0, 0, .3);
+    overflow: hidden;
+  }
+  .cf-drawer { border-left: 0; border-top: 1px solid var(--line); border-radius: 18px 18px 0 0; }
 }
 
 @media (max-width: 480px) {
   .cf-live-dot-wrap { display: none; }
   .cf-vs-btn span { display: none; }
-  .cf-vs-btn { padding: 0 8px; }
-  .cf-d-btn { min-width: 52px; }
-  .cf-d-ic svg { width: 18px; height: 18px; }
-  .cf-tile-foot { padding: 4px 7px; font-size: 11px; }
-  .cf-role-tag, .cf-grp-tag { display: none; }
+  .cf-vs-btn { padding: 0 9px; }
+  .cf-d-btn { min-width: 54px; padding: 5px 4px; }
+  .cf-d-ic svg { width: 19px; height: 19px; }
+  .cf-stage-badge { font-size: 11.5px; padding: 4px 9px; max-width: calc(100% - 54px); }
 }
 
-/* Низкие / горизонтально сжатые окна (например, альбомный режим на телефоне или разделённый экран) */
+/* Альбомный режим на телефоне: автоматическое Zoom Side-by-Side (экран слева, камеры справа) */
 @media (max-height: 540px) {
   .cf-topbar { min-height: 40px; padding: 4px 10px; }
   .cf-tb-title small { display: none; }
@@ -884,8 +965,14 @@ textarea.inp { resize: vertical; line-height: 1.5; }
   .cf-d-btn { min-width: 48px; padding: 4px 6px; gap: 1px; }
   .cf-d-ic { width: 24px; height: 24px; }
   .cf-d-lbl { font-size: 9.5px; }
-  .cf-stage { min-height: 120px; }
-  .cf-grid.filmstrip .cf-tile { flex: 0 0 126px; width: 126px; }
+  .cf-stage-body.with-stage { flex-direction: row; }
+  .cf-stage-body.with-stage .cf-stage { flex: 0 0 var(--cf-split-h, 64%); min-height: 120px; }
+  .cf-splitter { flex: 0 0 12px; cursor: col-resize; }
+  .cf-splitter i { width: 4px; height: 34px; }
+  .cf-grid-wrap.filmstrip-wrap { min-width: 140px; min-height: 0; }
+  .cf-grid.filmstrip { display: grid; grid-template-columns: 1fr; overflow-y: auto; overflow-x: hidden; height: 100%; }
+  .cf-grid.filmstrip .cf-tile { width: 100%; flex: none; height: auto; aspect-ratio: 16 / 10; min-height: 76px; }
+  .cf-grid.n2 { grid-template-columns: repeat(2, minmax(0, 1fr)); grid-template-rows: 1fr; }
   .cf-hand-banner { padding: 5px 9px; }
 }
 

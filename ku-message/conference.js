@@ -23,15 +23,9 @@
   };
   const DEFAULT_PREFS = {
     viewMode: 'gallery',    // 'gallery' | 'speaker'
-    tileSize: 'normal',     // 'compact' | 'normal' | 'large'
-    mirrorSelf: true,
-    hideNoVideo: false,
-    alwaysShowNames: true,
     screenQuality: 'high',  // 'max' | 'high' | 'balanced'
-    screenHint: 'detail',   // 'detail' | 'motion'
     noiseSuppression: true,
-    echoCancellation: true,
-    handSound: true
+    echoCancellation: true
   };
 
   function loadPrefs() {
@@ -83,9 +77,10 @@
     sseTimer: null,
     drawer: '',        // '' | 'people' | 'chat' | 'devices'
     popover: '',       // '' | 'react' | 'host'
-    pinnedId: '',      // '' или userId (или 'screen:<uid>')
-    stageFit: 'contain',
+    pinnedId: '',      // '' или userId
     expanded: false,
+    mobilePage: 0,
+    splitRatio: 0,     // 0 — авто; иначе процент сцены при разделении экрана (как в Zoom)
     ending: false,
     busyMic: false,
     busyCam: false,
@@ -95,13 +90,7 @@
   };
 
   function applyConfPrefs() {
-    const shell = document.getElementById('cfShell');
-    if (!shell) return;
-    const pr = C.prefs || DEFAULT_PREFS;
-    const appPrefs = typeof getPrefs === 'function' ? getPrefs() : null;
-    shell.dataset.cfTileSize = pr.tileSize || 'normal';
-    shell.dataset.cfRadius = (appPrefs && appPrefs.uiRadius) || 'rounded';
-    shell.dataset.cfNames = pr.alwaysShowNames ? 'always' : 'hover';
+    // Тема и акцент берутся напрямую из общих CSS-переменных KU Message
   }
 
   function updatePref(patch, opts) {
@@ -119,14 +108,13 @@
       }
       const scrTr = liveTrack(C.screenStream, 'video');
       if (scrTr && 'contentHint' in scrTr) {
-        try { scrTr.contentHint = C.prefs.screenHint || 'detail'; } catch {}
+        try { scrTr.contentHint = 'detail'; } catch {}
       }
     }
     if (C.joined && C.room) patchActiveRoom();
   }
 
   function playHandChime() {
-    if (!C.prefs.handSound) return;
     try {
       const AC = window.AudioContext || window.webkitAudioContext;
       if (!AC) return;
@@ -367,7 +355,7 @@
         const s = await navigator.mediaDevices.getDisplayMedia(c);
         const tr = liveTrack(s, 'video');
         if (!tr) { stopStream(s); continue; }
-        try { if ('contentHint' in tr) tr.contentHint = C.prefs.screenHint || 'detail'; } catch {}
+        try { if ('contentHint' in tr) tr.contentHint = 'detail'; } catch {}
         return s;
       } catch (e) {
         if (e && (e.name === 'NotAllowedError' || e.name === 'AbortError' || e.name === 'PermissionDeniedError')) return null;
@@ -795,6 +783,8 @@
     C.handRaised = false;
     C.popover = '';
     C.pinnedId = '';
+    C.mobilePage = 0;
+    C.splitRatio = 0;
     if (C.sseAbort) { try { C.sseAbort.abort(); } catch {} C.sseAbort = null; }
     if (C.sseTimer) { clearTimeout(C.sseTimer); C.sseTimer = null; }
     stopTimers();
@@ -1807,6 +1797,94 @@
     });
   }
 
+  const MOBILE_PAGE_SIZE = 4;
+  function isMobileViewport() {
+    return typeof matchMedia === 'function' && matchMedia('(max-width: 720px)').matches;
+  }
+  function isPortraitSplit() {
+    if (typeof matchMedia !== 'function') return false;
+    return matchMedia('(max-width: 960px) and (orientation: portrait)').matches
+      || (matchMedia('(max-width: 780px)').matches && !matchMedia('(max-height: 540px)').matches);
+  }
+  function applySplitStyle() {
+    const body = document.getElementById('cfStageBody');
+    const stage = document.getElementById('cfStage');
+    if (!body || !stage || !body.style) return;
+    const rm = (k) => { if (typeof body.style.removeProperty === 'function') body.style.removeProperty(k); };
+    const set = (k, v) => { if (typeof body.style.setProperty === 'function') body.style.setProperty(k, v); };
+    if (!C.splitRatio || stage.hidden) {
+      rm('--cf-split-h');
+      rm('--cf-split-v');
+      return;
+    }
+    if (isPortraitSplit()) {
+      rm('--cf-split-h');
+      set('--cf-split-v', C.splitRatio + '%');
+    } else {
+      rm('--cf-split-v');
+      set('--cf-split-h', C.splitRatio + '%');
+    }
+  }
+
+  function bindSplitter(splitter, stageBody) {
+    if (!splitter || !stageBody) return;
+    let dragging = false;
+    const onMove = (e) => {
+      if (!dragging) return;
+      const rect = stageBody.getBoundingClientRect();
+      if (!rect || rect.width < 10 || rect.height < 10) return;
+      const portrait = isPortraitSplit();
+      const raw = portrait
+        ? ((e.clientY - rect.top) / rect.height) * 100
+        : ((e.clientX - rect.left) / rect.width) * 100;
+      const min = portrait ? 36 : 44;
+      const max = portrait ? 80 : 82;
+      C.splitRatio = Math.round(Math.max(min, Math.min(max, raw)));
+      applySplitStyle();
+    };
+    const onUp = () => {
+      if (!dragging) return;
+      dragging = false;
+      splitter.classList.remove('drag');
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+    };
+    splitter.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      dragging = true;
+      splitter.classList.add('drag');
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onUp);
+      window.addEventListener('pointercancel', onUp);
+    });
+    splitter.ondblclick = () => { C.splitRatio = 0; applySplitStyle(); };
+  }
+
+  function bindMobileSwipe(wrap) {
+    if (!wrap) return;
+    let sx = 0, sy = 0;
+    wrap.addEventListener('touchstart', (e) => {
+      if (!e.touches || e.touches.length !== 1) return;
+      sx = e.touches[0].clientX;
+      sy = e.touches[0].clientY;
+    }, { passive: true });
+    wrap.addEventListener('touchend', (e) => {
+      if (!sx || !e.changedTouches || !e.changedTouches.length) return;
+      const dx = e.changedTouches[0].clientX - sx;
+      const dy = e.changedTouches[0].clientY - sy;
+      sx = 0; sy = 0;
+      if (Math.abs(dx) < 46 || Math.abs(dx) < Math.abs(dy) * 1.25) return;
+      const total = Math.ceil(((C.room && C.room.participants) || []).length / MOBILE_PAGE_SIZE);
+      if (total <= 1) return;
+      const next = dx < 0 ? Math.min(total - 1, C.mobilePage + 1) : Math.max(0, C.mobilePage - 1);
+      if (next !== C.mobilePage) {
+        C.mobilePage = next;
+        patchStageAndGrid();
+      }
+    }, { passive: true });
+  }
+
   function mountActiveShell() {
     const main = document.getElementById('main');
     if (!main || !C.room) return;
@@ -1823,7 +1901,6 @@
               <div class="cf-stage-bar">
                 <span class="cf-stage-badge" id="cfStageBadge"></span>
                 <div class="cf-stage-acts">
-                  <button type="button" class="cf-glass-ib" id="cfStageFitBtn" title="${t('Масштаб экрана')}">${svg('grid')}</button>
                   <button type="button" class="cf-glass-ib" id="cfStageUnpinBtn" title="${t('Открепить')}" hidden>${svg('x')}</button>
                   <button type="button" class="cf-glass-ib" id="cfStageFsBtn" title="${t('На весь экран')}">${svg('expand')}</button>
                 </div>
@@ -1831,7 +1908,11 @@
               <video id="cfStageVideo" class="cf-stage-video" autoplay playsinline muted hidden></video>
               <div class="cf-stage-ph" id="cfStagePh" hidden></div>
             </section>
-            <div class="cf-grid" id="cfGrid"></div>
+            <div class="cf-splitter" id="cfSplitter" role="separator" tabindex="0" title="${t('Изменить разделение экрана')}" hidden><i></i></div>
+            <div class="cf-grid-wrap" id="cfGridWrap">
+              <div class="cf-grid" id="cfGrid"></div>
+              <div class="cf-pager" id="cfPager" hidden></div>
+            </div>
           </div>
         </div>
         <div class="cf-drawer-host" id="cfDrawerHost"></div>
@@ -1855,18 +1936,12 @@
         else if (st.requestFullscreen) st.requestFullscreen().catch(() => {});
       };
     }
-    const fitBtn = document.getElementById('cfStageFitBtn');
-    if (fitBtn) {
-      fitBtn.onclick = () => {
-        C.stageFit = C.stageFit === 'contain' ? 'cover' : 'contain';
-        const v = document.getElementById('cfStageVideo');
-        if (v) v.style.objectFit = C.stageFit;
-      };
-    }
     const unpinBtn = document.getElementById('cfStageUnpinBtn');
     if (unpinBtn) {
       unpinBtn.onclick = () => { C.pinnedId = ''; patchStageAndGrid(); syncMediaElements(); };
     }
+    bindSplitter(document.getElementById('cfSplitter'), document.getElementById('cfStageBody'));
+    bindMobileSwipe(document.getElementById('cfGridWrap'));
   }
 
   function patchActiveRoom() {
@@ -2008,7 +2083,7 @@
             </button>
           ` : ''}
 
-          <button type="button" class="cf-d-btn ${C.drawer === 'devices' ? 'active-tab' : ''}" id="cfBtnDevices" title="${t('Настройки устройств, экрана и оформления')}">
+          <button type="button" class="cf-d-btn ${C.drawer === 'devices' ? 'active-tab' : ''}" id="cfBtnDevices" title="${t('Настройки микрофона и камеры')}">
             <span class="cf-d-ic">${svg('sliders')}</span>
             <span class="cf-d-lbl">${t('Настройки')}</span>
           </button>
@@ -2087,11 +2162,7 @@
     const allPeople = sortedParticipants();
     const handQueue = raisedHandsQueue();
     const handRank = new Map(handQueue.map((p, i) => [p.userId, i + 1]));
-
-    // Фильтр «Скрывать без видео» из настроек (всегда оставляем себя, преподавателя, говорящих, с поднятой рукой и с экраном)
-    const people = C.prefs.hideNoVideo && allPeople.length > 1
-      ? allPeople.filter(p => p.camOn || p.screenOn || p.handRaised || p.userId === myId || p.userId === r.teacherId || C.speaking.has(p.userId))
-      : allPeople;
+    const people = allPeople;
 
     // Плавающий баннер поднятых рук (как в Zoom) — преподаватель мгновенно видит, кто и из какой группы поднял руку!
     const handBanner = document.getElementById('cfHandBanner');
@@ -2146,8 +2217,14 @@
     const hasStage = Boolean(sharer || stagePeer);
     area.classList.toggle('with-stage', hasStage);
     const stageBody = document.getElementById('cfStageBody');
-    if (stageBody) stageBody.classList.toggle('with-stage', hasStage);
+    if (stageBody) {
+      stageBody.classList.toggle('with-stage', hasStage);
+      stageBody.classList.toggle('is-screen', Boolean(sharer));
+    }
     stage.hidden = !hasStage;
+    const splitter = document.getElementById('cfSplitter');
+    if (splitter) splitter.hidden = !hasStage;
+    applySplitStyle();
 
     const badge = document.getElementById('cfStageBadge');
     const unpinBtn = document.getElementById('cfStageUnpinBtn');
@@ -2162,7 +2239,7 @@
         if (stageVid) {
           stageVid.muted = true;
           stageVid.classList.remove('mirror');
-          stageVid.style.objectFit = C.stageFit;
+          stageVid.style.objectFit = 'contain';
           stageVid.dataset.stageTarget = 'screen:' + sharer.userId;
         }
         if (stagePh) {
@@ -2175,8 +2252,8 @@
         if (unpinBtn) unpinBtn.hidden = !pinnedPeer;
         if (stageVid) {
           stageVid.muted = true;
-          stageVid.classList.toggle('mirror', stagePeer.userId === myId && Boolean(C.prefs.mirrorSelf));
-          stageVid.style.objectFit = C.stageFit;
+          stageVid.classList.toggle('mirror', stagePeer.userId === myId);
+          stageVid.style.objectFit = 'cover';
           stageVid.dataset.stageTarget = 'cam:' + stagePeer.userId;
         }
         if (stagePh) {
@@ -2190,10 +2267,25 @@
       if (stagePh) stagePh.hidden = true;
     }
 
-    // Обновляем классы сетки под количество участников (как в Zoom Gallery / Filmstrip)
+    // Zoom-логика для телефонов: в режиме сетки без сцены — по 4 камеры на экран с перелистыванием свайпом/точками
+    const mobileGal = !hasStage && isMobileViewport();
+    const totalPages = mobileGal ? Math.max(1, Math.ceil(people.length / MOBILE_PAGE_SIZE)) : 1;
+    if (C.mobilePage >= totalPages) C.mobilePage = totalPages - 1;
+    if (C.mobilePage < 0) C.mobilePage = 0;
+    const pageStart = mobileGal && totalPages > 1 ? C.mobilePage * MOBILE_PAGE_SIZE : 0;
+    const pageEnd = mobileGal && totalPages > 1 ? pageStart + MOBILE_PAGE_SIZE : people.length;
+    const visibleCount = mobileGal && totalPages > 1 ? Math.max(1, Math.min(MOBILE_PAGE_SIZE, people.length - pageStart)) : people.length;
+
+    const gridWrap = document.getElementById('cfGridWrap');
+    if (gridWrap) gridWrap.classList.toggle('filmstrip-wrap', hasStage);
+
+    // Обновляем классы сетки под количество видимых камер (как в Zoom Gallery / Mobile 2x2 / Filmstrip)
     grid.className = 'cf-grid' +
       (hasStage ? ' filmstrip' : '') +
-      (!hasStage && people.length === 1 ? ' n1' : !hasStage && people.length === 2 ? ' n2' : !hasStage && people.length <= 4 ? ' n4' : '');
+      (!hasStage && visibleCount === 1 ? ' n1'
+        : !hasStage && visibleCount === 2 ? ' n2'
+        : !hasStage && visibleCount === 3 ? ' n3'
+        : !hasStage && visibleCount <= 4 ? ' n4' : '');
 
     // Переиспользуем существующие DOM-плитки, чтобы <video> НЕ мигали и НЕ ставились на паузу!
     const wantedIds = new Set(people.map(p => p.userId));
@@ -2212,7 +2304,7 @@
         tile.className = 'cf-tile';
         tile.dataset.cfTile = p.userId;
         tile.innerHTML = `
-          <video class="cf-tile-vid ${isMe && C.prefs.mirrorSelf ? 'mirror' : ''}" data-cf-vid="${esc(p.userId)}" autoplay playsinline muted hidden></video>
+          <video class="cf-tile-vid ${isMe ? 'mirror' : ''}" data-cf-vid="${esc(p.userId)}" autoplay playsinline muted hidden></video>
           <div class="cf-tile-ava">
             <div class="cf-ava-ring"><span class="ava xl" style="--h:${hue(p.userId)}">${initials(p.fio)}</span></div>
           </div>
@@ -2237,7 +2329,8 @@
       }
 
       const vidEl = tile.querySelector('.cf-tile-vid');
-      if (vidEl && isMe) vidEl.classList.toggle('mirror', Boolean(C.prefs.mirrorSelf));
+      if (vidEl && isMe) vidEl.classList.add('mirror');
+      tile.hidden = idx < pageStart || idx >= pageEnd;
       tile.classList.toggle('speaking', C.speaking.has(p.userId));
       tile.classList.toggle('pinned', isPinned);
       tile.classList.toggle('hand-raised', Boolean(p.handRaised));
@@ -2261,6 +2354,27 @@
         grid.insertBefore(tile, grid.children[idx] || null);
       }
     });
+
+    // Индикатор страниц камер на телефоне (как в Zoom: свайп влево/вправо или нажатие на точки)
+    const pager = document.getElementById('cfPager');
+    if (pager) {
+      if (mobileGal && totalPages > 1) {
+        pager.hidden = false;
+        pager.innerHTML = `
+          <button type="button" class="cf-pg-btn" id="cfPgPrev" ${C.mobilePage === 0 ? 'disabled' : ''} aria-label="${t('Назад')}">${svg('back')}</button>
+          <div class="cf-pg-dots">${Array.from({ length: totalPages }, (_, i) => `<button type="button" class="cf-pg-dot ${i === C.mobilePage ? 'on' : ''}" data-pg="${i}" aria-label="${i + 1} / ${totalPages}"></button>`).join('')}</div>
+          <button type="button" class="cf-pg-btn" id="cfPgNext" ${C.mobilePage >= totalPages - 1 ? 'disabled' : ''} aria-label="${t('Вперёд')}">${svg('chev')}</button>
+        `;
+        const prev = pager.querySelector('#cfPgPrev');
+        const next = pager.querySelector('#cfPgNext');
+        if (prev) prev.onclick = () => { if (C.mobilePage > 0) { C.mobilePage--; patchStageAndGrid(); } };
+        if (next) next.onclick = () => { if (C.mobilePage < totalPages - 1) { C.mobilePage++; patchStageAndGrid(); } };
+        pager.querySelectorAll('[data-pg]').forEach(b => { b.onclick = () => { C.mobilePage = Number(b.dataset.pg) || 0; patchStageAndGrid(); }; });
+      } else {
+        pager.hidden = true;
+        pager.innerHTML = '';
+      }
+    }
   }
 
   function patchDrawer() {
@@ -2398,16 +2512,7 @@
       };
     } else if (C.drawer === 'devices') {
       const pr = C.prefs;
-      const appPrefs = typeof getPrefs === 'function' ? getPrefs() : { mode: 'light', palette: 'auto', uiRadius: 'rounded' };
-      const palMap = typeof PALETTES === 'object' && PALETTES ? PALETTES : { ku: '#05a4ba', blue: '#2563eb', emerald: '#1f9d6b', violet: '#6d4bd8', amber: '#d97706', pink: '#d63384' };
-      const curMode = appPrefs.mode || 'light';
-      const curPal = appPrefs.palette || 'auto';
-      const themeOpts = [
-        ['light', 'Светлая'],
-        ['dark', 'Тёмная'],
-        ['midnight', 'Полуночная'],
-        ['amoled', 'AMOLED']
-      ];
+      const canCaptureScreen = Boolean(navigator.mediaDevices && typeof navigator.mediaDevices.getDisplayMedia === 'function');
       hostEl.innerHTML = `
         <aside class="cf-drawer">
           <div class="cf-drawer-h">
@@ -2415,60 +2520,6 @@
             <button type="button" class="ib sm" id="cfCloseDrawer" aria-label="${t('Закрыть')}">${svg('x')}</button>
           </div>
           <div class="cf-drawer-b cf-dev-pane">
-            <div class="cf-set-sec">
-              <div class="cf-set-h">${t('Оформление KU Message')}</div>
-              <div class="cf-theme-grid">
-                ${themeOpts.map(([id, lbl]) => `
-                  <button type="button" class="cf-theme-card ${curMode === id ? 'on' : ''}" data-app-mode="${id}">
-                    <span class="cf-theme-prev cf-tp-${id}"></span>
-                    <span>${esc(t(lbl))}</span>
-                  </button>
-                `).join('')}
-              </div>
-
-              <label class="lbl">${t('Акцентный цвет')}</label>
-              <div class="cf-accent-row">
-                ${Object.entries(palMap).map(([k, hex]) => `
-                  <button type="button" class="cf-acc-dot ${curPal === k ? 'on' : ''}" data-app-pal="${k}" style="background:${hex}" title="${esc(k)}"></button>
-                `).join('')}
-              </div>
-
-              <label class="lbl">${t('Вид и плитки')}</label>
-              <div class="cf-seg-row">
-                <button type="button" class="cf-seg ${pr.viewMode === 'gallery' ? 'on' : ''}" data-cf-view="gallery">${t('Сетка')}</button>
-                <button type="button" class="cf-seg ${pr.viewMode === 'speaker' ? 'on' : ''}" data-cf-view="speaker">${t('Докладчик')}</button>
-              </div>
-              <div class="cf-seg-row">
-                <button type="button" class="cf-seg ${pr.tileSize === 'compact' ? 'on' : ''}" data-cf-size="compact">${t('Компакт')}</button>
-                <button type="button" class="cf-seg ${pr.tileSize === 'normal' ? 'on' : ''}" data-cf-size="normal">${t('Стандарт')}</button>
-                <button type="button" class="cf-seg ${pr.tileSize === 'large' ? 'on' : ''}" data-cf-size="large">${t('Крупные')}</button>
-              </div>
-              <div class="cf-seg-row">
-                <button type="button" class="cf-seg ${appPrefs.uiRadius !== 'sharp' ? 'on' : ''}" data-app-rad="rounded">${t('Скруглённые')}</button>
-                <button type="button" class="cf-seg ${appPrefs.uiRadius === 'sharp' ? 'on' : ''}" data-app-rad="sharp">${t('Строгие')}</button>
-              </div>
-
-              <label class="cf-mod-sw"><input type="checkbox" id="cfPrefMirror" ${pr.mirrorSelf ? 'checked' : ''}><span>${t('Зеркалить свою камеру')}</span></label>
-              <label class="cf-mod-sw"><input type="checkbox" id="cfPrefHideNoVid" ${pr.hideNoVideo ? 'checked' : ''}><span>${t('Скрывать участников без видео')}</span></label>
-              <label class="cf-mod-sw"><input type="checkbox" id="cfPrefNames" ${pr.alwaysShowNames ? 'checked' : ''}><span>${t('Всегда показывать имена')}</span></label>
-            </div>
-
-            <div class="cf-set-sec">
-              <div class="cf-set-h">${t('Демонстрация экрана')}</div>
-              <label class="lbl" for="cfPrefScrQ">${t('Качество показа экрана')}</label>
-              <select class="inp" id="cfPrefScrQ">
-                ${Object.entries(SCREEN_QUALITY_PRESETS).map(([k, v]) => `<option value="${k}" ${pr.screenQuality === k ? 'selected' : ''}>${esc(t(v.label))}</option>`).join('')}
-              </select>
-
-              <label class="lbl">${t('Приоритет картинки экрана')}</label>
-              <div class="cf-seg-row">
-                <button type="button" class="cf-seg ${pr.screenHint === 'detail' ? 'on' : ''}" data-cf-hint="detail">${t('Чёткий текст')}</button>
-                <button type="button" class="cf-seg ${pr.screenHint === 'motion' ? 'on' : ''}" data-cf-hint="motion">${t('Плавное видео')}</button>
-              </div>
-
-              <label class="cf-mod-sw"><input type="checkbox" id="cfPrefHandSound" ${pr.handSound ? 'checked' : ''}><span>${t('Звук при поднятии руки')}</span></label>
-            </div>
-
             <div class="cf-set-sec">
               <div class="cf-set-h">${t('Микрофон и камера')}</div>
               <label class="lbl" for="cfDevMic">${t('Микрофон')}</label>
@@ -2488,6 +2539,16 @@
               </select>
             </div>
 
+            ${canCaptureScreen ? `
+              <div class="cf-set-sec">
+                <div class="cf-set-h">${t('Демонстрация экрана')}</div>
+                <label class="lbl" for="cfPrefScrQ">${t('Качество показа экрана')}</label>
+                <select class="inp" id="cfPrefScrQ">
+                  ${Object.entries(SCREEN_QUALITY_PRESETS).map(([k, v]) => `<option value="${k}" ${pr.screenQuality === k ? 'selected' : ''}>${esc(t(v.label))}</option>`).join('')}
+                </select>
+              </div>
+            ` : ''}
+
             <div class="cf-shortcuts">
               <div class="cf-sc-h">${t('Быстрые клавиши')}</div>
               <div><kbd>M</kbd><span>${t('Включить / выключить микрофон')}</span></div>
@@ -2495,34 +2556,9 @@
               <div><kbd>H</kbd><span>${t('Поднять / опустить руку')}</span></div>
               <div><kbd>F</kbd><span>${t('На весь экран / обычный вид')}</span></div>
             </div>
-
-            <a class="btn sm wide" href="#/settings/look">${svg('palette')}<span>${t('Все настройки KU Message')}</span></a>
-            <button type="button" class="btn sm wide" id="cfPrefReset">${t('Сбросить настройки по умолчанию')}</button>
           </div>
         </aside>
       `;
-      const setAppLook = (k, v) => {
-        if (typeof setPref === 'function') {
-          if (typeof getPrefs === 'function' && getPrefs().followPortal) setPref('followPortal', false);
-          setPref(k, v);
-        }
-        applyConfPrefs();
-        patchDrawer();
-      };
-      hostEl.querySelectorAll('[data-app-mode]').forEach(b => { b.onclick = () => setAppLook('mode', b.dataset.appMode); });
-      hostEl.querySelectorAll('[data-app-pal]').forEach(b => { b.onclick = () => setAppLook('palette', b.dataset.appPal); });
-      hostEl.querySelectorAll('[data-app-rad]').forEach(b => { b.onclick = () => setAppLook('uiRadius', b.dataset.appRad); });
-      hostEl.querySelectorAll('[data-cf-view]').forEach(b => { b.onclick = () => updatePref({ viewMode: b.dataset.cfView }); });
-      hostEl.querySelectorAll('[data-cf-size]').forEach(b => { b.onclick = () => updatePref({ tileSize: b.dataset.cfSize }); });
-      hostEl.querySelectorAll('[data-cf-hint]').forEach(b => { b.onclick = () => updatePref({ screenHint: b.dataset.cfHint }, { reapplyMedia: true }); });
-      const bindCb = (id, key, opts) => {
-        const el = hostEl.querySelector(id);
-        if (el) el.onchange = () => updatePref({ [key]: el.checked }, opts);
-      };
-      bindCb('#cfPrefMirror', 'mirrorSelf');
-      bindCb('#cfPrefHideNoVid', 'hideNoVideo');
-      bindCb('#cfPrefNames', 'alwaysShowNames');
-      bindCb('#cfPrefHandSound', 'handSound');
       const scrQ = hostEl.querySelector('#cfPrefScrQ');
       if (scrQ) scrQ.onchange = () => {
         updatePref({ screenQuality: scrQ.value }, { reapplyMedia: true });
@@ -2544,11 +2580,6 @@
       if (dCam) dCam.onchange = async () => {
         C.selectedCamId = dCam.value;
         if (C.camOn) { await acquireCam(C.selectedCamId); syncAllPeerTracks(); syncMediaElements(); toast(t('Камера переключена')); }
-      };
-      const rst = hostEl.querySelector('#cfPrefReset');
-      if (rst) rst.onclick = () => {
-        updatePref(Object.assign({}, DEFAULT_PREFS), { reapplyMedia: true });
-        toast(t('Настройки конференции сброшены'));
       };
     }
 
@@ -2759,6 +2790,15 @@
     else if (code === 'KeyH') { e.preventDefault(); toggleHand(); }
     else if (code === 'KeyF') { e.preventDefault(); toggleFullConference(); }
     else if (code === 'Escape' && C.expanded) { e.preventDefault(); toggleFullConference(false); }
+  });
+
+  let resizeTimer = null;
+  window.addEventListener('resize', () => {
+    if (!C.joined || !C.room) return;
+    if (resizeTimer) clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(() => {
+      if (C.joined && C.room) patchStageAndGrid();
+    }, 120);
   });
 
   window.addEventListener('pagehide', () => {

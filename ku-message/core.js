@@ -141,7 +141,6 @@ const PREF_DEFAULTS = {
   followPortal: true,
   mode: 'light',       // 'light' | 'dark' | 'midnight' | 'amoled' | 'system'
   palette: 'auto',
-  uiRadius: 'rounded', // 'rounded' | 'sharp'
   enterSend: true,
   previews: true,
   sound: true,
@@ -164,7 +163,7 @@ function applyTheme() {
   if (palette !== 'ku') r.dataset.palette = palette; else delete r.dataset.palette;
   if (dark) r.dataset.mode = 'dark'; else delete r.dataset.mode;
   if (isCustomDark) r.dataset.surface = mode; else delete r.dataset.surface;
-  if (p.uiRadius === 'sharp') r.dataset.radius = 'sharp'; else delete r.dataset.radius;
+  delete r.dataset.radius;
   const meta = document.querySelector('meta[name="theme-color"]');
   if (meta) meta.content = mode === 'amoled' ? '#000000' : mode === 'midnight' ? '#0d1526' : (dark ? '#16191d' : '#ffffff');
   try { localStorage.setItem('kum_theme', JSON.stringify({ palette, dark, surface: isCustomDark ? mode : '' })); } catch { }
