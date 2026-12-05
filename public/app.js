@@ -57,6 +57,8 @@ const I = {
   heart: '<path d="M12 19.5s-7.5-4.4-7.5-10a4.2 4.2 0 0 1 7.5-2.6 4.2 4.2 0 0 1 7.5 2.6c0 5.6-7.5 10-7.5 10z"/>',
   crown: '<path d="m4 8 4 4 4-6.5 4 6.5 4-4-1.6 10H5.6z"/><path d="M5.6 20h12.8"/>',
   cpu: '<rect x="6.5" y="6.5" width="11" height="11" rx="2"/><path d="M9.5 3.5v3M14.5 3.5v3M9.5 17.5v3M14.5 17.5v3M3.5 9.5h3M3.5 14.5h3M17.5 9.5h3M17.5 14.5h3"/>',
+  video: '<rect x="3" y="6.2" width="13.5" height="11.6" rx="2.2"/><path d="m16.5 10.2 4.5-2.7v9l-4.5-2.7z"/>',
+  headphones: '<path d="M4 13v-1a8 8 0 1 1 16 0v1"/><rect x="3.5" y="13" width="3.5" height="6.5" rx="1.5"/><rect x="17" y="13" width="3.5" height="6.5" rx="1.5"/>',
 };
 function svg(name, cls) {
   return `<svg class="${cls || ''}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">${I[name]}</svg>`;
@@ -143,7 +145,7 @@ const MODES = { light: 'Светлая', dark: 'Тёмная', system: 'Как �
 const PREF_DEFAULTS = {
   palette: 'auto', mode: 'light', fontSize: 'md', reduceMotion: false, compact: false,
   // уведомления (см. NOTIF); конфиденциальность, 2FA и оповещения о входе хранятся на сервере (/api/settings)
-  notifPush: false, notifGrades: true, notifSchedule: true, notifExam: true, notifSound: true,
+  notifPush: true, notifGrades: true, notifSchedule: true, notifExam: true, notifSound: true,
 };
 const prefsKey = () => 'ku_prefs:' + (S.user ? S.user.id : 'guest');
 function getPrefs() {
@@ -207,15 +209,31 @@ function fmtWhen(ts) {
 }
 
 /* ------------------------------ Уведомления ------------------------------
-   Источник — сервер (/api/inbox): новые оценки, изменения расписания, вход с нового устройства.
-   Плюс открытие экзамена в «Онлайн-экзамене» (/exam-sync/api/state). Опрос раз в 30 с, пока пользователь вошёл.
-   Как показывать — по настройкам «Уведомления»: тост в портале всегда, звук (notifSound),
-   системное уведомление браузера (notifPush, нужно разрешение), фильтры по типам (notifGrades / notifSchedule / notifExam). */
-const NOTIF = { unread: 0, items: [], seen: null, timer: null, examOpen: null };
+   Источник — сервер (/api/inbox + SSE /api/message/events): новые оценки, изменения расписания, вход с нового устройства,
+   сообщения, материалы, задания, клубы, конференции. Плюс открытие экзамена (/api/exams/open).
+   Показываются крупной карточкой сверху экрана на любой странице (и при переходе на другую вкладку — со звуком,
+   миганием заголовка и системным уведомлением браузера). */
+const NOTIF = {
+  unread: 0, items: [], seen: null, timer: null, examOpen: null,
+  sseAbort: null, sseRetry: null, titleTimer: null, titleBase: document.title || 'KU Portal — Kozybayev University',
+};
+const CONF = { active: [], dismissed: new Set() };
+let currentPage = '';
 const notifTypePref = { grade: 'notifGrades', schedule: 'notifSchedule', exam: 'notifExam' };
 const DORM_STATUS_TEXT = { new: 'Принята', work: 'В работе', done: 'Выполнена', rejected: 'Отклонена' };
 const HELP_STATUS_TEXT = { new: 'Принято', work: 'В работе', done: 'Решено', rejected: 'Отклонено' }; // обращения преподавателя (server/help.js)
+const CONF_MODE_META = {
+  audio_lecture: { icon: 'headphones', label: 'Аудиолекция' },
+  practice: { icon: 'users', label: 'Практика' },
+  video: { icon: 'video', label: 'Видеоконференция' },
+};
 function notifText(n) {
+  if (n.type === 'conf') {
+    const subj = n.subj ? tv(n.subj) : '';
+    const title = n.title || '';
+    const body = subj && title && !title.toLowerCase().includes(subj.toLowerCase()) ? `${subj} — ${title}` : (title || subj);
+    return { title: t('Конференция началась'), body };
+  }
   if (n.type === 'grade') return { title: t('Новая оценка'), body: `${tv(n.subject)} — ${n.score}` };
   if (n.type === 'schedule') return { title: t('Изменение в расписании'), body: `${tv(n.subject)} · ${weekdayName(n.day)} ${n.start}${n.room ? ' · ' + t('ауд.') + ' ' + n.room : ''}` };
   if (n.type === 'login') return { title: t('Новый вход в аккаунт'), body: [n.device, n.ip].filter(Boolean).join(' · ') };
@@ -228,44 +246,316 @@ function notifText(n) {
   if (n.type === 'dorm') return { title: t('Обращение в общежитие'), body: [t(DORM_STATUS_TEXT[n.status] || ''), n.category ? tv(n.category) : '', n.reply].filter(Boolean).join(' · ') };
   return { title: t('Уведомление'), body: '' };
 }
+function notifMeta(n) {
+  if (n.type === 'conf') {
+    const mm = CONF_MODE_META[n.kind] || CONF_MODE_META.video;
+    return { icon: mm.icon, tone: 'live', action: t('Подключиться') };
+  }
+  if (n.type === 'msg') return { icon: 'kumsg', tone: 'accent', action: t('Открыть') };
+  if (n.type === 'grade') return { icon: 'star', tone: 'ok', action: t('Открыть') };
+  if (n.type === 'schedule') return { icon: 'calendar', tone: 'warn', action: t('Открыть') };
+  if (n.type === 'exam') return { icon: 'clipboard', tone: 'warn', action: t('Открыть') };
+  if (n.type === 'material') return { icon: 'book', tone: 'accent', action: t('Открыть') };
+  if (n.type === 'task') return { icon: 'clipboard', tone: 'warn', action: t('Открыть') };
+  if (n.type === 'club') return { icon: 'ball', tone: n.accepted ? 'ok' : 'accent', action: t('Открыть') };
+  if (n.type === 'dorm') return { icon: 'building', tone: 'accent', action: t('Открыть') };
+  if (n.type === 'help') return { icon: 'info', tone: 'accent', action: t('Открыть') };
+  if (n.type === 'login') return { icon: 'shield', tone: 'warn', action: t('Открыть') };
+  return { icon: 'bell', tone: 'accent', action: t('Открыть') };
+}
 /* Куда ведёт уведомление (ревью п.3): сообщение — в этот чат KU Message, материал и задание — на страницу предмета,
-   клуб — в канал клуба, оценка, расписание, общежитие, помощь — в свой раздел портала. null — уведомление без перехода. */
+   конференция — прямо в комнату конференции KU Message, клуб — в канал клуба, остальное — в свой раздел портала. */
 function notifTarget(n) {
   const km = (open) => () => openMessage(false, open);
+  if (n.type === 'conf') return km(n.confId ? '/conf/' + encodeURIComponent(n.confId) : (n.ch ? '/s/' + encodeURIComponent(n.ch) : ''));
   if (n.type === 'msg') return km(n.ch ? '/d/' + encodeURIComponent(n.ch) : '');
   if (n.type === 'material' || n.type === 'task') return km(n.ch ? '/s/' + encodeURIComponent(n.ch) : '');
   if (n.type === 'club') return n.accepted && n.clubId ? km('/c/' + n.clubId) : () => { location.hash = '#/clubs'; };
   const hash = { grade: '#/grades', schedule: '#/schedule', dorm: '#/dorm', help: '#/help', login: '#/profile/security', exam: '#/exam' }[n.type];
   return hash ? () => { location.hash = hash; } : null;
 }
+
+/* Запоминающийся, чистый и сбалансированный по громкости звуковой сигнал уведомлений.
+   Разблокируем AudioContext при первом действии пользователя, чтобы звук стабильно играл даже в фоновой вкладке. */
 let audioCtx = null;
-function chime() {
+function ensureAudioCtx() {
+  const Ctx = window.AudioContext || window.webkitAudioContext;
+  if (!Ctx) return null;
+  if (!audioCtx) audioCtx = new Ctx();
+  if (audioCtx.state === 'suspended') {
+    try { audioCtx.resume().catch(() => { }); } catch { }
+  }
+  return audioCtx;
+}
+function unlockAudio() {
+  const ctx = ensureAudioCtx();
+  if (!ctx) return;
+  if (ctx.state === 'running') {
+    window.removeEventListener('pointerdown', unlockAudio);
+    window.removeEventListener('keydown', unlockAudio);
+    window.removeEventListener('touchstart', unlockAudio);
+  }
+}
+window.addEventListener('pointerdown', unlockAudio, { passive: true });
+window.addEventListener('keydown', unlockAudio, { passive: true });
+window.addEventListener('touchstart', unlockAudio, { passive: true });
+
+function claimChimeSlot(dedupId) {
+  if (!dedupId) return true;
   try {
-    audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
-    if (audioCtx.state === 'suspended') audioCtx.resume();
-    [880, 660].forEach((f, i) => {
-      const o = audioCtx.createOscillator(), g = audioCtx.createGain(), t0 = audioCtx.currentTime + i * 0.18;
-      o.frequency.value = f; o.connect(g); g.connect(audioCtx.destination);
-      g.gain.setValueAtTime(0.0001, t0); g.gain.exponentialRampToValueAtTime(0.2, t0 + 0.02); g.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.16);
-      o.start(t0); o.stop(t0 + 0.17);
-    });
+    const key = 'ku_last_chime';
+    const prev = JSON.parse(localStorage.getItem(key) || 'null');
+    const now = Date.now();
+    if (prev && prev.id === dedupId && now - prev.at < 2500) return false;
+    localStorage.setItem(key, JSON.stringify({ id: dedupId, at: now }));
+  } catch { }
+  return true;
+}
+function playBellNotes(ctx, notes, peakGain) {
+  const filter = ctx.createBiquadFilter();
+  filter.type = 'lowpass';
+  filter.frequency.value = 3400;
+  filter.Q.value = 0.7;
+  const master = ctx.createGain();
+  master.gain.value = peakGain;
+  filter.connect(master);
+  master.connect(ctx.destination);
+
+  const now = ctx.currentTime + 0.015;
+  notes.forEach(([freq, offset, dur, vol]) => {
+    const t0 = now + offset;
+    // Основной тёплый тон (triangle) + мягкий кристальный обертон на октаву выше (sine)
+    const o1 = ctx.createOscillator(), g1 = ctx.createGain();
+    o1.type = 'triangle';
+    o1.frequency.setValueAtTime(freq, t0);
+    g1.gain.setValueAtTime(0.0001, t0);
+    g1.gain.linearRampToValueAtTime(vol, t0 + 0.012);
+    g1.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+    o1.connect(g1); g1.connect(filter);
+    o1.start(t0); o1.stop(t0 + dur + 0.02);
+
+    const o2 = ctx.createOscillator(), g2 = ctx.createGain();
+    o2.type = 'sine';
+    o2.frequency.setValueAtTime(freq * 2, t0);
+    g2.gain.setValueAtTime(0.0001, t0);
+    g2.gain.linearRampToValueAtTime(vol * 0.24, t0 + 0.01);
+    g2.gain.exponentialRampToValueAtTime(0.0001, t0 + dur * 0.68);
+    o2.connect(g2); g2.connect(filter);
+    o2.start(t0); o2.stop(t0 + dur * 0.72 + 0.02);
+  });
+}
+function chime(kind, dedupId) {
+  try {
+    if (!claimChimeSlot(dedupId)) return;
+    const ctx = ensureAudioCtx();
+    if (!ctx) return;
+    // Запоминающийся мелодичный сигнал: для обычных уведомлений — E5→G#5→B5, для конференции — C5→E5→G5→C6
+    const isConf = kind === 'conf';
+    const notes = isConf
+      ? [[523.25, 0, 0.28, 0.72], [659.25, 0.1, 0.3, 0.8], [783.99, 0.2, 0.34, 0.88], [1046.5, 0.31, 0.62, 0.96]]
+      : [[659.25, 0, 0.24, 0.78], [830.61, 0.11, 0.28, 0.86], [987.77, 0.22, 0.48, 0.95]];
+    const peak = isConf ? 0.28 : 0.26;
+    const run = () => playBellNotes(ctx, notes, peak);
+    if (ctx.state === 'suspended') ctx.resume().then(run).catch(() => { });
+    else run();
   } catch { }
 }
+
+/* Крупные заметные всплывающие уведомления сверху экрана (не теряются и не перекрывают друг друга) */
+const NOTIF_LIVE_CARDS = new Set();
+function notifStack() {
+  let el = document.getElementById('notif-stack');
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'notif-stack';
+    el.className = 'notif-stack';
+    el.setAttribute('aria-live', 'polite');
+    document.body.appendChild(el);
+  }
+  return el;
+}
+function showNotifCard(opts) {
+  const stack = notifStack();
+  while (stack.children.length >= 4) stack.firstElementChild.remove();
+  const duration = opts.duration || (opts.tone === 'live' ? 14000 : 9000);
+  const card = document.createElement('div');
+  card.className = `notif-pop tone-${opts.tone || 'accent'}${opts.onClick ? ' clickable' : ''}`;
+  card.setAttribute('role', opts.tone === 'live' ? 'alert' : 'status');
+  card.innerHTML = `
+    <div class="np-ic">${svg(opts.icon || 'bell')}${opts.tone === 'live' ? '<i class="np-live"></i>' : ''}</div>
+    <div class="np-body">
+      <div class="np-top">
+        <b>${esc(opts.title)}</b>
+        <button class="np-close" type="button" aria-label="${t('Закрыть')}">${svg('x')}</button>
+      </div>
+      ${opts.body ? `<div class="np-msg">${esc(opts.body)}</div>` : ''}
+      ${opts.onClick ? `<div class="np-foot"><span class="np-act">${esc(opts.action || t('Открыть'))}${svg('chev')}</span></div>` : ''}
+    </div>
+    <div class="np-bar"><i></i></div>`;
+  stack.appendChild(card);
+
+  let remaining = duration;
+  let startedAt = 0;
+  let timer = null;
+  let hovered = false;
+  let closed = false;
+  const bar = card.querySelector('.np-bar i');
+
+  const remove = () => {
+    if (closed) return;
+    closed = true;
+    clearTimeout(timer);
+    NOTIF_LIVE_CARDS.delete(ctrl);
+    card.classList.add('out');
+    setTimeout(() => card.remove(), 220);
+  };
+  const pause = () => {
+    if (closed || !timer) return;
+    clearTimeout(timer); timer = null;
+    remaining = Math.max(800, remaining - (Date.now() - startedAt));
+    if (bar) {
+      const pct = Math.max(0, Math.min(100, (remaining / duration) * 100));
+      bar.style.transition = 'none';
+      bar.style.width = pct + '%';
+    }
+  };
+  const resume = () => {
+    if (closed || hovered || document.visibilityState !== 'visible') return;
+    clearTimeout(timer);
+    startedAt = Date.now();
+    timer = setTimeout(remove, remaining);
+    if (bar) {
+      requestAnimationFrame(() => {
+        if (closed || !timer) return;
+        bar.style.transition = `width ${remaining}ms linear`;
+        bar.style.width = '0%';
+      });
+    }
+  };
+  const ctrl = { pause, resume, remove };
+  NOTIF_LIVE_CARDS.add(ctrl);
+
+  card.addEventListener('mouseenter', () => { hovered = true; pause(); });
+  card.addEventListener('mouseleave', () => { hovered = false; resume(); });
+  card.querySelector('.np-close').onclick = (e) => { e.stopPropagation(); remove(); };
+  if (opts.onClick) {
+    card.tabIndex = 0;
+    card.onclick = (e) => { if (e.target.closest('.np-close')) return; remove(); opts.onClick(); };
+    card.onkeydown = (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); remove(); opts.onClick(); } };
+  }
+  requestAnimationFrame(() => {
+    card.classList.add('in');
+    resume();
+  });
+  return card;
+}
+
+function stopTitleFlash() {
+  if (NOTIF.titleTimer) { clearInterval(NOTIF.titleTimer); NOTIF.titleTimer = null; }
+  paintTitle();
+}
+function paintTitle() {
+  if (NOTIF.titleTimer && document.visibilityState !== 'visible') return;
+  const base = NOTIF.titleBase || 'KU Portal — Kozybayev University';
+  document.title = NOTIF.unread ? `(${NOTIF.unread}) ${base}` : base;
+}
+function flashTitle(label) {
+  if (document.visibilityState === 'visible') { paintTitle(); return; }
+  if (NOTIF.titleTimer) clearInterval(NOTIF.titleTimer);
+  const base = NOTIF.unread ? `(${NOTIF.unread}) ${NOTIF.titleBase}` : NOTIF.titleBase;
+  const alertTitle = `🔔 ${label} · KU Portal`;
+  let on = true;
+  document.title = alertTitle;
+  NOTIF.titleTimer = setInterval(() => {
+    if (document.visibilityState === 'visible') { stopTitleFlash(); return; }
+    on = !on;
+    document.title = on ? alertTitle : base;
+  }, 1400);
+}
+
 function deliver(n) {
   const p = getPrefs();
   if (notifTypePref[n.type] && !p[notifTypePref[n.type]]) return; // этот тип уведомлений выключен
   const { title, body } = notifText(n);
-  toast(body ? `${title}: ${body}` : title, false, notifTarget(n) || undefined);
-  if (p.notifSound) chime();
-  if (p.notifPush && 'Notification' in window && Notification.permission === 'granted' && document.visibilityState !== 'visible') {
-    try { const go = notifTarget(n); const x = new Notification(title, { body, tag: 'ku-' + (n.id || n.type) }); x.onclick = () => { window.focus(); x.close(); if (go) go(); }; } catch { }
+  const meta = notifMeta(n);
+  const go = notifTarget(n) || undefined;
+  showNotifCard({ title, body, icon: meta.icon, tone: meta.tone, action: meta.action, onClick: go });
+  if (p.notifSound) chime(n.type === 'conf' ? 'conf' : 'default', n.id);
+  if (document.visibilityState !== 'visible') {
+    flashTitle(title);
+    if (p.notifPush && 'Notification' in window && Notification.permission === 'granted') {
+      try {
+        const x = new Notification(title, {
+          body,
+          icon: 'icon-192.png',
+          badge: 'icon-192.png',
+          tag: 'ku-' + (n.id || n.type),
+          renotify: true,
+          silent: !!p.notifSound,
+        });
+        x.onclick = () => { window.focus(); x.close(); if (go) go(); };
+      } catch { }
+    }
   }
 }
-function paintBell() {
-  const b = document.getElementById('bell'); if (!b) return;
-  const old = b.querySelector('.bell-n'); if (old) old.remove();
-  if (NOTIF.unread) { const sp = document.createElement('span'); sp.className = 'bell-n'; sp.textContent = NOTIF.unread > 9 ? '9+' : NOTIF.unread; b.appendChild(sp); }
+
+function bellHTML() {
+  const n = NOTIF.unread;
+  return `<button class="bell ${n ? 'has-unread' : ''}" id="bell" data-bell type="button" title="${t('Уведомления')}" aria-label="${t('Уведомления')}">${svg('bell')}${n ? `<span class="bell-n">${n > 9 ? '9+' : n}</span>` : ''}</button>`;
 }
+function paintBell(pulse) {
+  document.querySelectorAll('[data-bell]').forEach((b) => {
+    b.classList.toggle('has-unread', NOTIF.unread > 0);
+    const old = b.querySelector('.bell-n'); if (old) old.remove();
+    if (NOTIF.unread) {
+      const sp = document.createElement('span');
+      sp.className = 'bell-n';
+      sp.textContent = NOTIF.unread > 9 ? '9+' : NOTIF.unread;
+      b.appendChild(sp);
+    }
+    if (pulse) {
+      b.classList.remove('ring');
+      void b.offsetWidth;
+      b.classList.add('ring');
+      setTimeout(() => b.classList.remove('ring'), 750);
+    }
+  });
+  paintTitle();
+}
+
+/* ---------- Предложение подключиться к активной конференции сверху на главной ---------- */
+function syncActiveConfs(list) {
+  CONF.active = Array.isArray(list) ? list.slice() : [];
+  const liveIds = new Set(CONF.active.map((c) => c.id));
+  for (const id of [...CONF.dismissed]) {
+    if (!liveIds.has(id)) CONF.dismissed.delete(id);
+  }
+  paintConfBanner();
+}
+function paintConfBanner() {
+  const slot = document.getElementById('confBanner');
+  if (!slot) return;
+  if (currentPage !== 'home' || !S.user || S.user.role === 'staff') { slot.innerHTML = ''; return; }
+  const visible = CONF.active.filter((c) => !CONF.dismissed.has(c.id));
+  if (!visible.length) { slot.innerHTML = ''; return; }
+  slot.innerHTML = visible.map((c) => {
+    const mm = CONF_MODE_META[c.mode] || CONF_MODE_META.video;
+    const countText = c.participantCount > 0 ? t('участников: {n}', { n: c.participantCount }) : t('Идёт сейчас');
+    return `<div class="conf-top-bar" role="region" aria-label="${esc(t('Активная конференция'))}">
+      <div class="ctb-ic">${svg(mm.icon)}<i class="ctb-dot"></i></div>
+      <div class="ctb-info">
+        <div class="ctb-kicker"><span class="ctb-live">${t('В эфире')}</span><span>${esc(t(mm.label))}</span><span>·</span><span>${esc(countText)}</span></div>
+        <b class="ctb-title">${esc(c.title)}</b>
+        <div class="ctb-sub">${esc(tv(c.subjectTitle || ''))}${c.teacherFio ? ' · ' + esc(c.teacherFio) : ''}</div>
+      </div>
+      <div class="ctb-actions">
+        <button type="button" class="btn pri ctb-join" data-conf-join="${esc(c.id)}">${svg('video')}<span>${t('Подключиться')}</span></button>
+        <button type="button" class="ctb-dismiss" data-conf-dismiss="${esc(c.id)}" title="${t('Скрыть')}" aria-label="${t('Скрыть')}">${svg('x')}</button>
+      </div>
+    </div>`;
+  }).join('');
+}
+
 async function pollInbox() {
   if (!S.user) return;
   try {
@@ -274,7 +564,7 @@ async function pollInbox() {
     NOTIF.items = d.items; NOTIF.unread = d.unread;
     NOTIF.seen = new Set(d.items.map((x) => x.id));
     fresh.reverse().forEach(deliver); // при первом опросе после входа — только счётчик, без всплывающих
-    paintBell();
+    paintBell(fresh.length > 0);
   } catch { }
 }
 /* Открытие экзамена: комнаты «Онлайн-экзамена», которые стали открытыми с прошлой проверки */
@@ -290,36 +580,170 @@ async function pollExams() {
     try { localStorage.setItem(key, JSON.stringify([...NOTIF.examOpen])); } catch { }
   } catch { }
 }
+
+/* Мгновенный SSE-поток уведомлений и конференций (/api/message/events):
+   работает на любой странице портала и даже когда пользователь перешёл на другую вкладку браузера. */
+function onNotifStreamEvent(ev, d) {
+  if (!S.user || !d) return;
+  if (ev === 'inbox' && d.item) {
+    if (!NOTIF.seen) NOTIF.seen = new Set(NOTIF.items.map((x) => x.id));
+    const isNew = !NOTIF.seen.has(d.item.id);
+    NOTIF.seen.add(d.item.id);
+    if (!NOTIF.items.some((x) => x.id === d.item.id)) {
+      NOTIF.items.unshift(d.item);
+      if (NOTIF.items.length > 50) NOTIF.items.length = 50;
+    }
+    if (typeof d.unread === 'number') NOTIF.unread = d.unread;
+    else if (isNew) NOTIF.unread += 1;
+    if (isNew && !d.item.read) deliver(d.item);
+    paintBell(isNew);
+    return;
+  }
+  if (ev === 'inbox_read') {
+    NOTIF.unread = 0;
+    NOTIF.items.forEach((x) => { x.read = true; });
+    paintBell(false);
+    return;
+  }
+  if (ev === 'conf_live' && d.room && d.room.id) {
+    CONF.dismissed.delete(d.room.id);
+    const idx = CONF.active.findIndex((c) => c.id === d.room.id);
+    if (idx >= 0) CONF.active[idx] = d.room;
+    else CONF.active.unshift(d.room);
+    paintConfBanner();
+    return;
+  }
+  if (ev === 'conf_update' && d.id) {
+    const c = CONF.active.find((x) => x.id === d.id);
+    if (c && typeof d.participantCount === 'number') {
+      c.participantCount = d.participantCount;
+      paintConfBanner();
+    }
+    return;
+  }
+  if (ev === 'conf_ended' && d.confId) {
+    CONF.active = CONF.active.filter((c) => c.id !== d.confId);
+    CONF.dismissed.delete(d.confId);
+    paintConfBanner();
+    return;
+  }
+  if (ev === 'dm_msg' || ev === 'dm_read') {
+    pollChatUnread();
+  }
+}
+function connectNotifStream() {
+  if (!S.token || !S.user || S.user.mustChangePassword || S.user.mustSetup2fa || typeof fetch !== 'function' || typeof AbortController !== 'function') return;
+  if (NOTIF.sseAbort) { try { NOTIF.sseAbort.abort(); } catch { } NOTIF.sseAbort = null; }
+  if (NOTIF.sseRetry) { clearTimeout(NOTIF.sseRetry); NOTIF.sseRetry = null; }
+  const ctrl = new AbortController();
+  NOTIF.sseAbort = ctrl;
+  fetch(API_BASE + '/api/message/events', {
+    method: 'GET',
+    headers: { Authorization: 'Bearer ' + S.token, Accept: 'text/event-stream' },
+    cache: 'no-store',
+    signal: ctrl.signal,
+  }).then(async (res) => {
+    if (res.status === 401 || res.status === 403) return;
+    if (!res.ok || !res.body || typeof res.body.getReader !== 'function') throw new Error('SSE ' + res.status);
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    let buf = '';
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let idx;
+      while ((idx = buf.indexOf('\n\n')) !== -1) {
+        const chunk = buf.slice(0, idx);
+        buf = buf.slice(idx + 2);
+        let ev = 'message';
+        const lines = [];
+        for (const line of chunk.split(/\r?\n/)) {
+          if (!line || line.startsWith(':')) continue;
+          if (line.startsWith('event:')) ev = line.slice(6).trim();
+          else if (line.startsWith('data:')) lines.push(line.slice(5).trim());
+        }
+        if (!lines.length) continue;
+        try { onNotifStreamEvent(ev, JSON.parse(lines.join('\n'))); } catch { }
+      }
+    }
+    if (S.token && S.user && !ctrl.signal.aborted) NOTIF.sseRetry = setTimeout(connectNotifStream, 3500);
+  }).catch(() => {
+    if (S.token && S.user && !ctrl.signal.aborted) NOTIF.sseRetry = setTimeout(connectNotifStream, 5000);
+  });
+}
+
 function startNotif() {
-  if (NOTIF.timer || !S.user) return;
+  if (!S.user || S.user.mustSetup2fa) return;
+  if (NOTIF.timer) {
+    if (!NOTIF.sseAbort && !S.user.mustChangePassword) connectNotifStream();
+    return;
+  }
   pollInbox(); pollExams(); pollChatUnread();
-  NOTIF.timer = setInterval(() => { pollInbox(); pollExams(); pollChatUnread(); }, 30000);
+  connectNotifStream();
+  NOTIF.timer = setInterval(() => { pollInbox(); pollExams(); pollChatUnread(); }, 15000);
 }
 function stopNotif() {
   if (NOTIF.timer) clearInterval(NOTIF.timer);
-  Object.assign(NOTIF, { unread: 0, items: [], seen: null, timer: null, examOpen: null });
+  if (NOTIF.sseRetry) clearTimeout(NOTIF.sseRetry);
+  if (NOTIF.sseAbort) { try { NOTIF.sseAbort.abort(); } catch { } }
+  if (NOTIF.titleTimer) clearInterval(NOTIF.titleTimer);
+  Object.assign(NOTIF, { unread: 0, items: [], seen: null, timer: null, examOpen: null, sseAbort: null, sseRetry: null, titleTimer: null });
+  CONF.active = [];
+  CONF.dismissed.clear();
   CHAT.unread = 0;
+  CHAT.activeConfs = [];
+  paintTitle();
 }
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && S.user) pollInbox(); });
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') {
+    stopTitleFlash();
+    NOTIF_LIVE_CARDS.forEach((c) => c.resume());
+    if (S.user) { pollInbox(); pollChatUnread(); }
+  } else {
+    NOTIF_LIVE_CARDS.forEach((c) => c.pause());
+  }
+});
 function openInbox() {
   const list = NOTIF.items;
-  // уведомление с переходом — кнопка: открывает чат, предмет или раздел (notifTarget)
-  modal(t('Уведомления'), list.length
-    ? `<div class="inbox">${list.map((n, i) => { const x = notifText(n), go = !!notifTarget(n), tag = go ? 'button' : 'div';
-      return `<${tag} class="inbox-it ${n.read ? '' : 'new'} ${go ? 'go' : ''}" ${go ? `type="button" data-n="${i}"` : ''}><b>${esc(x.title)}</b>${x.body ? `<span>${esc(x.body)}</span>` : ''}<small>${esc(fmtWhen(n.at))}</small></${tag}>`; }).join('')}</div>`
-    : `<div class="next-empty">${t('Новых уведомлений нет')}</div>`, (box, close) => {
+  const needPermBanner = 'Notification' in window && Notification.permission === 'default';
+  const permBanner = needPermBanner
+    ? `<div class="inbox-perm" id="inboxPerm">
+        <div><b>${t('Уведомления на других вкладках')}</b><span>${t('Разрешите уведомления браузера, чтобы не пропустить сообщения и конференции')}</span></div>
+        <button class="btn sm pri" type="button" id="inboxPermBtn">${t('Включить')}</button>
+      </div>` : '';
+  // уведомление с переходом — кнопка: открывает чат, конференцию, предмет или раздел (notifTarget)
+  modal(t('Уведомления'), permBanner + (list.length
+    ? `<div class="inbox">${list.map((n, i) => {
+      const x = notifText(n), m = notifMeta(n), go = !!notifTarget(n), tag = go ? 'button' : 'div';
+      return `<${tag} class="inbox-it ${n.read ? '' : 'new'} ${go ? 'go' : ''} tone-${m.tone}" ${go ? `type="button" data-n="${i}"` : ''}>
+        <span class="inbox-ic">${svg(m.icon)}</span>
+        <span class="inbox-c"><b>${esc(x.title)}</b>${x.body ? `<span>${esc(x.body)}</span>` : ''}<small>${esc(fmtWhen(n.at))}</small></span>
+      </${tag}>`;
+    }).join('')}</div>`
+    : `<div class="next-empty">${t('Новых уведомлений нет')}</div>`), (box, close) => {
+    const pb = box.querySelector('#inboxPermBtn');
+    if (pb) pb.onclick = async () => {
+      if (await askNotifPermission()) {
+        setPref('notifPush', true);
+        const wrap = box.querySelector('#inboxPerm'); if (wrap) wrap.remove();
+        toast(t('Уведомления браузера включены'));
+      }
+    };
     box.querySelectorAll('[data-n]').forEach((b) => (b.onclick = () => { const go = notifTarget(list[+b.dataset.n]); close(); if (go) go(); }));
   });
   if (NOTIF.unread) {
-    api('/inbox/read', { method: 'POST', body: {} }).then(() => { NOTIF.unread = 0; NOTIF.items.forEach((x) => { x.read = true; }); paintBell(); }).catch(() => { });
+    api('/inbox/read', { method: 'POST', body: {} }).then(() => { NOTIF.unread = 0; NOTIF.items.forEach((x) => { x.read = true; }); paintBell(false); }).catch(() => { });
   }
 }
-/* Проверка: тост + звук (если включён) + уведомление браузера (если включено и разрешено) — сразу, без ожидания */
+/* Проверка: крупная карточка уведомления + новый звук (если включён) + уведомление браузера (если включено и разрешено) */
 function testNotif() {
   const p = getPrefs(), body = t('Так будут выглядеть уведомления KU Portal');
-  toast(t('Уведомление') + ': ' + body);
-  if (p.notifSound) chime();
-  if (p.notifPush && 'Notification' in window && Notification.permission === 'granted') { try { new Notification(t('Уведомление'), { body, tag: 'ku-test' }); } catch { } }
+  showNotifCard({ title: t('Уведомление'), body, icon: 'bell', tone: 'accent' });
+  if (p.notifSound) chime('default');
+  if (p.notifPush && 'Notification' in window && Notification.permission === 'granted') {
+    try { new Notification(t('Уведомление'), { body, icon: 'icon-192.png', tag: 'ku-test', silent: !!p.notifSound }); } catch { }
+  }
 }
 async function askNotifPermission() {
   if (!('Notification' in window)) { toast(t('Браузер не поддерживает уведомления'), true); return false; }
@@ -353,7 +777,7 @@ function headHTML() {
       <div class="nm">${esc(u.firstName)}</div>
     </div>
     <div class="nicons">
-      <button class="bell" id="bell" title="${t('Уведомления')}">${svg('bell')}${NOTIF.unread ? `<span class="bell-n">${NOTIF.unread > 9 ? '9+' : NOTIF.unread}</span>` : ''}</button>
+      ${bellHTML()}
       <button class="avatar" id="goProfile" title="${t('Кабинет')}">${esc(u.firstName.charAt(0).toUpperCase())}</button>
     </div>
   </div>
@@ -363,7 +787,7 @@ function headHTML() {
   </a>`;
 }
 function miniHead(title) {
-  return `<a class="back" href="#/">${svg('back')} ${t('Назад')}</a><h1 class="ptitle">${esc(t(title))}</h1>`;
+  return `<div class="mini-top"><a class="back" href="#/">${svg('back')} ${t('Назад')}</a>${S.user ? bellHTML() : ''}</div><h1 class="ptitle">${esc(t(title))}</h1>`;
 }
 
 /* ============================ Главная (студент) ============================ */
@@ -383,8 +807,11 @@ async function viewHome() {
   stopPoll();
   if (S.user.role === 'teacher') return viewHomeT();
   if (S.user.role === 'staff') return viewHomeS();
-  app.innerHTML = `${headHTML()}<div id="pagebody" class="dash"><div class="load">${t('Загрузка…')}</div></div>${navHTML('home')}`;
+  currentPage = 'home';
+  app.innerHTML = `<div id="confBanner" class="conf-top-slot"></div>${headHTML()}<div id="pagebody" class="dash"><div class="load">${t('Загрузка…')}</div></div>${navHTML('home')}`;
   bindHead();
+  paintConfBanner();
+  paintChatBadge();
   try {
     const d = await api('/student/dashboard');
     const ring = d.score == null
@@ -439,16 +866,17 @@ function ringSVG(score) {
   </svg>`;
 }
 function bindHead() {
-  const b = document.getElementById('bell');
-  if (b) b.onclick = openInbox;
   const p = document.getElementById('goProfile');
   if (p) p.onclick = () => { location.hash = '#/profile'; };
 }
 
 /* ============================ Главная (преподаватель) ============================ */
 async function viewHomeT() {
-  app.innerHTML = `${headHTML()}<div id="pagebody" class="dash"><div class="load">${t('Загрузка…')}</div></div>${navHTML('home')}`;
+  currentPage = 'home';
+  app.innerHTML = `<div id="confBanner" class="conf-top-slot"></div>${headHTML()}<div id="pagebody" class="dash"><div class="load">${t('Загрузка…')}</div></div>${navHTML('home')}`;
   bindHead();
+  paintConfBanner();
+  paintChatBadge();
   try {
     const d = await api('/teacher/subjects');
     const srvs = [
@@ -648,6 +1076,7 @@ let askedNewPassword = false;
 let requiredMfaScreenOpen = false;
 function route() {
   stopPoll();
+  currentPage = '';
   applyTheme(); // цвета пользователя; до входа и после выхода — KU
   const resetMatch = /^#\/reset\/([0-9a-f]{48})$/.exec(location.hash); // ссылка из письма восстановления (public/auth.js)
   if (resetMatch && !S.user) { stopNotif(); return viewReset(resetMatch[1]); }
@@ -704,8 +1133,24 @@ function serviceReturnUrl() {
   const fallback = ['chats', 'chat', 'exam'].includes(route) ? '#/' : (location.hash || '#/');
   return location.origin + location.pathname + location.search + fallback;
 }
-// Обычный щелчок сразу выполняет SSO; Ctrl/Meta-click продолжает работать как новая вкладка.
+// Общие обработчики: колокольчик на любой странице, баннер активной конференции на главной, SSO-переходы в сервисы.
 document.addEventListener('click', (event) => {
+  const bell = event.target.closest('[data-bell]');
+  if (bell && S.user && !S.user.mustSetup2fa) { event.preventDefault(); openInbox(); return; }
+  const join = event.target.closest('[data-conf-join]');
+  if (join && S.user && !S.user.mustChangePassword && !S.user.mustSetup2fa) {
+    event.preventDefault();
+    const id = join.dataset.confJoin;
+    if (id) openMessage(false, '/conf/' + encodeURIComponent(id));
+    return;
+  }
+  const dismiss = event.target.closest('[data-conf-dismiss]');
+  if (dismiss) {
+    event.preventDefault();
+    const id = dismiss.dataset.confDismiss;
+    if (id) { CONF.dismissed.add(id); paintConfBanner(); }
+    return;
+  }
   const link = event.target.closest('a[data-nav="message"], a[data-nav="exam"]');
   if (!link || event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
   if (!S.user || S.user.mustChangePassword) return;

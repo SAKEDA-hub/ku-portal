@@ -190,7 +190,7 @@ function createMessages(ctx) {
   const pubTask = (t) => ({ id: t.id, title: t.title, text: t.text, due: t.due, file: t.file || null, at: t.at, edited: t.edited || null });
 
   /* ------------------------------ Ответы ------------------------------ */
-  const conferences = createConferences({ ok, bad, access, spacesOf, notifySubject, subjName, teacherFio, getDB });
+  const conferences = createConferences({ ok, bad, access, spacesOf, notifySubject, subjName, teacherFio, getDB, notifyUsers, markDirty });
 
   function listView(db, u) {
     const today = ymd(new Date());
@@ -225,7 +225,7 @@ function createMessages(ctx) {
     const ids = new Set(spaces.map((s) => s.id));
     const deadlines = u.role === 'teacher' ? [] : db.chat.tasks.filter((t) => ids.has(t.ch) && t.due >= today).sort((a, b) => a.due.localeCompare(b.due)).slice(0, 5)
       .map((t) => ({ id: t.id, ch: t.ch, title: t.title, due: t.due, subject: (spaces.find((s) => s.id === t.ch) || {}).title }));
-    return { unread, deadlines };
+    return { unread, deadlines, activeConfs: conferences.activeForUser(u) };
   }
 
   /* ------------------------------ Публикации ------------------------------ */

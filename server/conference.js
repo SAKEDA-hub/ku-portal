@@ -44,7 +44,33 @@ const ICE_SERVERS = (() => {
 const clip = (s, n) => String(s == null ? '' : s).trim().slice(0, n);
 
 function createConferences(ctx) {
-  const { ok, bad, access, spacesOf, notifySubject, subjName, teacherFio, getDB } = ctx;
+  const { ok, bad, access, spacesOf, notifySubject, subjName, teacherFio, getDB, notifyUsers, markDirty } = ctx;
+
+  function audienceIds(r) {
+    const ids = new Set();
+    if (r.teacherId) ids.add(r.teacherId);
+    const groups = new Set(r.groups || []);
+    const db = getDB();
+    for (const u of (db && db.users) || []) {
+      if (u.role === 'student' && groups.has(u.group)) ids.add(u.id);
+    }
+    return [...ids];
+  }
+
+  function bannerSummary(r) {
+    return {
+      id: r.id,
+      ch: r.ch,
+      subjectId: r.subjectId,
+      subjectTitle: r.subjectTitle,
+      teacherId: r.teacherId,
+      teacherFio: r.teacherFio,
+      title: r.title,
+      mode: r.mode,
+      createdAt: r.createdAt,
+      participantCount: r.peers.size
+    };
+  }
 
   // Активные конференции в памяти: id -> room object
   const live = new Map();
@@ -146,6 +172,7 @@ function createConferences(ctx) {
       }
     }
     broadcast(r.id, 'peer_left', { confId: r.id, userId, reason, participantCount: r.peers.size });
+    if (notifyUsers) notifyUsers(audienceIds(r), 'conf_update', { id: r.id, participantCount: r.peers.size });
     return true;
   }
 
@@ -169,6 +196,7 @@ function createConferences(ctx) {
       peakParticipants: r.peakParticipants || 0
     };
     broadcast(r.id, 'conf_ended', { confId: r.id, endedAt: r.endedAt, reason });
+    if (notifyUsers) notifyUsers(audienceIds(r), 'conf_ended', { confId: r.id, endedAt: r.endedAt, reason });
     for (const c of [...streams]) {
       if (c.confId === r.id) {
         try { c.res.end(); } catch {}
@@ -273,7 +301,9 @@ function createConferences(ctx) {
           from: u.fio,
           confId: id
         });
+        if (markDirty) markDirty();
       } catch {}
+      if (notifyUsers) notifyUsers(audienceIds(room), 'conf_live', { room: bannerSummary(room) });
       return ok(res, { room: roomFull(room, u) });
     }
 
@@ -312,6 +342,7 @@ function createConferences(ctx) {
         peer: peerPublic(peer),
         participantCount: r.peers.size
       }, c => c.userId !== u.id);
+      if (notifyUsers) notifyUsers(audienceIds(r), 'conf_update', { id: r.id, participantCount: r.peers.size });
 
       return ok(res, { room: roomFull(r, u), self: peerPublic(peer) });
     }
@@ -590,6 +621,14 @@ function createConferences(ctx) {
       if (r.teacherId === u.id || allowedCh.has(r.ch)) n++;
     }
     return n;
+  };
+  handle.activeForUser = (u) => {
+    if (!u || u.role === 'staff') return [];
+    const allowedCh = new Set(spacesOf(u).map(s => s.id));
+    return [...live.values()]
+      .filter(r => r.status === 'live' && (r.teacherId === u.id || allowedCh.has(r.ch)))
+      .sort((a, b) => b.createdAt - a.createdAt)
+      .map(bannerSummary);
   };
   handle.activeForSpace = (ch) => {
     for (const r of live.values()) {

@@ -6,12 +6,20 @@
  * и адресом возврата. Здесь же — значок непрочитанного у пункта меню.
  * Подключается перед app.js; хелперы app.js используются только во время вызова.
  */
-const CHAT = { unread: 0 };
+const CHAT = { unread: 0, activeConfs: [] };
 const messagePath = () => (window.KU_API_BASE || '') + '/ku-message/'; // как API_BASE в app.js (он подключается позже)
 
 async function pollChatUnread() {
   if (!S.user) return;
-  try { CHAT.unread = (await api('/message/overview')).unread || 0; paintChatBadge(); } catch { }
+  try {
+    const d = await api('/message/overview');
+    CHAT.unread = d.unread || 0;
+    paintChatBadge();
+    if (Array.isArray(d.activeConfs)) {
+      CHAT.activeConfs = d.activeConfs;
+      if (typeof syncActiveConfs === 'function') syncActiveConfs(d.activeConfs);
+    }
+  } catch { }
 }
 function paintChatBadge() {
   document.querySelectorAll('[data-nav="message"]').forEach((a) => {

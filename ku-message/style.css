@@ -888,3 +888,79 @@ textarea.inp { resize: vertical; line-height: 1.5; }
   .cf-grid.filmstrip .cf-tile { flex: 0 0 126px; width: 126px; }
   .cf-hand-banner { padding: 5px 9px; }
 }
+
+/* ---------- Заметные всплывающие уведомления сверху экрана (KU Message) ---------- */
+.notif-stack {
+  position: fixed;
+  top: max(14px, env(safe-area-inset-top, 14px));
+  right: 18px;
+  width: min(390px, calc(100vw - 28px));
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  z-index: 260;
+  pointer-events: none;
+}
+@media (max-width: 640px) {
+  .notif-stack { left: 50%; right: auto; transform: translateX(-50%); }
+}
+.notif-pop {
+  --np-color: var(--accent);
+  --np-soft: var(--accent-soft);
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 13px 13px 15px 15px;
+  border-radius: 14px;
+  background: var(--panel);
+  color: var(--text);
+  border: 1.5px solid var(--np-color);
+  border-left: 5px solid var(--np-color);
+  box-shadow: var(--pop);
+  overflow: hidden;
+  pointer-events: auto;
+  opacity: 0;
+  transform: translateY(-14px) scale(.96);
+  transition: opacity .22s ease, transform .26s cubic-bezier(.2, .85, .25, 1);
+}
+.notif-pop.in { opacity: 1; transform: none; }
+.notif-pop.out { opacity: 0; transform: translateY(-10px) scale(.96); }
+.notif-pop.clickable { cursor: pointer; }
+.notif-pop.clickable:hover { transform: translateY(-2px); }
+.notif-pop.tone-live { --np-color: var(--danger); --np-soft: color-mix(in srgb, var(--danger) 14%, transparent); }
+.notif-pop.tone-ok { --np-color: var(--ok); --np-soft: color-mix(in srgb, var(--ok) 14%, transparent); }
+.notif-pop.tone-warn { --np-color: var(--warn); --np-soft: color-mix(in srgb, var(--warn) 15%, transparent); }
+.np-ic {
+  position: relative; width: 38px; height: 38px; border-radius: 11px;
+  background: var(--np-soft); color: var(--np-color);
+  display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
+}
+.np-ic svg { width: 20px; height: 20px; }
+.np-live {
+  position: absolute; top: -3px; right: -3px; width: 10px; height: 10px;
+  border-radius: 50%; background: var(--danger); border: 2px solid var(--panel);
+}
+.np-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.np-top { display: flex; align-items: flex-start; gap: 8px; }
+.np-top b { flex: 1; font-size: 14px; font-weight: 700; line-height: 1.25; }
+.np-close {
+  width: 24px; height: 24px; margin: -3px -3px 0 0; border: 0; border-radius: 7px;
+  background: transparent; color: var(--muted);
+  display: inline-flex; align-items: center; justify-content: center; cursor: pointer; flex-shrink: 0;
+}
+.np-close:hover { background: var(--hover); color: var(--text); }
+.np-close svg { width: 14px; height: 14px; }
+.np-msg {
+  font-size: 13px; color: var(--text-2); line-height: 1.38;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+}
+.np-foot { margin-top: 4px; display: flex; align-items: center; }
+.np-act {
+  display: inline-flex; align-items: center; gap: 4px; padding: 3px 9px; border-radius: 999px;
+  background: var(--np-soft); color: var(--np-color); font-size: 12px; font-weight: 700;
+}
+.notif-pop.tone-live .np-act { background: var(--danger); color: #fff; }
+.np-act svg { width: 13px; height: 13px; }
+.np-bar { position: absolute; left: 0; right: 0; bottom: 0; height: 3px; background: var(--line); }
+.np-bar i { display: block; height: 100%; width: 100%; background: var(--np-color); }

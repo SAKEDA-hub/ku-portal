@@ -10,7 +10,7 @@ const { deviceLabel } = require('./http');
 
 function createAccount(ctx) {
   const { getDB, saveDB, ok, bad, sec, audit, passError, reqToken, dropSession, dropUserSessions, pubUser, settingsOf,
-    SETTING_DEFAULTS, SETTING_TEXT_MAX, PASS_SHORT, subjName, teacherFio, WEEKDAYS, requiresAdminMfa = () => false } = ctx;
+    SETTING_DEFAULTS, SETTING_TEXT_MAX, PASS_SHORT, subjName, teacherFio, WEEKDAYS, requiresAdminMfa = () => false, notifyUsers } = ctx;
   return async function handle(p, req, res, u, body) {
     const db = getDB();
     /* ---------- Настройки: конфиденциальность и оповещения ---------- */
@@ -35,6 +35,7 @@ function createAccount(ctx) {
     if (p === '/api/inbox/read' && req.method === 'POST') {
       (u.inbox || []).forEach((x) => { x.read = true; });
       saveDB();
+      if (notifyUsers) notifyUsers([u.id], 'inbox_read', { unread: 0 });
       return ok(res);
     }
 

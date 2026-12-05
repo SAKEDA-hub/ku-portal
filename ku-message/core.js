@@ -145,7 +145,7 @@ const PREF_DEFAULTS = {
   enterSend: true,
   previews: true,
   sound: true,
-  push: false
+  push: true
 };
 const prefsKey = () => 'kum_prefs:' + (M.user ? M.user.id : 'guest');
 function getPrefs() { try { return Object.assign({}, PREF_DEFAULTS, JSON.parse(localStorage.getItem(prefsKey()) || '{}')); } catch { return Object.assign({}, PREF_DEFAULTS); } }
@@ -243,25 +243,199 @@ function bindFiles(root) {
 }
 
 /* ------------------------------ Уведомления ------------------------------
-   Источник — /api/inbox портала: личные сообщения, новые лекции и практики, задания. Тост, звук, уведомление браузера. */
+   Источник — /api/inbox портала и SSE /api/message/events: личные сообщения, лекции, практики, задания, конференции.
+   Крупная карточка сверху, запоминающийся звук (в т.ч. в фоновой вкладке) и системное уведомление браузера. */
 const NOTIF = { seen: null, timer: null };
+const NOTIF_LIVE_CARDS = new Set();
 function notifText(n) {
   if (n.type === 'msg') return [t('Новое сообщение'), [n.from, n.text].filter(Boolean).join(': ')];
   if (n.type === 'material') return [t('Новый материал'), `${tv(n.subject)} — ${n.title}`];
   if (n.type === 'club') return [t(n.accepted ? 'Заявка принята' : 'Заявка отклонена'), n.accepted ? t('Вы в клубе «{c}» — канал и чат открыты', { c: tv(n.club) }) : tv(n.club)];
   if (n.type === 'task') return [n.moved ? t('Срок задания изменён') : t('Новое задание'), `${tv(n.subject)} — ${n.title}${n.due ? ' · ' + t('до {d}', { d: fmtDay(n.due) }) : ''}`];
-  if (n.type === 'conf') return [t('Конференция началась'), `${tv(n.subj || '')} — ${n.title || ''}`];
+  if (n.type === 'conf') {
+    const subj = n.subj ? tv(n.subj) : '';
+    const title = n.title || '';
+    const body = subj && title && !title.toLowerCase().includes(subj.toLowerCase()) ? `${subj} — ${title}` : (title || subj);
+    return [t('Конференция началась'), body];
+  }
   return null;
 }
+function notifTarget(n) {
+  if (n.type === 'conf') return n.confId ? () => { location.hash = '#/conf/' + encodeURIComponent(n.confId); } : null;
+  if (n.type === 'msg' && n.ch) return () => { location.hash = '#/d/' + encodeURIComponent(n.ch); };
+  if ((n.type === 'material' || n.type === 'task') && n.ch) return () => { location.hash = '#/s/' + encodeURIComponent(n.ch); };
+  if (n.type === 'club' && n.accepted && n.clubId) return () => { location.hash = '#/c/' + encodeURIComponent(n.clubId); };
+  return null;
+}
+function notifMeta(n) {
+  if (n.type === 'conf') return { icon: n.kind === 'audio_lecture' ? 'headphones' : n.kind === 'practice' ? 'users' : 'video', tone: 'live', action: t('Подключиться') };
+  if (n.type === 'msg') return { icon: 'chat', tone: 'accent', action: t('Открыть') };
+  if (n.type === 'material') return { icon: 'book', tone: 'accent', action: t('Открыть') };
+  if (n.type === 'task') return { icon: 'clock', tone: 'warn', action: t('Открыть') };
+  if (n.type === 'club') return { icon: 'flag', tone: n.accepted ? 'ok' : 'accent', action: t('Открыть') };
+  return { icon: 'bell', tone: 'accent', action: t('Открыть') };
+}
 let audioCtx = null;
-function chime() {
+function ensureAudioCtx() {
+  const Ctx = window.AudioContext || window.webkitAudioContext;
+  if (!Ctx) return null;
+  if (!audioCtx) audioCtx = new Ctx();
+  if (audioCtx.state === 'suspended') { try { audioCtx.resume().catch(() => { }); } catch { } }
+  return audioCtx;
+}
+function unlockAudio() {
+  const ctx = ensureAudioCtx();
+  if (!ctx) return;
+  if (ctx.state === 'running') {
+    window.removeEventListener('pointerdown', unlockAudio);
+    window.removeEventListener('keydown', unlockAudio);
+    window.removeEventListener('touchstart', unlockAudio);
+  }
+}
+window.addEventListener('pointerdown', unlockAudio, { passive: true });
+window.addEventListener('keydown', unlockAudio, { passive: true });
+window.addEventListener('touchstart', unlockAudio, { passive: true });
+
+function claimChimeSlot(dedupId) {
+  if (!dedupId) return true;
   try {
-    audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
-    const o = audioCtx.createOscillator(), g = audioCtx.createGain(), t0 = audioCtx.currentTime;
-    o.frequency.value = 880; o.connect(g); g.connect(audioCtx.destination);
-    g.gain.setValueAtTime(0.0001, t0); g.gain.exponentialRampToValueAtTime(0.12, t0 + 0.02); g.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.25);
-    o.start(t0); o.stop(t0 + 0.26);
+    const key = 'ku_last_chime';
+    const prev = JSON.parse(localStorage.getItem(key) || 'null');
+    const now = Date.now();
+    if (prev && prev.id === dedupId && now - prev.at < 2500) return false;
+    localStorage.setItem(key, JSON.stringify({ id: dedupId, at: now }));
   } catch { }
+  return true;
+}
+function playBellNotes(ctx, notes, peakGain) {
+  const filter = ctx.createBiquadFilter();
+  filter.type = 'lowpass';
+  filter.frequency.value = 3400;
+  filter.Q.value = 0.7;
+  const master = ctx.createGain();
+  master.gain.value = peakGain;
+  filter.connect(master);
+  master.connect(ctx.destination);
+  const now = ctx.currentTime + 0.015;
+  notes.forEach(([freq, offset, dur, vol]) => {
+    const t0 = now + offset;
+    const o1 = ctx.createOscillator(), g1 = ctx.createGain();
+    o1.type = 'triangle';
+    o1.frequency.setValueAtTime(freq, t0);
+    g1.gain.setValueAtTime(0.0001, t0);
+    g1.gain.linearRampToValueAtTime(vol, t0 + 0.012);
+    g1.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+    o1.connect(g1); g1.connect(filter);
+    o1.start(t0); o1.stop(t0 + dur + 0.02);
+
+    const o2 = ctx.createOscillator(), g2 = ctx.createGain();
+    o2.type = 'sine';
+    o2.frequency.setValueAtTime(freq * 2, t0);
+    g2.gain.setValueAtTime(0.0001, t0);
+    g2.gain.linearRampToValueAtTime(vol * 0.24, t0 + 0.01);
+    g2.gain.exponentialRampToValueAtTime(0.0001, t0 + dur * 0.68);
+    o2.connect(g2); g2.connect(filter);
+    o2.start(t0); o2.stop(t0 + dur * 0.72 + 0.02);
+  });
+}
+function chime(kind, dedupId) {
+  try {
+    if (!claimChimeSlot(dedupId)) return;
+    const ctx = ensureAudioCtx();
+    if (!ctx) return;
+    const isConf = kind === 'conf';
+    const notes = isConf
+      ? [[523.25, 0, 0.28, 0.72], [659.25, 0.1, 0.3, 0.8], [783.99, 0.2, 0.34, 0.88], [1046.5, 0.31, 0.62, 0.96]]
+      : [[659.25, 0, 0.24, 0.78], [830.61, 0.11, 0.28, 0.86], [987.77, 0.22, 0.48, 0.95]];
+    const peak = isConf ? 0.28 : 0.26;
+    const run = () => playBellNotes(ctx, notes, peak);
+    if (ctx.state === 'suspended') ctx.resume().then(run).catch(() => { });
+    else run();
+  } catch { }
+}
+function showNotifCard(opts) {
+  let stack = document.getElementById('notif-stack');
+  if (!stack) {
+    stack = document.createElement('div');
+    stack.id = 'notif-stack';
+    stack.className = 'notif-stack';
+    stack.setAttribute('aria-live', 'polite');
+    document.body.appendChild(stack);
+  }
+  while (stack.children.length >= 4) stack.firstElementChild.remove();
+  const duration = opts.duration || (opts.tone === 'live' ? 14000 : 9000);
+  const card = document.createElement('div');
+  card.className = `notif-pop tone-${opts.tone || 'accent'}${opts.onClick ? ' clickable' : ''}`;
+  card.setAttribute('role', opts.tone === 'live' ? 'alert' : 'status');
+  card.innerHTML = `
+    <div class="np-ic">${svg(opts.icon || 'bell')}${opts.tone === 'live' ? '<i class="np-live"></i>' : ''}</div>
+    <div class="np-body">
+      <div class="np-top"><b>${esc(opts.title)}</b><button class="np-close" type="button" aria-label="${t('Закрыть')}">${svg('x')}</button></div>
+      ${opts.body ? `<div class="np-msg">${esc(opts.body)}</div>` : ''}
+      ${opts.onClick ? `<div class="np-foot"><span class="np-act">${esc(opts.action || t('Открыть'))}${svg('chev')}</span></div>` : ''}
+    </div>
+    <div class="np-bar"><i></i></div>`;
+  stack.appendChild(card);
+
+  let remaining = duration, startedAt = 0, timer = null, hovered = false, closed = false;
+  const bar = card.querySelector('.np-bar i');
+  const remove = () => {
+    if (closed) return;
+    closed = true; clearTimeout(timer); NOTIF_LIVE_CARDS.delete(ctrl);
+    card.classList.add('out'); setTimeout(() => card.remove(), 220);
+  };
+  const pause = () => {
+    if (closed || !timer) return;
+    clearTimeout(timer); timer = null;
+    remaining = Math.max(800, remaining - (Date.now() - startedAt));
+    if (bar) { bar.style.transition = 'none'; bar.style.width = Math.max(0, Math.min(100, (remaining / duration) * 100)) + '%'; }
+  };
+  const resume = () => {
+    if (closed || hovered || document.visibilityState !== 'visible') return;
+    clearTimeout(timer); startedAt = Date.now(); timer = setTimeout(remove, remaining);
+    if (bar) requestAnimationFrame(() => { if (!closed && timer) { bar.style.transition = `width ${remaining}ms linear`; bar.style.width = '0%'; } });
+  };
+  const ctrl = { pause, resume, remove };
+  NOTIF_LIVE_CARDS.add(ctrl);
+  card.addEventListener('mouseenter', () => { hovered = true; pause(); });
+  card.addEventListener('mouseleave', () => { hovered = false; resume(); });
+  card.querySelector('.np-close').onclick = (e) => { e.stopPropagation(); remove(); };
+  if (opts.onClick) {
+    card.tabIndex = 0;
+    card.onclick = (e) => { if (e.target.closest('.np-close')) return; remove(); opts.onClick(); };
+    card.onkeydown = (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); remove(); opts.onClick(); } };
+  }
+  requestAnimationFrame(() => { card.classList.add('in'); resume(); });
+  return card;
+}
+document.addEventListener('visibilitychange', () => {
+  NOTIF_LIVE_CARDS.forEach((c) => (document.visibilityState === 'visible' ? c.resume() : c.pause()));
+});
+function deliverNotif(n) {
+  const pair = notifText(n);
+  if (!pair) return;
+  const [title, body] = pair;
+  // Если пользователь прямо сейчас в этом же DM-чате или этой же конференции и вкладка активна — не шумим лишний раз
+  if (n.type === 'msg' && M.ch === n.ch && document.visibilityState === 'visible') return;
+  if (n.type === 'conf' && n.confId && M.ch === 'conf:' + n.confId && document.visibilityState === 'visible') return;
+  const p = getPrefs();
+  const meta = notifMeta(n);
+  const go = notifTarget(n) || undefined;
+  showNotifCard({ title, body, icon: meta.icon, tone: meta.tone, action: meta.action, onClick: go });
+  if (p.sound) chime(n.type === 'conf' ? 'conf' : 'default', n.id);
+  if (p.push && 'Notification' in window && Notification.permission === 'granted' && document.visibilityState !== 'visible') {
+    try {
+      const x = new Notification(title, { body, icon: '../icon-192.png', tag: 'ku-' + (n.id || n.type), renotify: true, silent: !!p.sound });
+      x.onclick = () => { window.focus(); x.close(); if (go) go(); };
+    } catch { }
+  }
+}
+function handleInboxPush(item) {
+  if (!M.user || !item || !item.id) return;
+  if (!NOTIF.seen) NOTIF.seen = new Set();
+  if (NOTIF.seen.has(item.id)) return;
+  NOTIF.seen.add(item.id);
+  if (!item.read) deliverNotif(item);
 }
 async function pollInbox() {
   if (!M.user) return;
@@ -269,14 +443,7 @@ async function pollInbox() {
     const d = await api('/inbox');
     const fresh = NOTIF.seen ? d.items.filter((x) => !x.read && !NOTIF.seen.has(x.id)) : [];
     NOTIF.seen = new Set(d.items.map((x) => x.id));
-    const p = getPrefs();
-    fresh.reverse().map(notifText).filter(Boolean).forEach(([title, body]) => {
-      toast(`${title}: ${body}`);
-      if (p.sound) chime();
-      if (p.push && 'Notification' in window && Notification.permission === 'granted' && document.visibilityState !== 'visible') {
-        try { new Notification(title, { body, icon: '../bird-idle.png' }); } catch { }
-      }
-    });
+    fresh.reverse().forEach(deliverNotif);
   } catch { }
 }
 
@@ -297,8 +464,8 @@ function readLaunchParams() {
   if (h.get('mode')) { portalLook = { palette: h.get('theme') || '', mode: h.get('mode') }; try { sessionStorage.setItem('kum_look', JSON.stringify(portalLook)); } catch { } }
   if (h.get('lang')) setLang(h.get('lang'));
   const back = safeBack(h.get('back') || ''); if (back) { try { localStorage.setItem('kum_back', back); } catch { } }
-  // портал может открыть сразу клуб (/c/<id>), личный чат (/d/<канал>) или страницу предмета (/s/<канал>) — по уведомлению
-  const open = /^\/(c\/[\w-]+(\/chat)?|[ds]\/(?:[\w.-]|%[0-9A-Fa-f]{2}){1,200})$/.test(h.get('open') || '') ? '#' + h.get('open') : '';
+  // портал может открыть сразу конференцию (/conf/<id>), клуб (/c/<id>), личный чат (/d/<канал>) или страницу предмета (/s/<канал>)
+  const open = /^\/(c\/[\w-]+(\/chat)?|conf\/[\w-]+|[ds]\/(?:[\w.-]|%[0-9A-Fa-f]{2}){1,200})$/.test(h.get('open') || '') ? '#' + h.get('open') : '';
   history.replaceState(null, '', location.pathname + open); // код одноразовый — убрать из адреса и истории
   return h.get('code');
 }

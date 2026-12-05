@@ -202,8 +202,9 @@ function bindSettings(main, id) {
   const test = main.querySelector('#sTest');
   if (test) test.onclick = () => {
     const pr = getPrefs(), text = t('Так будут выглядеть уведомления KU Message');
-    toast(text); if (pr.sound) chime();
-    if (pr.push && 'Notification' in window && Notification.permission === 'granted') { try { new Notification('KU Message', { body: text }); } catch { } }
+    showNotifCard({ title: 'KU Message', body: text, icon: 'bell', tone: 'accent' });
+    if (pr.sound) chime('default');
+    if (pr.push && 'Notification' in window && Notification.permission === 'granted') { try { new Notification('KU Message', { body: text, icon: '../icon-192.png', silent: !!pr.sound }); } catch { } }
   };
   const office = main.querySelector('#sOfficeSave');
   if (office) office.onclick = async () => { if (await saveSrv({ officeHours: main.querySelector('#sOffice').value })) toast(t('Сохранено')); };

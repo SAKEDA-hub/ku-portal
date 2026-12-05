@@ -304,10 +304,15 @@ const isOnline = (u) => settingsOf(u).showOnline && !!u.lastSeen && Date.now() -
 
 /* Уведомления (входящие): новая оценка, изменение расписания, вход с нового устройства.
    Хранятся структурно — текст собирает клиент на языке интерфейса. */
+let onInboxPush = null;
 function pushInbox(user, item) {
   user.inbox = user.inbox || [];
-  user.inbox.unshift(Object.assign({ id: crypto.randomBytes(5).toString('hex'), at: Date.now(), read: false }, item));
+  const entry = Object.assign({ id: crypto.randomBytes(5).toString('hex'), at: Date.now(), read: false }, item);
+  user.inbox.unshift(entry);
   if (user.inbox.length > 50) user.inbox.length = 50;
+  if (onInboxPush) {
+    try { onInboxPush(user, entry); } catch {}
+  }
 }
 
 /* Программа (университет) пользователя — от неё зависят цвета портала и онлайн-экзамена */
@@ -514,6 +519,10 @@ const moduleCtx = { getDB: () => db, saveDB, nid, ok, bad, isOnline, settingsOf,
 const { createMessages, MAX_FILE_BYTES } = require('./server/messages');
 const messages = createMessages(moduleCtx);
 moduleCtx.notifyUsers = messages.notifyUsers;
+onInboxPush = (user, entry) => {
+  const unread = (user.inbox || []).filter((x) => !x.read).length;
+  messages.notifyUsers([user.id], 'inbox', { item: entry, unread });
+};
 const help = require('./server/help').createHelp(moduleCtx); // помощь преподавателю: обращения к администрации (server/help.js)
 const apiModules = [messages, require('./server/clubs').createClubs(moduleCtx), require('./server/dorm').createDorm(moduleCtx),
   require('./server/polls').createPolls(Object.assign({ audit }, moduleCtx)), help.handle]; // голосование (server/polls.js)
@@ -522,7 +531,7 @@ const apiModules = [messages, require('./server/clubs').createClubs(moduleCtx), 
 const recovery = require('./server/recovery').createRecovery({ getDB: () => db, saveDB, ok, bad, sec, audit, grantOf, clientIp, dropUserSessions });
 /* Аккаунт (настройки, 2FA, сеансы, выгрузка, удаление) и учёба (расписание, оценки, рейтинг) — server/account.js, server/study.js */
 const account = require('./server/account').createAccount({ getDB: () => db, saveDB, ok, bad, sec, audit, passError, reqToken, dropSession, dropUserSessions,
-  pubUser, settingsOf, SETTING_DEFAULTS, SETTING_TEXT_MAX, PASS_SHORT, subjName, teacherFio, WEEKDAYS, requiresAdminMfa: adminMfaRequired });
+  pubUser, settingsOf, SETTING_DEFAULTS, SETTING_TEXT_MAX, PASS_SHORT, subjName, teacherFio, WEEKDAYS, requiresAdminMfa: adminMfaRequired, notifyUsers: messages.notifyUsers });
 const study = require('./server/study').createStudy({ getDB: () => db, saveDB, ok, bad, audit, nid, isOnline, settingsOf, pushInbox, subjName, teacherFio,
   avgOf, nextLesson, detectDiscipline, teacherHasGroup, teacherGroups, WEEKDAYS });
 const admin = require('./server/admin').createAdmin({ getDB: () => db, saveDB, nid, ok, bad, sec, audit, passError, reqToken, dropUserSessions, isOnline, DATA, help,

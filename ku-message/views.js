@@ -75,6 +75,14 @@ function connectMsgStream() {
 
 function onMsgStreamEvent(ev, d) {
   if (!d) return;
+  if (ev === 'inbox' && d.item) {
+    if (typeof handleInboxPush === 'function') handleInboxPush(d.item);
+    return;
+  }
+  if (ev === 'conf_live' || ev === 'conf_ended') {
+    if (window.KUConf && typeof KUConf.refreshConfs === 'function') KUConf.refreshConfs();
+    return;
+  }
   if (ev === 'dm_msg' && d.ch && d.item) {
     // Обновляем открытый DM сразу без лишнего GET-запроса
     if (M.ch === d.ch && V.data && V.data.kind === 'dm') {
