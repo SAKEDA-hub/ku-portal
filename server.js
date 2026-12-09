@@ -524,7 +524,8 @@ onInboxPush = (user, entry) => {
   messages.notifyUsers([user.id], 'inbox', { item: entry, unread });
 };
 const help = require('./server/help').createHelp(moduleCtx); // помощь преподавателю: обращения к администрации (server/help.js)
-const apiModules = [messages, require('./server/clubs').createClubs(moduleCtx), require('./server/dorm').createDorm(moduleCtx),
+const clubs = require('./server/clubs').createClubs(moduleCtx);
+const apiModules = [messages, clubs, require('./server/dorm').createDorm(moduleCtx),
   require('./server/polls').createPolls(Object.assign({ audit }, moduleCtx)), help.handle]; // голосование (server/polls.js)
 /* Админ-панель (server/admin.js): пользователи, допуск, права, сброс пароля, копия базы — право admin */
 /* Восстановление пароля по почте (server/recovery.js, письма — server/mail.js) */
@@ -853,6 +854,7 @@ async function purgeDemoAccounts() {
   await examSync.ready;
   await seedDemo();
   if (DEMO_ON || process.env.NODE_ENV !== 'test') await messages.seedDemoMaterials();
+  if (process.env.NODE_ENV !== 'test') await clubs.ensureStudentClubs();
   await migrateTeacherGroups();
   await migrateUsernames();
   await loadSessions();

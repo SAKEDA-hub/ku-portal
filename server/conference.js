@@ -23,9 +23,10 @@ const MAX_SIGNAL_BYTES = 64 * 1024;
 const MAX_PENDING_SIGNALS = 64;
 const PENDING_SIGNAL_TTL_MS = 20_000;
 const STALE_PEER_MS = 45_000;
-const MAX_RECORDING_BYTES = 150 * 1024 * 1024;
-const MAX_TOTAL_RECORDINGS_BYTES = 1536 * 1024 * 1024;
+const MAX_RECORDING_BYTES = 500 * 1024 * 1024;
+const MAX_TOTAL_RECORDINGS_BYTES = 4096 * 1024 * 1024;
 const RECORDING_TICKET_TTL_MS = 2 * 60 * 60 * 1000;
+const RECORDING_PENDING_TTL_MS = 15 * 60 * 1000;
 
 function normalizeRecMime(raw) {
   const base = String(raw || '').split(';')[0].trim().toLowerCase();
@@ -157,6 +158,10 @@ function createConferences(ctx) {
     return false;
   }
 
+  function isRecPending(h) {
+    return Boolean(h && !h.recording && h.recordingPending && (Date.now() - (h.endedAt || 0) < RECORDING_PENDING_TTL_MS));
+  }
+
   function buildStudentReport(h, u) {
     const mine = Array.isArray(h.students) ? h.students.find(s => s.userId === u.id) : null;
     return {
@@ -172,6 +177,7 @@ function createConferences(ctx) {
       endedAt: h.endedAt,
       durationMs: h.durationMs || Math.max(0, (h.endedAt || 0) - (h.createdAt || 0)),
       allowRecording: h.allowRecording !== false,
+      recordingPending: isRecPending(h),
       recording: h.recording ? issueRecordingTicket(h.recording, h.id, u.id) : null,
       myAttendance: mine ? {
         status: mine.status,
@@ -256,7 +262,7 @@ function createConferences(ctx) {
     const declared = Number(req.headers['content-length'] || 0);
     if (declared > maxLen) {
       req.resume();
-      return bad(res, 413, 'Запись превышает лимит 150 МБ');
+      return bad(res, 413, 'Запись превышает лимит 500 МБ');
     }
     return new Promise((resolve) => {
       let settled = false;
@@ -279,7 +285,7 @@ function createConferences(ctx) {
       req.on('data', (chunk) => {
         if (settled) return;
         written += chunk.length;
-        if (written > maxLen) return fail(413, 'Запись превышает лимит 150 МБ');
+        if (written > maxLen) return fail(413, 'Запись превышает лимит 500 МБ');
         if (headLen < 16) {
           headChunks.push(chunk);
           headLen += chunk.length;
@@ -318,6 +324,7 @@ function createConferences(ctx) {
           createdAt: Date.now()
         };
         target.recording = rec;
+        target.recordingPending = false;
         if (isLive) {
           target.recordingActive = false;
           target.recordingStartedAt = 0;
@@ -332,6 +339,7 @@ function createConferences(ctx) {
           });
         } else {
           persistHistory();
+          if (notifyUsers) notifyUsers(audienceIds(target), 'conf_recording_ready', { confId, hasRecording: true });
         }
         settled = true;
         ok(res, { recording: issueRecordingTicket(rec, confId, u.id) });
@@ -565,6 +573,7 @@ function createConferences(ctx) {
       durationMs,
       peakParticipants: r.peakParticipants || 0,
       allowRecording: r.allowRecording !== false,
+      recordingPending: Boolean(r.allowRecording !== false && !r.recording && r.recordingPending),
       recording: r.recording ? { ...r.recording } : null,
       stats: {
         durationMs,
@@ -607,7 +616,8 @@ function createConferences(ctx) {
       hasReport: canViewReport,
       canView: canViewReport || isStudentViewer,
       allowRecording: h.allowRecording !== false,
-      hasRecording: Boolean(h.recording && h.recording.id)
+      hasRecording: Boolean(h.recording && h.recording.id),
+      recordingPending: isRecPending(h)
     };
     if (canViewReport && h.stats) {
       base.stats = h.stats;
@@ -723,10 +733,13 @@ function createConferences(ctx) {
     return true;
   }
 
-  function finishRoom(r, reason = 'host_ended') {
+  function finishRoom(r, reason = 'host_ended', opts = null) {
     if (!r || r.status !== 'live') return r;
     r.status = 'ended';
     r.endedAt = Date.now();
+    if (opts && opts.recordingPending && r.allowRecording !== false && !r.recording) {
+      r.recordingPending = true;
+    }
     const summary = buildFinishedReport(r, r.endedAt);
     broadcast(r.id, 'conf_ended', { confId: r.id, endedAt: r.endedAt, reason });
     if (notifyUsers) notifyUsers(audienceIds(r), 'conf_ended', { confId: r.id, endedAt: r.endedAt, reason });
@@ -836,6 +849,7 @@ function createConferences(ctx) {
         removeRecordingFile(target.recording);
         target.recording = null;
       }
+      target.recordingPending = false;
       if (liveRoom) {
         liveRoom.recordingActive = false;
         liveRoom.recordingStartedAt = 0;
@@ -850,6 +864,7 @@ function createConferences(ctx) {
         });
       } else {
         persistHistory();
+        if (notifyUsers) notifyUsers(audienceIds(target), 'conf_recording_ready', { confId, hasRecording: false });
       }
       return ok(res, { ok: true });
     }
@@ -881,6 +896,7 @@ function createConferences(ctx) {
         if (found.teacherId !== u.id) return bad(res, 403, 'Нет доступа к отчёту чужой конференции');
         const report = Object.assign({}, found, {
           allowRecording: found.allowRecording !== false,
+          recordingPending: isRecPending(found),
           recording: found.recording ? issueRecordingTicket(found.recording, found.id, u.id) : null
         });
         return ok(res, { role: 'teacher', report });
@@ -1149,8 +1165,9 @@ function createConferences(ctx) {
       const r = live.get(confId);
       if (!r) return bad(res, 404, 'Конференция не найдена');
       if (u.id !== r.teacherId) return bad(res, 403, 'Завершить конференцию может только преподаватель');
-      const summary = finishRoom(r, 'host_ended');
+      const summary = finishRoom(r, 'host_ended', { recordingPending: Boolean(body.recordingPending) });
       const withRec = Object.assign({}, summary, {
+        recordingPending: isRecPending(summary),
         recording: summary.recording ? issueRecordingTicket(summary.recording, summary.id, u.id) : null
       });
       return ok(res, { summary: withRec });

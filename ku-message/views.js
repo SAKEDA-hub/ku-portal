@@ -79,8 +79,9 @@ function onMsgStreamEvent(ev, d) {
     if (typeof handleInboxPush === 'function') handleInboxPush(d.item);
     return;
   }
-  if (ev === 'conf_live' || ev === 'conf_ended') {
+  if (ev === 'conf_live' || ev === 'conf_ended' || ev === 'conf_recording_ready') {
     if (window.KUConf && typeof KUConf.refreshConfs === 'function') KUConf.refreshConfs();
+    if (ev === 'conf_recording_ready' && window.KUConf && typeof KUConf.onRecordingReady === 'function') KUConf.onRecordingReady(d.confId);
     return;
   }
   if (ev === 'dm_msg' && d.ch && d.item) {

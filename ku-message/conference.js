@@ -101,6 +101,7 @@
     shellMounted: false,
     reportCache: new Map(),
     reportFilter: { id: '', status: 'all', group: 'all', q: '', showChat: false },
+    recUploads: new Map(),
     rec: {
       active: false,
       uploading: false,
@@ -565,33 +566,45 @@
           const mm = modeMeta(r.mode);
           const durMs = r.durationMs || (r.endedAt && r.createdAt ? Math.max(0, r.endedAt - r.createdAt) : 0);
           const dur = durMs ? fmtDurHuman(durMs) : '';
+          const up = C.recUploads.get(r.id);
+          const isUp = Boolean((up && up.status === 'uploading') || r.recordingPending);
           const recChip = r.hasRecording
-            ? `<span class="cf-hist-rec" title="${t('Доступна запись конференции')}">${svg('play')}<span>${t('Запись')}</span></span>`
-            : '';
+            ? `<span class="cf-hist-pill rec" title="${t('Доступна запись конференции')}">${svg('download')}<span>${t('Запись')}</span></span>`
+            : isUp
+              ? `<span class="cf-hist-pill saving" title="${t('Запись загружается в фоне')}">${svg('clock')}<span>${up && up.status === 'uploading' ? `${up.pct}%` : t('Сохранение…')}</span></span>`
+              : '';
           const sub = `${esc(tv(r.subjectTitle))}${dur ? ' · ' + esc(dur) : ''}`;
+          const when = esc(whenShort(r.endedAt || r.createdAt));
           if (r.hasReport || r.canView) {
             const on = C.viewedId === r.id && !(C.joined && C.activeId === r.id);
-            let badge = '';
+            let statusChip = '';
             if (r.hasReport) {
               const st = r.stats;
-              const attChip = st && st.invitedCount > 0
-                ? `<span class="cf-hist-att" title="${t('Присутствовали на занятии')}">${st.attendedCount}/${st.invitedCount}</span>`
-                : `<small class="muted">${esc(String(r.peakParticipants || 0))} ${t('уч.')}</small>`;
-              badge = `<span class="cf-hist-badges">${recChip}${attChip}</span>`;
+              statusChip = st && st.invitedCount > 0
+                ? `<span class="cf-hist-pill att" title="${t('Присутствовали на занятии')}">${svg('users')}<span>${st.attendedCount}/${st.invitedCount}</span></span>`
+                : `<span class="cf-hist-pill muted-pill">${svg('users')}<span>${esc(String(r.peakParticipants || 0))}</span></span>`;
             } else {
               const mine = r.myAttendance;
               const mySt = mine ? mine.status : 'absent';
               const myLbl = mySt === 'present' ? t('Был') : mySt === 'partial' ? t('Частично') : t('Не был');
-              const myPill = `<span class="cf-hist-my ${mySt}" title="${t('Ваше присутствие')}">${esc(myLbl)}</span>`;
-              badge = `<span class="cf-hist-badges">${recChip}${myPill}</span>`;
+              const myDur = mine && mine.totalMs && mySt !== 'absent' ? ` · ${fmtDurHuman(mine.totalMs)}` : '';
+              statusChip = `<span class="cf-hist-pill my ${mySt}" title="${t('Ваше присутствие')}">${svg(mySt === 'absent' ? 'x' : 'check')}<span>${esc(myLbl + myDur)}</span></span>`;
             }
-            return rowHTML(`#/conf/${encodeURIComponent(r.id)}`, `<span class="sq cf-sq done" style="--h:${hue(r.ch)}">${svg(mm.icon)}</span>`, r.title, sub, esc(whenShort(r.endedAt || r.createdAt)), badge, on, false);
+            return `<a class="row cf-hcard ${on ? 'on' : ''}" href="#/conf/${encodeURIComponent(r.id)}" title="${esc(r.title)}">
+              <span class="sq cf-sq done" style="--h:${hue(r.ch)}">${svg(mm.icon)}</span>
+              <span class="row-t cf-hcard-t">
+                <span class="row-1"><b>${esc(r.title)}</b><small>${when}</small></span>
+                <span class="cf-hcard-sub">${sub}</span>
+                <span class="cf-hist-meta-row">${recChip}${statusChip}</span>
+              </span>
+            </a>`;
           }
-          return `<div class="row cf-hist-row" title="${esc(r.title)}">
+          return `<div class="row cf-hcard cf-hist-row" title="${esc(r.title)}">
             <span class="sq cf-sq done" style="--h:${hue(r.ch)}">${svg(mm.icon)}</span>
-            <span class="row-t">
-              <span class="row-1"><b>${esc(r.title)}</b><small>${esc(whenShort(r.endedAt || r.createdAt))}</small></span>
-              <span class="row-2"><span class="row-s">${sub}</span><small class="muted">${esc(String(r.peakParticipants || 0))} ${t('уч.')}</small></span>
+            <span class="row-t cf-hcard-t">
+              <span class="row-1"><b>${esc(r.title)}</b><small>${when}</small></span>
+              <span class="cf-hcard-sub">${sub}</span>
+              <span class="cf-hist-meta-row"><span class="cf-hist-pill muted-pill">${svg('users')}<span>${esc(String(r.peakParticipants || 0))} ${t('уч.')}</span></span></span>
             </span>
           </div>`;
         }).join('')
@@ -829,27 +842,98 @@
     return '\uFEFF' + [header, ...rows].map(r => r.map(cell).join(';')).join('\r\n');
   }
 
+  function recFormatLabel(mime) {
+    const m = String(mime || '').toLowerCase();
+    if (m.includes('mp4')) return 'MP4';
+    if (m.includes('ogg')) return 'OGG';
+    return 'WEBM';
+  }
+
+  function triggerLocalBlobDownload(blob, title, mime) {
+    if (!blob) return;
+    try {
+      const ext = recFormatLabel(mime).toLowerCase();
+      const safe = String(title || 'conference').trim().slice(0, 80).replace(/[\\/:*?"<>|\x00-\x1f]/g, '_') || 'conference';
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${safe}.${ext}`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 4000);
+    } catch {
+      toast(t('Не удалось скачать файл'), true);
+    }
+  }
+
   function recordingCardHTML(report, isTeacherView) {
+    const up = report && report.id ? C.recUploads.get(report.id) : null;
+    if (up && up.status === 'uploading') {
+      const pct = Math.max(0, Math.min(100, Math.round(up.pct || 0)));
+      const sizeStr = up.total ? fmtSize(up.total) : '';
+      return `
+        <div class="cf-rep-sec cf-rec-sec" id="cfRecSec" data-rec-conf="${esc(report.id)}">
+          <div class="cf-rec-dl-card uploading">
+            <span class="cf-rec-file-ic uploading">${svg('video')}</span>
+            <div class="cf-rec-file-info">
+              <b>${t('Сохраняем запись в фоне…')}</b>
+              <small id="cfRecUpText">${pct}%${sizeStr ? ' · ' + esc(sizeStr) : ''} · ${t('Конференция уже завершена, можно продолжать работу')}</small>
+              <div class="cf-rec-prog"><i id="cfRecUpBar" style="width:${Math.max(4, pct)}%"></i></div>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+    if (up && up.status === 'error') {
+      return `
+        <div class="cf-rep-sec cf-rec-sec" id="cfRecSec" data-rec-conf="${esc(report.id)}">
+          <div class="cf-rec-dl-card err">
+            <span class="cf-rec-file-ic err">${svg('videoOff')}</span>
+            <div class="cf-rec-file-info">
+              <b>${t('Не удалось загрузить запись на сервер')}</b>
+              <small>${esc(up.error || t('Запись сохранена в браузере — попробуйте повторить загрузку или скачайте файл напрямую.'))}</small>
+            </div>
+            <div class="cf-rec-file-acts">
+              <button type="button" class="btn pri sm" id="cfRecRetryBtn">${svg('download')}<span>${t('Повторить загрузку')}</span></button>
+              <button type="button" class="btn sm" id="cfRecLocalSaveBtn">${svg('file')}<span>${t('Сохранить на устройство')}</span></button>
+            </div>
+          </div>
+        </div>
+      `;
+    }
     const rec = report && report.recording;
     if (rec && rec.url) {
       const recSrc = basePath() + rec.url;
       const dlSrc = recSrc + (recSrc.includes('?') ? '&download=1' : '?download=1');
       const durText = rec.durationMs ? fmtDurHuman(rec.durationMs) : (report.durationMs ? fmtDurHuman(report.durationMs) : '');
       const sizeText = rec.size ? fmtSize(rec.size) : '';
-      const metaParts = [durText, sizeText].filter(Boolean).join(' · ');
+      const fmtText = recFormatLabel(rec.mime);
+      const metaParts = [durText, sizeText, fmtText].filter(Boolean).join(' · ');
       return `
-        <div class="cf-rep-sec cf-rec-sec">
-          <div class="cf-rep-sec-top">
-            <div class="cf-rep-sec-h cf-rec-sec-h">${svg('play')}<span>${t('Запись конференции')}</span></div>
-            ${metaParts ? `<span class="cf-rec-meta">${esc(metaParts)}</span>` : ''}
-          </div>
-          <div class="cf-rec-card">
-            <div class="cf-rec-player-wrap">
-              <video id="cfRecPlayer" class="cf-rec-video" controls playsinline preload="metadata" src="${esc(recSrc)}"></video>
+        <div class="cf-rep-sec cf-rec-sec" id="cfRecSec" data-rec-conf="${esc(report.id)}">
+          <div class="cf-rec-dl-card ready">
+            <span class="cf-rec-file-ic">${svg('video')}</span>
+            <div class="cf-rec-file-info">
+              <b>${t('Запись конференции')}</b>
+              <small>${esc(metaParts || t('Готово к скачиванию'))}</small>
             </div>
-            <div class="cf-rec-bar">
-              <a class="btn sm" id="cfRecDownloadBtn" href="${esc(dlSrc)}" download>${svg('download')}<span>${t('Скачать запись')}</span></a>
-              ${isTeacherView ? `<button type="button" class="btn sm cf-rec-del-btn" id="cfRepDelRecBtn">${svg('trash')}<span>${t('Удалить запись')}</span></button>` : ''}
+            <div class="cf-rec-file-acts">
+              <a class="btn pri sm cf-rec-dl-btn" id="cfRecDownloadBtn" href="${esc(dlSrc)}" download>${svg('download')}<span>${t('Скачать запись')}</span></a>
+              ${isTeacherView ? `<button type="button" class="btn sm cf-rec-del-btn" id="cfRepDelRecBtn" title="${t('Удалить запись')}">${svg('trash')}<span>${t('Удалить')}</span></button>` : ''}
+            </div>
+          </div>
+        </div>
+      `;
+    }
+    if (report && report.recordingPending) {
+      return `
+        <div class="cf-rep-sec cf-rec-sec" id="cfRecSec" data-rec-conf="${esc(report.id)}">
+          <div class="cf-rec-dl-card uploading">
+            <span class="cf-rec-file-ic uploading">${svg('clock')}</span>
+            <div class="cf-rec-file-info">
+              <b>${t('Запись обрабатывается')}</b>
+              <small>${t('Преподаватель завершает сохранение — файл скоро появится для скачивания.')}</small>
             </div>
           </div>
         </div>
@@ -859,13 +943,41 @@
       ? t('Запись этой конференции была отключена преподавателем перед началом.')
       : t('Запись для этой конференции не сохранялась.');
     return `
-      <div class="cf-rep-sec cf-rec-sec">
+      <div class="cf-rep-sec cf-rec-sec" id="cfRecSec" data-rec-conf="${esc(report && report.id || '')}">
         <div class="cf-rec-empty">
           ${svg('videoOff')}
           <span>${esc(emptyMsg)}</span>
         </div>
       </div>
     `;
+  }
+
+  function bindRecordingCard(main, report, isTeacherView) {
+    if (!main || !report) return;
+    const delRecBtn = main.querySelector('#cfRepDelRecBtn');
+    if (delRecBtn && isTeacherView) {
+      delRecBtn.onclick = () => deleteConfRecording(report.id, () => {
+        const updated = Object.assign({}, report, { recording: null, recordingPending: false });
+        C.reportCache.set(report.id, { role: 'teacher', report: updated });
+        renderConfReport(updated);
+      });
+    }
+    const retryBtn = main.querySelector('#cfRecRetryBtn');
+    if (retryBtn) {
+      retryBtn.onclick = () => {
+        const up = C.recUploads.get(report.id);
+        if (up && up.blob) {
+          uploadRecordingInBackground(report.id, up.blob, up.durationMs, up.mime, report.title);
+        }
+      };
+    }
+    const localBtn = main.querySelector('#cfRecLocalSaveBtn');
+    if (localBtn) {
+      localBtn.onclick = () => {
+        const up = C.recUploads.get(report.id);
+        if (up && up.blob) triggerLocalBlobDownload(up.blob, report.title, up.mime);
+      };
+    }
   }
 
   function renderConfReport(report) {
@@ -1091,14 +1203,7 @@
     }
     const chatTog = main.querySelector('#cfRepChatTog');
     if (chatTog) chatTog.onclick = () => { C.reportFilter.showChat = !C.reportFilter.showChat; renderConfReport(report); };
-    const delRecBtn = main.querySelector('#cfRepDelRecBtn');
-    if (delRecBtn) {
-      delRecBtn.onclick = () => deleteConfRecording(report.id, () => {
-        const updated = Object.assign({}, report, { recording: null });
-        C.reportCache.set(report.id, { role: 'teacher', report: updated });
-        renderConfReport(updated);
-      });
-    }
+    bindRecordingCard(main, report, true);
   }
 
   /* ============================== Экран прошедшей конференции для студента (ТОЛЬКО запись и личное присутствие) ============================== */
@@ -1166,6 +1271,7 @@
         </div>
       </div>
     </div>`;
+    bindRecordingCard(main, report, false);
   }
 
   function renderPreJoin(room) {
@@ -1419,7 +1525,16 @@
   async function leaveConference(silent, skipServerLeave) {
     if (C.rec.active) {
       if (!skipServerLeave && C.activeId && isHost()) {
-        try { await stopConfRecording({ discard: false, silent: true }); } catch { cleanupRecorderResources(); }
+        const recConfId = C.activeId;
+        const recTitle = C.room ? C.room.title : '';
+        try {
+          const captured = await finalizeLocalRecording();
+          if (captured && captured.blob && captured.blob.size >= 16) {
+            uploadRecordingInBackground(recConfId, captured.blob, captured.durationMs, captured.baseMime, recTitle);
+          }
+        } catch {
+          cleanupRecorderResources();
+        }
       } else {
         cleanupRecorderResources();
       }
@@ -1516,8 +1631,9 @@
   async function endConferenceForAll() {
     if (!C.room || !isHost() || C.ending) return;
     const id = C.room.id;
+    const confTitle = C.room.title || '';
     const confirmMsg = C.rec.active
-      ? t('Запись конференции будет автоматически сохранена и станет доступна студентам. Все участники будут отключены.')
+      ? t('Конференция завершится сразу, а запись автоматически сохранится в фоне и станет доступна для скачивания.')
       : t('Все участники будут отключены, а конференция перейдёт в список завершённых.');
     showConfConfirm(
       t('Завершить конференцию для всех?'),
@@ -1527,16 +1643,27 @@
         if (C.ending) return;
         C.ending = true;
         try {
+          // Мгновенно завершаем локальный рекордер (~50–150 мс без ожидания сети), чтобы конференция закрылась сразу,
+          // а сама загрузка файла прошла в фоне с прогресс-баром!
+          let captured = null;
           if (C.rec.active) {
-            toast(t('Сохраняем запись конференции…'));
-            try { await stopConfRecording({ discard: false, silent: true }); } catch {}
+            try { captured = await finalizeLocalRecording(); } catch { cleanupRecorderResources(); }
           }
+          const hasPendingBlob = Boolean(captured && captured.blob && captured.blob.size >= 16);
           if (C.sseAbort) { try { C.sseAbort.abort(); } catch {} C.sseAbort = null; }
-          const endRes = await api('/message/conf/end', { method: 'POST', body: { confId: id } });
+          const endRes = await api('/message/conf/end', {
+            method: 'POST',
+            body: { confId: id, recordingPending: hasPendingBlob }
+          });
           const summary = endRes && endRes.summary ? endRes.summary : null;
           if (summary) C.reportCache.set(id, { role: 'teacher', report: summary });
           C.list.active = (C.list.active || []).filter(r => r.id !== id);
-          toast(t(summary ? 'Конференция завершена — отчёт о посещаемости готов' : 'Конференция завершена'));
+          if (hasPendingBlob) {
+            uploadRecordingInBackground(id, captured.blob, captured.durationMs, captured.baseMime, confTitle);
+          }
+          toast(t(hasPendingBlob
+            ? 'Конференция завершена — запись сохраняется в фоне'
+            : summary ? 'Конференция завершена — отчёт о посещаемости готов' : 'Конференция завершена'));
           if (summary) {
             await leaveConference(true, true);
             C.viewedId = id;
@@ -2595,11 +2722,12 @@
     }
   }
 
-  /* ============================== Запись конференции (композитный Canvas + WebAudio микшер) ============================== */
+  /* ============================== Запись конференции (Full HD 1080p Canvas + WebAudio + фоновая загрузка) ============================== */
   function pickRecordingMime() {
     if (typeof MediaRecorder !== 'function') return '';
     const list = [
       'video/webm;codecs=vp9,opus',
+      'video/webm;codecs=h264,opus',
       'video/webm;codecs=vp8,opus',
       'video/webm',
       'video/mp4;codecs=avc1,mp4a.40.2',
@@ -2663,8 +2791,10 @@
 
   function drawRecCard(ctx, x, y, w, h, p, vidEl, fitMode) {
     ctx.save();
+    ctx.imageSmoothingEnabled = true;
+    if ('imageSmoothingQuality' in ctx) ctx.imageSmoothingQuality = 'high';
     ctx.beginPath();
-    if (typeof ctx.roundRect === 'function') ctx.roundRect(x, y, w, h, 14);
+    if (typeof ctx.roundRect === 'function') ctx.roundRect(x, y, w, h, 18);
     else ctx.rect(x, y, w, h);
     ctx.clip();
     ctx.fillStyle = '#18202a';
@@ -2682,8 +2812,8 @@
       try { ctx.drawImage(vidEl, dx, dy, dw, dh); } catch {}
     } else if (p) {
       const cx = x + w / 2;
-      const cy = y + h / 2 - 12;
-      const r = Math.max(24, Math.min(w, h) * 0.16);
+      const cy = y + h / 2 - 16;
+      const r = Math.max(34, Math.min(w, h) * 0.16);
       ctx.fillStyle = `hsl(${hue(p.userId)}, 52%, 42%)`;
       ctx.beginPath();
       ctx.arc(cx, cy, r, 0, Math.PI * 2);
@@ -2694,27 +2824,27 @@
       ctx.textBaseline = 'middle';
       const words = String(p.fio || '?').trim().split(/\s+/);
       const ini = (((words[1] || '')[0] || '') + ((words[0] || '?')[0])).toUpperCase();
-      ctx.fillText(ini, cx, cy + 1);
-      ctx.font = `600 ${Math.max(13, Math.round(r * 0.32))}px system-ui, -apple-system, sans-serif`;
-      ctx.fillStyle = 'rgba(255,255,255,.9)';
-      ctx.fillText(String(p.fio || '').slice(0, 32), cx, cy + r + 24);
+      ctx.fillText(ini, cx, cy + 2);
+      ctx.font = `600 ${Math.max(18, Math.round(r * 0.32))}px system-ui, -apple-system, sans-serif`;
+      ctx.fillStyle = 'rgba(255,255,255,.92)';
+      ctx.fillText(String(p.fio || '').slice(0, 34), cx, cy + r + 32);
     }
 
     if (p) {
       const speaking = C.speaking.has(p.userId);
-      ctx.strokeStyle = speaking ? '#22c55e' : 'rgba(255,255,255,.1)';
-      ctx.lineWidth = speaking ? 4 : 1.5;
+      ctx.strokeStyle = speaking ? '#22c55e' : 'rgba(255,255,255,.12)';
+      ctx.lineWidth = speaking ? 5 : 2;
       ctx.strokeRect(x + 1, y + 1, w - 2, h - 2);
       if (hasFrame) {
-        const label = String(p.fio || '').slice(0, 28);
-        ctx.font = '600 14px system-ui, -apple-system, sans-serif';
-        const tw = Math.min(w - 28, ctx.measureText(label).width + 20);
-        ctx.fillStyle = 'rgba(15,20,25,.76)';
-        ctx.fillRect(x + 10, y + h - 34, tw, 24);
+        const label = String(p.fio || '').slice(0, 30);
+        ctx.font = '600 20px system-ui, -apple-system, sans-serif';
+        const tw = Math.min(w - 36, ctx.measureText(label).width + 28);
+        ctx.fillStyle = 'rgba(15,20,25,.78)';
+        ctx.fillRect(x + 14, y + h - 48, tw, 34);
         ctx.fillStyle = '#ffffff';
         ctx.textAlign = 'left';
         ctx.textBaseline = 'middle';
-        ctx.fillText(label, x + 20, y + h - 22);
+        ctx.fillText(label, x + 28, y + h - 31);
       }
     }
     ctx.restore();
@@ -2726,6 +2856,8 @@
     const ctx = rec.ctx2d;
     const W = rec.canvas.width;
     const H = rec.canvas.height;
+    ctx.imageSmoothingEnabled = true;
+    if ('imageSmoothingQuality' in ctx) ctx.imageSmoothingQuality = 'high';
     ctx.fillStyle = '#0f1419';
     ctx.fillRect(0, 0, W, H);
 
@@ -2737,26 +2869,26 @@
 
     if (sharer && stageTarget.startsWith('screen:') && stageHasFrame) {
       drawRecCard(ctx, 0, 0, W, H, null, stageVid, 'contain');
-      // Аккуратный PiP камеры докладчика/демонстрирующего в правом нижнем углу
+      // Аккуратный PiP камеры докладчика/демонстрирующего в правом нижнем углу (Full HD масштаб)
       const spk = people.find(p => p.userId === C.activeSpeakerId && p.camOn) || (sharer.camOn ? sharer : null);
       if (spk) {
         const pipVid = document.querySelector(`video[data-cf-vid="${CSS.escape(spk.userId)}"]`);
         if (pipVid && !pipVid.hidden && pipVid.videoWidth > 0) {
-          drawRecCard(ctx, W - 252, H - 154, 232, 134, spk, pipVid, 'cover');
+          drawRecCard(ctx, W - 368, H - 224, 340, 196, spk, pipVid, 'cover');
         }
       }
     } else if (stageTarget.startsWith('cam:')) {
       const uid = stageTarget.slice(4);
       const sp = people.find(p => p.userId === uid) || people[0];
-      drawRecCard(ctx, 18, 56, W - 36, H - 74, sp, stageHasFrame ? stageVid : null, 'cover');
+      drawRecCard(ctx, 24, 78, W - 48, H - 102, sp, stageHasFrame ? stageVid : null, 'cover');
     } else {
       const shown = people.slice(0, 9);
       const n = Math.max(1, shown.length);
       const cols = n === 1 ? 1 : n <= 4 ? 2 : 3;
       const rows = Math.ceil(n / cols);
-      const pad = 16;
-      const topPad = 56;
-      const gap = 12;
+      const pad = 24;
+      const topPad = 78;
+      const gap = 16;
       const cellW = (W - pad * 2 - gap * (cols - 1)) / cols;
       const cellH = (H - topPad - pad - gap * (rows - 1)) / rows;
       shown.forEach((p, idx) => {
@@ -2770,22 +2902,22 @@
     }
 
     // Ненавязчивый заголовок и таймер записи в левом верхнем углу
-    const title = String(C.room.title || '').slice(0, 48);
+    const title = String(C.room.title || '').slice(0, 56);
     const clock = fmtDur(Date.now() - (rec.startedAt || Date.now()));
     const barText = `● REC  ${clock}${title ? '  ·  ' + title : ''}`;
-    ctx.font = '600 15px system-ui, -apple-system, sans-serif';
-    const bw = Math.min(W - 40, ctx.measureText(barText).width + 28);
-    ctx.fillStyle = 'rgba(15,20,25,.76)';
+    ctx.font = '600 22px system-ui, -apple-system, sans-serif';
+    const bw = Math.min(W - 56, ctx.measureText(barText).width + 40);
+    ctx.fillStyle = 'rgba(15,20,25,.78)';
     ctx.beginPath();
-    if (typeof ctx.roundRect === 'function') ctx.roundRect(18, 14, bw, 32, 16);
-    else ctx.rect(18, 14, bw, 32);
+    if (typeof ctx.roundRect === 'function') ctx.roundRect(24, 20, bw, 44, 22);
+    else ctx.rect(24, 20, bw, 44);
     ctx.fill();
     ctx.fillStyle = '#f87171';
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
-    ctx.fillText('●', 30, 30);
+    ctx.fillText('●', 42, 42);
     ctx.fillStyle = '#ffffff';
-    ctx.fillText(`REC  ${clock}${title ? '  ·  ' + title : ''}`, 46, 30);
+    ctx.fillText(`REC  ${clock}${title ? '  ·  ' + title : ''}`, 66, 42);
   }
 
   async function startConfRecording(opts) {
@@ -2801,9 +2933,10 @@
       if (!auto) toast(t('Запись конференции не поддерживается в этом браузере'), true);
       return false;
     }
-    canvas.width = 1280;
-    canvas.height = 720;
-    const ctx2d = canvas.getContext && canvas.getContext('2d');
+    // Full HD 1920×1080 @ 24 fps и высокий битрейт 4.5 Мбит/с — чёткий текст на демке и камеры без зернистости
+    canvas.width = 1920;
+    canvas.height = 1080;
+    const ctx2d = canvas.getContext && canvas.getContext('2d', { alpha: false });
     if (!ctx2d) {
       if (!auto) toast(t('Не удалось запустить запись'), true);
       return false;
@@ -2841,7 +2974,7 @@
       drawRecFrame();
       syncRecAudioSources();
 
-      const canvasStream = canvas.captureStream(15);
+      const canvasStream = canvas.captureStream(24);
       const tracks = [...canvasStream.getVideoTracks()];
       if (mixDest && mixDest.stream) {
         for (const atr of mixDest.stream.getAudioTracks()) tracks.push(atr);
@@ -2850,9 +2983,14 @@
       C.rec.stream = combined;
 
       let recorder;
-      try {
-        recorder = new MediaRecorder(combined, { mimeType: mime, videoBitsPerSecond: 1_100_000, audioBitsPerSecond: 96_000 });
-      } catch {
+      const bitrates = [4_500_000, 2_800_000];
+      for (const bps of bitrates) {
+        try {
+          recorder = new MediaRecorder(combined, { mimeType: mime, videoBitsPerSecond: bps, audioBitsPerSecond: 128_000 });
+          break;
+        } catch {}
+      }
+      if (!recorder) {
         try { recorder = new MediaRecorder(combined, { mimeType: mime }); }
         catch { recorder = new MediaRecorder(combined); }
       }
@@ -2860,8 +2998,8 @@
       recorder.ondataavailable = (e) => {
         if (e && e.data && e.data.size > 0) C.rec.chunks.push(e.data);
       };
-      recorder.start(2000);
-      C.rec.drawTimer = setInterval(drawRecFrame, 80);
+      recorder.start(1500);
+      C.rec.drawTimer = setInterval(drawRecFrame, 42);
 
       C.room.recordingActive = true;
       C.room.recordingStartedAt = C.rec.startedAt;
@@ -2879,25 +3017,10 @@
     }
   }
 
-  async function stopConfRecording(opts) {
-    const discard = Boolean(opts && opts.discard);
-    const silent = Boolean(opts && opts.silent);
-    const confId = C.activeId || (C.room && C.room.id) || '';
+  // Быстрая локальная остановка MediaRecorder (без ожидания загрузки в сеть!)
+  async function finalizeLocalRecording() {
     const rec = C.rec;
-    if (!rec.active && !rec.recorder) {
-      if (discard && confId && C.room && C.room.hasRecording) {
-        try {
-          await api('/message/conf/recording/delete', { method: 'POST', body: { confId } });
-          if (C.room) C.room.hasRecording = false;
-          if (!silent) toast(t('Запись удалена'));
-          patchHeaderAndDock();
-        } catch (e) {
-          if (!silent) toast(e.message, true);
-        }
-      }
-      return { ok: false };
-    }
-
+    if (!rec.active && !rec.recorder) return null;
     const recorder = rec.recorder;
     const durationMs = Math.max(0, Date.now() - (rec.startedAt || Date.now()));
     const rawMime = (recorder && recorder.mimeType) || rec.mime || 'video/webm';
@@ -2907,7 +3030,7 @@
       if (!recorder || recorder.state === 'inactive') { resolve(); return; }
       let done = false;
       const finish = () => { if (!done) { done = true; resolve(); } };
-      const timer = setTimeout(finish, 4000);
+      const timer = setTimeout(finish, 3000);
       const prevOnStop = recorder.onstop;
       recorder.onstop = () => {
         clearTimeout(timer);
@@ -2923,6 +3046,182 @@
       C.room.recordingActive = false;
       C.room.recordingStartedAt = 0;
     }
+    return { blob, durationMs, baseMime };
+  }
+
+  function hasActiveRecUpload() {
+    for (const up of C.recUploads.values()) {
+      if (up && up.status === 'uploading') return true;
+    }
+    return false;
+  }
+
+  function updateFloatingUploadBar() {
+    if (!document.body) return;
+    let activeUp = null;
+    for (const [cid, up] of C.recUploads.entries()) {
+      if (up && up.status === 'uploading') { activeUp = { cid, up }; break; }
+    }
+    let bar = document.getElementById('cfRecUploadBar');
+    // Если пользователь прямо сейчас смотрит отчёт этой конференции, прогресс уже показан в карточке
+    const onSameReport = Boolean(activeUp && !C.joined && C.viewedId === activeUp.cid && document.getElementById('cfRecUpBar'));
+    if (!activeUp || onSameReport) {
+      if (bar) bar.remove();
+      return;
+    }
+    if (!bar) {
+      bar = document.createElement('div');
+      bar.id = 'cfRecUploadBar';
+      bar.className = 'cf-up-float';
+      document.body.appendChild(bar);
+    }
+    const pct = Math.max(0, Math.min(100, Math.round(activeUp.up.pct || 0)));
+    bar.innerHTML = `
+      <span class="cf-up-ic">${svg('download')}</span>
+      <div class="cf-up-meta">
+        <b>${t('Сохранение записи в фоне')} · ${pct}%</b>
+        <div class="cf-rec-prog"><i style="width:${Math.max(4, pct)}%"></i></div>
+      </div>
+    `;
+  }
+
+  function patchRecUploadUI(confId) {
+    const up = C.recUploads.get(confId);
+    const barEl = document.getElementById('cfRecUpBar');
+    const txtEl = document.getElementById('cfRecUpText');
+    const secEl = document.getElementById('cfRecSec');
+    if (up && up.status === 'uploading' && secEl && secEl.dataset.recConf === confId && barEl) {
+      const pct = Math.max(0, Math.min(100, Math.round(up.pct || 0)));
+      if (barEl.style) barEl.style.width = Math.max(4, pct) + '%';
+      if (txtEl) {
+        const sizeStr = up.total ? fmtSize(up.total) : '';
+        txtEl.textContent = `${pct}%${sizeStr ? ' · ' + sizeStr : ''} · ${t('Конференция уже завершена, можно продолжать работу')}`;
+      }
+    }
+    updateFloatingUploadBar();
+  }
+
+  function rerenderViewedReportIfOpen(confId) {
+    if (C.joined || C.viewedId !== confId) return;
+    const cached = C.reportCache.get(confId);
+    const report = cached && cached.report ? cached.report : cached;
+    if (!report) return;
+    const role = (cached && cached.role) || (Array.isArray(report.students) ? 'teacher' : (M && M.user ? M.user.role : 'student'));
+    if (role === 'teacher' && Array.isArray(report.students)) renderConfReport(report);
+    else if (report.myAttendance) renderStudentConfView(report);
+  }
+
+  function uploadRecordingInBackground(confId, blob, durationMs, baseMime, title) {
+    if (!confId || !blob || blob.size < 16 || !M || !M.token) return Promise.resolve({ ok: false });
+    const entry = {
+      status: 'uploading',
+      pct: 1,
+      loaded: 0,
+      total: blob.size,
+      durationMs: Math.max(0, Math.round(Number(durationMs) || 0)),
+      mime: baseMime || 'video/webm',
+      blob,
+      title: title || '',
+      error: ''
+    };
+    C.recUploads.set(confId, entry);
+    C.rec.uploading = hasActiveRecUpload();
+    if (C.joined) patchHeaderAndDock();
+    if (M.tab === 'confs' && typeof paintList === 'function') paintList();
+    updateFloatingUploadBar();
+
+    const upUrl = basePath() + '/api/message/conf/recording?id=' + encodeURIComponent(confId)
+      + '&durationMs=' + encodeURIComponent(String(entry.durationMs))
+      + '&mime=' + encodeURIComponent(entry.mime);
+
+    const sendReq = () => new Promise((resolve, reject) => {
+      if (typeof XMLHttpRequest === 'function') {
+        const xhr = new XMLHttpRequest();
+        xhr.open('POST', upUrl, true);
+        xhr.setRequestHeader('Authorization', 'Bearer ' + M.token);
+        xhr.setRequestHeader('Content-Type', entry.mime);
+        if (xhr.upload) {
+          xhr.upload.onprogress = (ev) => {
+            if (ev && ev.lengthComputable && ev.total > 0) {
+              entry.loaded = ev.loaded;
+              entry.total = ev.total;
+              entry.pct = Math.min(99, Math.round((ev.loaded / ev.total) * 100));
+              patchRecUploadUI(confId);
+            }
+          };
+        }
+        xhr.onload = () => {
+          let data = {};
+          try { data = JSON.parse(xhr.responseText || '{}'); } catch {}
+          if (xhr.status >= 200 && xhr.status < 300) resolve(data);
+          else reject(new Error(tv(data.error || 'Не удалось сохранить запись')));
+        };
+        xhr.onerror = () => reject(new Error(t('Не удалось сохранить запись')));
+        xhr.onabort = () => reject(new Error(t('Загрузка записи прервана')));
+        xhr.send(blob);
+      } else {
+        fetch(upUrl, {
+          method: 'POST',
+          headers: { Authorization: 'Bearer ' + M.token, 'Content-Type': entry.mime },
+          body: blob
+        }).then(async (res) => {
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) throw new Error(tv(data.error || 'Не удалось сохранить запись'));
+          resolve(data);
+        }).catch(reject);
+      }
+    });
+
+    return sendReq().then((data) => {
+      C.recUploads.delete(confId);
+      C.rec.uploading = hasActiveRecUpload();
+      if (C.room && C.room.id === confId) C.room.hasRecording = true;
+      const cached = C.reportCache.get(confId);
+      if (cached && cached.report) {
+        cached.report = Object.assign({}, cached.report, { recording: data.recording || null, recordingPending: false });
+      } else {
+        C.reportCache.delete(confId);
+      }
+      updateFloatingUploadBar();
+      if (C.joined) patchHeaderAndDock();
+      rerenderViewedReportIfOpen(confId);
+      refreshConfs();
+      toast(t('Запись конференции сохранена и доступна для скачивания'));
+      return { ok: true, recording: data.recording || null };
+    }).catch((err) => {
+      entry.status = 'error';
+      entry.error = (err && err.message) || t('Не удалось сохранить запись');
+      C.rec.uploading = hasActiveRecUpload();
+      updateFloatingUploadBar();
+      if (C.joined) patchHeaderAndDock();
+      rerenderViewedReportIfOpen(confId);
+      if (M.tab === 'confs' && typeof paintList === 'function') paintList();
+      toast(entry.error, true);
+      return { ok: false, error: entry.error };
+    });
+  }
+
+  async function stopConfRecording(opts) {
+    const discard = Boolean(opts && opts.discard);
+    const silent = Boolean(opts && opts.silent);
+    const confId = C.activeId || (C.room && C.room.id) || '';
+    const confTitle = C.room ? C.room.title : '';
+    const rec = C.rec;
+    if (!rec.active && !rec.recorder) {
+      if (discard && confId && C.room && C.room.hasRecording) {
+        try {
+          await api('/message/conf/recording/delete', { method: 'POST', body: { confId } });
+          if (C.room) C.room.hasRecording = false;
+          if (!silent) toast(t('Запись удалена'));
+          patchHeaderAndDock();
+        } catch (e) {
+          if (!silent) toast(e.message, true);
+        }
+      }
+      return { ok: false };
+    }
+
+    const captured = await finalizeLocalRecording();
     if (confId && M && M.token) {
       api('/message/conf/moderate', {
         method: 'POST',
@@ -2942,34 +3241,27 @@
       return { ok: true, discarded: true };
     }
 
-    if (!blob || blob.size < 16 || !confId || !M || !M.token) {
+    if (!captured || !captured.blob || captured.blob.size < 16 || !confId || !M || !M.token) {
       patchHeaderAndDock();
       return { ok: false };
     }
 
-    rec.uploading = true;
-    patchHeaderAndDock();
-    try {
-      const upUrl = basePath() + '/api/message/conf/recording?id=' + encodeURIComponent(confId)
-        + '&durationMs=' + encodeURIComponent(String(durationMs))
-        + '&mime=' + encodeURIComponent(baseMime);
-      const res = await fetch(upUrl, {
-        method: 'POST',
-        headers: { Authorization: 'Bearer ' + M.token, 'Content-Type': baseMime },
-        body: blob
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(tv(data.error || 'Не удалось сохранить запись'));
-      if (C.room && C.room.id === confId) C.room.hasRecording = true;
-      C.reportCache.delete(confId);
-      if (!silent) toast(t('Запись конференции сохранена'));
-      return { ok: true, recording: data.recording || null };
-    } catch (e) {
-      if (!silent) toast(e.message || t('Не удалось сохранить запись'), true);
-      return { ok: false, error: e.message };
-    } finally {
-      rec.uploading = false;
-      patchHeaderAndDock();
+    if (!silent) toast(t('Запись остановлена — сохраняем в фоне…'));
+    uploadRecordingInBackground(confId, captured.blob, captured.durationMs, captured.baseMime, confTitle);
+    return { ok: true, background: true };
+  }
+
+  async function onRecordingReady(confId) {
+    if (!confId) return;
+    C.reportCache.delete(confId);
+    if (!C.joined && C.viewedId === confId) {
+      try {
+        const res = await api('/message/conf/report?id=' + encodeURIComponent(confId));
+        if (res && res.report && C.viewedId === confId) {
+          C.reportCache.set(confId, { role: res.role || (M && M.user ? M.user.role : 'student'), report: res.report });
+          rerenderViewedReportIfOpen(confId);
+        }
+      } catch {}
     }
   }
 
@@ -4815,6 +5107,7 @@
 
   /* ============================== Telegram-style плавающее PiP-окно при сворачивании ============================== */
   function updateMiniBar() {
+    updateFloatingUploadBar();
     let pip = document.getElementById('cfMiniBar');
     const onConfScreen = /^#\/conf\//.test(location.hash) && C.viewedId === C.activeId;
     if (!C.joined || !C.room || onConfScreen) {
@@ -4952,6 +5245,13 @@
     }, 120);
   });
 
+  window.addEventListener('beforeunload', (e) => {
+    if (hasActiveRecUpload()) {
+      e.preventDefault();
+      e.returnValue = '';
+    }
+  });
+
   window.addEventListener('pagehide', () => {
     if (C.joined && C.activeId && M && M.token) {
       try {
@@ -4973,6 +5273,7 @@
     bindConfsList,
     openCreateConfDlg,
     openConference,
+    onRecordingReady,
     leave: leaveConference,
     updateMiniBar,
     isJoined: () => C.joined,

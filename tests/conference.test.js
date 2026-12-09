@@ -1622,7 +1622,8 @@ test('teacher gets persistent attendance and analytics report upon ending a conf
   await vm.runInContext('window.KUConf.refreshConfs()', sandbox);
   const histListHtml = vm.runInContext('window.KUConf.confsListHTML(() => true)', sandbox);
   assert.match(histListHtml, new RegExp(`#/conf/${confId}`), 'teacher history item must be clickable to open report');
-  assert.match(histListHtml, /cf-hist-att/, 'teacher history item should display attendance count chip');
+  assert.match(histListHtml, /cf-hcard/, 'history items must use organized cf-hcard layout');
+  assert.match(histListHtml, /cf-hist-pill att/, 'teacher history item should display organized attendance pill');
 
   await vm.runInContext(`window.KUConf.openConference(${JSON.stringify(confId)})`, sandbox);
   assert.match(mainEl.innerHTML, /cfReportPane/, 'opening finished conference as teacher renders attendance report');
@@ -2013,7 +2014,16 @@ test('conference recording: pre-start opt-out blocks recording, valid WebM uploa
   });
   assert.equal(badMagic.status, 400);
 
-  // Преподаватель загружает валидную запись
+  // Преподаватель завершает конференцию СРАЗУ (recordingPending: true), а запись загружается в фоне уже ПОСЛЕ /end!
+  const ended = await app.request('/api/message/conf/end', {
+    token: teacher.token,
+    body: { confId: recConfId, recordingPending: true }
+  });
+  assert.equal(ended.status, 200);
+  assert.equal(ended.value.summary.recordingPending, true, 'ending with active recording must return immediately with recordingPending');
+  assert.equal(ended.value.summary.recording, null);
+
+  // Фоновая загрузка валидной записи ПОСЛЕ завершения конференции прикрепляет файл к истории и сбрасывает recordingPending
   const goodUp = await fetch(`${baseUrl}/api/message/conf/recording?id=${encodeURIComponent(recConfId)}&durationMs=42000&mime=video/webm`, {
     method: 'POST',
     headers: { Authorization: 'Bearer ' + teacher.token, 'Content-Type': 'video/webm' },
@@ -2023,16 +2033,13 @@ test('conference recording: pre-start opt-out blocks recording, valid WebM uploa
   const upJson = await goodUp.json();
   assert.ok(upJson.recording && upJson.recording.url);
 
-  const ended = await app.request('/api/message/conf/end', { token: teacher.token, body: { confId: recConfId } });
-  assert.equal(ended.status, 200);
-  assert.ok(ended.value.summary.recording && ended.value.summary.recording.url);
-
   // Студент видит запись в списке прошедших конференций и открывает её в /report
   const stuList = await app.request('/api/message/conf/list', { token: student.token });
   const histItem = stuList.value.history.find(h => h.id === recConfId);
   assert.ok(histItem);
   assert.equal(histItem.canView, true);
   assert.equal(histItem.hasRecording, true);
+  assert.equal(histItem.recordingPending, false);
   assert.equal(histItem.hasReport, false);
   assert.equal(histItem.students, undefined);
 
@@ -2051,7 +2058,10 @@ test('conference recording: pre-start opt-out blocks recording, valid WebM uploa
   const unauthStream = await fetch(baseUrl + bareUrl);
   assert.equal(unauthStream.status, 401);
 
-  // По подписанному билету (?t=...) работает HTTP Range 206 (перемотка в <video>)
+  // По подписанному билету (?t=...) работает скачивание (?download=1) и HTTP Range 206
+  const dlRes = await fetch(baseUrl + signedUrl + '&download=1');
+  assert.equal(dlRes.status, 200);
+  assert.match(dlRes.headers.get('content-disposition') || '', /^attachment;/);
   const rangeRes = await fetch(baseUrl + signedUrl, { headers: { Range: 'bytes=0-15' } });
   assert.equal(rangeRes.status, 206);
   assert.equal(rangeRes.headers.get('accept-ranges'), 'bytes');
@@ -2059,7 +2069,7 @@ test('conference recording: pre-start opt-out blocks recording, valid WebM uploa
   const rangeBuf = Buffer.from(await rangeRes.arrayBuffer());
   assert.deepEqual(rangeBuf, webmPayload.subarray(0, 16));
 
-  // Клиент: экран прошедшей конференции для студента показывает видеоплеер + личное присутствие (и НЕ показывает чужой список/удаление)
+  // Клиент: экран прошедшей конференции для студента показывает карточку скачивания (БЕЗ встроенного <video> плеера!) + личное присутствие
   //         + диалог создания преподавателя содержит галочки отключения записи до начала
   const elements = new Map();
   let lastModalHtml = '';
@@ -2123,15 +2133,22 @@ test('conference recording: pre-start opt-out blocks recording, valid WebM uploa
   await vm.runInContext('window.KUConf.refreshConfs()', sandbox);
   const stuHistHtml = vm.runInContext('window.KUConf.confsListHTML(() => true)', sandbox);
   assert.match(stuHistHtml, new RegExp(`#/conf/${recConfId}`), 'student finished conference must be clickable in history list');
-  assert.match(stuHistHtml, /cf-hist-rec/, 'history item with recording must show play badge');
+  assert.match(stuHistHtml, /cf-hist-pill rec/, 'history item with recording must show larger organized recording pill');
 
   await vm.runInContext(`window.KUConf.openConference(${JSON.stringify(recConfId)})`, sandbox);
-  assert.match(mainEl.innerHTML, /cfStudentConfPane/, 'student opens dedicated recording + personal attendance screen');
-  assert.match(mainEl.innerHTML, /id="cfRecPlayer"/, 'student view embeds responsive HTML5 video player');
-  assert.match(mainEl.innerHTML, /cfRecDownloadBtn/, 'student view includes download recording button');
+  assert.match(mainEl.innerHTML, /cfStudentConfPane/, 'student opens dedicated recording download + personal attendance screen');
+  assert.match(mainEl.innerHTML, /cfRecDownloadBtn/, 'student view includes prominent download recording button');
+  assert.match(mainEl.innerHTML, /download=1/, 'download button triggers attachment download');
+  assert.doesNotMatch(mainEl.innerHTML, /<video\b/i, 'finished conference view must NOT embed an inline video player window');
   assert.match(mainEl.innerHTML, /Ваше присутствие/);
   assert.doesNotMatch(mainEl.innerHTML, /cfRepList/, 'student view must never render other students attendance roster');
   assert.doesNotMatch(mainEl.innerHTML, /cfRepDelRecBtn/, 'student view must never render delete recording button');
+
+  // Проверяем Full HD качество записи (1920x1080, 24fps, 4.5 Mbps) в клиентском коде
+  const clientConfSrc = fs.readFileSync(path.join(root, 'ku-message/conference.js'), 'utf8');
+  assert.match(clientConfSrc, /canvas\.width\s*=\s*1920;/);
+  assert.match(clientConfSrc, /canvas\.height\s*=\s*1080;/);
+  assert.match(clientConfSrc, /4_500_000/);
 
   // Диалог создания преподавателя содержит переключатели записи перед началом
   vm.runInContext(`M.user = ${JSON.stringify(teacher.user)}; window.KUConf.openCreateConfDlg();`, sandbox);
@@ -2146,4 +2163,60 @@ test('conference recording: pre-start opt-out blocks recording, valid WebM uploa
   assert.equal(delRes.status, 200);
   const afterDelStream = await fetch(baseUrl + signedUrl);
   assert.equal(afterDelStream.status, 404, 'deleted recording must return 404');
+});
+
+test('clubs: empty PostgreSQL clubs array restores all 5 clubs, enrolls every student into at least one club with starter messages, and stays idempotent', async () => {
+  const { createClubs } = require('../server/clubs');
+  // Симулируем базу PostgreSQL, где portal.clubs была пустой ([]) и clubsSeeded уже был true
+  const db = {
+    users: [
+      { id: 'std_1', role: 'student', fio: 'Жүнісов Әлихан', group: 'ИСУ2026-1' },
+      { id: 'std_2', role: 'student', fio: 'Сәрсенова Айдана', group: 'БТ2026-1' },
+      { id: 'std_3', role: 'student', fio: 'Омарова Дана', group: 'ИСУ2026-1' },
+      { id: 'std_4', role: 'student', fio: 'Қасымов Нұрдәулет', group: 'ИСУ2026-1' },
+      { id: 'std_5', role: 'student', fio: 'Әбілов Руслан', group: 'БТ2026-1' },
+      { id: 'tch_1', role: 'teacher', fio: 'Мусина Айгүл' },
+    ],
+    clubs: [],
+    clubsSeeded: true,
+    clubReads: {},
+  };
+  let seq = 0;
+  let saves = 0;
+  const clubsApi = createClubs({
+    getDB: () => db,
+    saveDB: async () => { saves += 1; },
+    nid: (p) => `${p}_${++seq}`,
+    ok: () => {},
+    bad: () => {},
+    permsOf: () => ({ clubs: [] }),
+  });
+
+  const first = await clubsApi.ensureStudentClubs();
+  assert.equal(first.clubs, 5, 'all 5 university clubs must be restored from empty PostgreSQL clubs array');
+  assert.equal(first.changed, true);
+  assert.ok(saves >= 1);
+
+  for (const stu of db.users.filter((u) => u.role === 'student')) {
+    const joined = db.clubs.filter((c) => c.members.includes(stu.id));
+    assert.ok(joined.length >= 1, `student ${stu.id} must belong to at least 1 club`);
+  }
+  for (const club of db.clubs) {
+    assert.ok(club.members.length >= 1, `club ${club.id} should have student members`);
+    assert.ok(club.posts.length >= 2, `club ${club.id} should have at least 2 channel announcements`);
+    assert.ok(club.chat.length >= 2, `club ${club.id} should have at least 2 student chat messages`);
+    assert.ok(club.events.length >= 2, `club ${club.id} should have upcoming and past events`);
+  }
+
+  // Идемпотентность: повторный запуск не дублирует сообщения и уважает добровольный выход студента
+  const countsBefore = db.clubs.map((c) => ({ id: c.id, posts: c.posts.length, chat: c.chat.length }));
+  db.clubs.forEach((c) => { c.members = c.members.filter((id) => id !== 'std_1'); });
+  const second = await clubsApi.ensureStudentClubs();
+  assert.equal(second.changed, false, 'second run must be a no-op');
+  assert.deepEqual(
+    db.clubs.map((c) => ({ id: c.id, posts: c.posts.length, chat: c.chat.length })),
+    countsBefore,
+    'starter posts and chat messages must never duplicate'
+  );
+  assert.equal(db.clubs.some((c) => c.members.includes('std_1')), false, 'student who voluntarily left a club is not force-rejoined');
 });

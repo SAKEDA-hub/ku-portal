@@ -78,7 +78,12 @@ function createClubs(ctx) {
   function store() {
     const db = getDB();
     let dirty = false;
-    if (!db.clubs) { db.clubs = CLUB_SEED.map((c) => Object.assign({ members: [], since: {}, events: [] }, JSON.parse(JSON.stringify(c)))); dirty = true; }
+    // В PostgreSQL пустая таблица portal.clubs приходит как [], поэтому проверяем и длину массива
+    if (!Array.isArray(db.clubs) || !db.clubs.length) {
+      db.clubs = CLUB_SEED.map((c) => Object.assign({ members: [], since: {}, events: [] }, JSON.parse(JSON.stringify(c))));
+      db.clubsSeeded = false;
+      dirty = true;
+    }
     for (const c of db.clubs) {
       const seed = CLUB_SEED.find((x) => x.id === c.id);
       if (!c.since) { c.since = {}; dirty = true; }
@@ -402,10 +407,194 @@ function createClubs(ctx) {
     return false;
   }
 
-  return async function clubs(p, req, res, u, body, url) {
+  const STARTER_CLUB_PAIRS = [
+    ['volunteer', 'football'],
+    ['debate', 'chess'],
+    ['basketball', 'volunteer'],
+    ['football', 'chess'],
+    ['debate', 'basketball'],
+  ];
+  const STARTER_CLUB_POSTS = {
+    football: [
+      'Добро пожаловать в футбольный клуб KU! Тренировки проходят по вторникам в 18:00 на стадионе KU.',
+      'На ближайшей тренировке отрабатываем передачи и играем двусторонний матч. Берите форму и воду.',
+    ],
+    basketball: [
+      'Добро пожаловать в баскетбольный клуб! Собираемся каждую среду в 17:30 в спортзале 1-го корпуса.',
+      'Готовимся к межфакультетскому турниру 3×3 — пишите в чат, кто готов войти в состав.',
+    ],
+    volunteer: [
+      'Привет, команда волонтёров! Встречи проходят по пятницам в 11:00 в Студенческом центре.',
+      'В эти выходные планируем помощь городскому приюту и субботник. Перчатки и инвентарь выдаём на месте.',
+    ],
+    debate: [
+      'Добро пожаловать в дебатный клуб KU! Игры в формате АПФ проходят по понедельникам в 16:00, ауд. 214.',
+      'Тема ближайшего раунда: «Нужно ли делать часть университетских курсов полностью проектными». Готовьте аргументы!',
+    ],
+    chess: [
+      'Добро пожаловать в шахматный клуб! Блиц-турниры проходят по четвергам в 15:00 в читальном зале библиотеки.',
+      'После партий разбираем интересные эндшпили и дебюты. Рады как опытным игрокам, так и новичкам.',
+    ],
+  };
+  const STARTER_CLUB_CHAT = {
+    football: [
+      'Всем привет! Кто идёт на тренировку во вторник?',
+      'Я точно буду, могу прийти на 10 минут пораньше на разминку.',
+      'Отлично, я тоже подойду — возьму запасной мяч!',
+    ],
+    basketball: [
+      'Ребята, кто собирается в среду в спортзал?',
+      'Я приду сразу после пары, давайте соберём две пятёрки.',
+      'Супер! Буду вовремя, разомнём броски со средней.',
+    ],
+    volunteer: [
+      'Привет! Кто поедет на субботник в эти выходные?',
+      'Я записался, можем встретиться у главного входа в 10:30.',
+      'Отличная идея, я тоже присоединюсь!',
+    ],
+    debate: [
+      'Привет всем! Кто уже придумал аргументы по новой теме?',
+      'Я готовлю кейс за правительство, можем обсудить структуру до игры.',
+      'Тогда я соберу контраргументы за оппозицию — будет интересный раунд!',
+    ],
+    chess: [
+      'Кто будет на блиц-турнире в четверг?',
+      'Я обязательно приду, хочу попробовать новый дебют.',
+      'Класс, после тура можем разобрать пару партий вместе!',
+    ],
+  };
+  const STARTER_PAST_EVENT = {
+    football: ['Открытая тренировка команды', 8, 1.5],
+    basketball: ['Товарищеский матч 3×3', 9, 1.5],
+    volunteer: ['Акция помощи студенческому центру', 10, 2],
+    debate: ['Тренировочный раунд АПФ', 7, 1.5],
+    chess: ['Еженедельный блиц-турнир', 6, 1],
+  };
+
+  /* Идемпотентно возвращает все 5 клубов, распределяет каждого студента минимум в 1–2 клуба и наполняет каналы/чаты живыми сообщениями */
+  async function ensureStudentClubs(targetUserId = null) {
+    const db = store();
+    let dirty = false;
+    const now = Date.now();
+    const today = ymd(new Date());
+
+    // 1. Гарантируем наличие всех базовых клубов и ближайших регулярных встреч
+    for (const seed of CLUB_SEED) {
+      let c = db.clubs.find((x) => x.id === seed.id);
+      if (!c) {
+        c = Object.assign({ members: [], since: {}, requests: {}, events: [], posts: [], chat: [] }, JSON.parse(JSON.stringify(seed)));
+        db.clubs.push(c);
+        dirty = true;
+      }
+      if (ensureWeekly(c)) dirty = true;
+    }
+
+    // 2. Закрепляем каждого студента (кто ещё не состоит ни в одном клубе) минимум за 2 клубами (однократно)
+    if (!Array.isArray(db.clubsAutoJoinedV1)) { db.clubsAutoJoinedV1 = []; dirty = true; }
+    const joinedOnce = new Set(db.clubsAutoJoinedV1);
+    const students = (db.users || [])
+      .filter((u) => u && u.role === 'student' && (!targetUserId || u.id === targetUserId))
+      .sort((a, b) => String(a.id).localeCompare(String(b.id)));
+
+    students.forEach((u) => {
+      if (joinedOnce.has(u.id)) return;
+      const slot = joinedOnce.size;
+      const alreadyInAny = db.clubs.some((c) => c.members.includes(u.id));
+      if (!alreadyInAny) {
+        const pair = STARTER_CLUB_PAIRS[slot % STARTER_CLUB_PAIRS.length];
+        for (const cid of pair) {
+          const c = db.clubs.find((x) => x.id === cid);
+          if (c && !c.members.includes(u.id)) {
+            c.members.push(u.id);
+            c.since[u.id] = now - (14 + (slot % 5) * 4) * DAY_MS;
+          }
+        }
+      }
+      joinedOnce.add(u.id);
+      db.clubsAutoJoinedV1.push(u.id);
+      dirty = true;
+    });
+
+    // 3. Добавляем по паре публикаций в канал и сообщений в чат каждого клуба с участниками
+    if (!Array.isArray(db.clubsStarterFeedV1)) { db.clubsStarterFeedV1 = []; dirty = true; }
+    const seeded = new Set(db.clubsStarterFeedV1);
+    const fallbackLead = (c) => {
+      const mgr = (db.users || []).find((u) => canManage(c, u));
+      if (mgr) return mgr.id;
+      const stf = (db.users || []).find((u) => u && u.role === 'staff');
+      if (stf) return stf.id;
+      const tch = (db.users || []).find((u) => u && u.role === 'teacher');
+      if (tch) return tch.id;
+      return c.members[0] || '';
+    };
+
+    for (const c of db.clubs) {
+      const validMembers = (c.members || []).filter((uid) => Boolean(userById(uid)));
+      if (!validMembers.length) continue;
+
+      if (!seeded.has('posts:' + c.id) && c.posts.length < 2) {
+        const by = fallbackLead(c);
+        const texts = STARTER_CLUB_POSTS[c.id] || STARTER_CLUB_POSTS.volunteer;
+        texts.forEach((text, i) => {
+          if (!c.posts.some((p) => p.text === text)) {
+            c.posts.push({ id: nid('cp'), by, text, at: now - (48 - i * 36) * HOUR_MS });
+          }
+        });
+        seeded.add('posts:' + c.id);
+        db.clubsStarterFeedV1.push('posts:' + c.id);
+        dirty = true;
+      }
+
+      if (!seeded.has('chat:' + c.id) && c.chat.length < 2) {
+        const lines = STARTER_CLUB_CHAT[c.id] || STARTER_CLUB_CHAT.volunteer;
+        lines.forEach((text, i) => {
+          if (!c.chat.some((m) => m.text === text)) {
+            const from = validMembers[i % validMembers.length];
+            c.chat.push({ id: nid('cm'), from, text, at: now - (18 - i * 6) * HOUR_MS });
+          }
+        });
+        seeded.add('chat:' + c.id);
+        db.clubsStarterFeedV1.push('chat:' + c.id);
+        dirty = true;
+      }
+
+      if (!seeded.has('hist:' + c.id) && !c.events.some((e) => e.date < today && e.people.length > 0)) {
+        const [title, daysAgo, hours] = STARTER_PAST_EVENT[c.id] || ['Встреча клуба', 7, 1.5];
+        const time = (c.weekly && c.weekly.time) || '16:00';
+        const date = ymd(new Date(now - daysAgo * DAY_MS));
+        c.events.push({
+          id: nid('ev'),
+          title,
+          text: '',
+          date,
+          time,
+          endTime: endOf(time, hours),
+          place: (c.weekly && c.weekly.place) || 'Студенческий центр',
+          limit: 0,
+          hours,
+          people: validMembers.slice(),
+          absent: [],
+          by: null,
+          at: now - (daysAgo + 2) * DAY_MS,
+        });
+        seeded.add('hist:' + c.id);
+        db.clubsStarterFeedV1.push('hist:' + c.id);
+        dirty = true;
+      }
+    }
+
+    if (dirty) await saveDB();
+    return { clubs: db.clubs.length, changed: dirty };
+  }
+
+  const handler = async function clubs(p, req, res, u, body, url) {
     const db = store();
     const today = ymd(new Date());
     if (p === '/api/clubs' && req.method === 'GET') {
+      if (process.env.NODE_ENV !== 'test' && u && u.role === 'student') {
+        const joinedOnce = Array.isArray(db.clubsAutoJoinedV1) ? db.clubsAutoJoinedV1 : [];
+        if (!joinedOnce.includes(u.id)) await ensureStudentClubs(u.id);
+      }
       if (db.clubs.map(ensureWeekly).some(Boolean)) saveDB();
       return ok(res, listView(db, u, today));
     }
@@ -472,6 +661,8 @@ function createClubs(ctx) {
     }
     return feedApi(db, p, req, res, u, body, url, today);
   };
+  handler.ensureStudentClubs = ensureStudentClubs;
+  return handler;
 }
 
 module.exports = { createClubs };

@@ -460,8 +460,9 @@ textarea.inp { resize: vertical; line-height: 1.5; }
 /* ---------- Конференции в стиле Microsoft Teams + Telegram ---------- */
 .cf-side-act { padding: 4px 2px 10px; }
 .cf-create-btn { border-radius: 12px; padding: 10px 14px; }
-.cf-sq svg { width: 22px; height: 22px; }
-.cf-sq.done { opacity: .6; filter: saturate(.4); }
+.cf-sq { width: 46px; height: 46px; border-radius: 13px; flex-shrink: 0; }
+.cf-sq svg { width: 23px; height: 23px; }
+.cf-sq.done { opacity: .92; filter: saturate(.78); }
 .cf-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: #34d399; flex-shrink: 0; box-shadow: 0 0 0 3px rgba(52, 211, 153, .24); animation: cfPulse 1.8s infinite; }
 @keyframes cfPulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: .55; transform: scale(.88); } }
 .cf-live-sub { display: inline-flex; align-items: center; gap: 6px; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
@@ -1379,66 +1380,90 @@ textarea.inp { resize: vertical; line-height: 1.5; }
 .np-bar { position: absolute; left: 0; right: 0; bottom: 0; height: 3px; background: var(--line); }
 .np-bar i { display: block; height: 100%; width: 100%; background: var(--np-color); }
 
-/* ---------- Отчёт посещаемости, запись и просмотр прошедших конференций (в едином стиле KU Message) ---------- */
-.cf-hist-badges { display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; }
-.cf-hist-rec {
-  display: inline-flex; align-items: center; gap: 3px; padding: 2px 7px; border-radius: 999px;
-  font-size: 10.5px; font-weight: 700; flex-shrink: 0;
-  background: color-mix(in srgb, var(--danger) 13%, transparent); color: var(--danger);
+/* ---------- Отчёт посещаемости, запись (скачивание и фоновая загрузка) и организованная история конференций ---------- */
+.cf-hcard { align-items: flex-start; gap: 12px; padding: 11px 12px; }
+.cf-hcard-t { display: flex; flex-direction: column; gap: 4px; min-width: 0; flex: 1; }
+.cf-hcard-sub { display: block; font-size: 12.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: 1.3; }
+.cf-hist-meta-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-top: 2px; }
+.cf-hist-pill {
+  display: inline-flex; align-items: center; gap: 5px; height: 24px; padding: 0 9px;
+  border-radius: 999px; font-size: 11.5px; font-weight: 700; line-height: 1;
+  white-space: nowrap; flex-shrink: 0;
 }
-.cf-hist-rec svg { width: 10px; height: 10px; }
-.cf-hist-att {
-  display: inline-flex; align-items: center; padding: 2px 7px; border-radius: 999px;
-  font-size: 11px; font-weight: 700; flex-shrink: 0;
-  background: var(--accent-soft); color: var(--accent);
-}
-.cf-hist-my {
-  display: inline-flex; align-items: center; padding: 2px 7px; border-radius: 999px;
-  font-size: 10.5px; font-weight: 700; flex-shrink: 0;
-}
-.cf-hist-my.present { background: color-mix(in srgb, var(--ok) 15%, transparent); color: var(--ok); }
-.cf-hist-my.partial { background: color-mix(in srgb, var(--warn) 18%, transparent); color: #b45309; }
-:root[data-mode="dark"] .cf-hist-my.partial { color: #fbbf24; }
-.cf-hist-my.absent { background: var(--hover); color: var(--muted); }
-.row.on .cf-hist-att, .row.on .cf-hist-rec, .row.on .cf-hist-my { background: rgba(255, 255, 255, .2); color: var(--accent-ink); }
+.cf-hist-pill svg { width: 14px; height: 14px; flex-shrink: 0; }
+.cf-hist-pill.rec { background: color-mix(in srgb, var(--accent) 15%, transparent); color: var(--accent); }
+.cf-hist-pill.saving { background: color-mix(in srgb, var(--warn) 18%, transparent); color: #b45309; }
+:root[data-mode="dark"] .cf-hist-pill.saving { color: #fbbf24; }
+.cf-hist-pill.att { background: var(--hover); color: var(--text-2); border: 1px solid var(--line); }
+.cf-hist-pill.muted-pill { background: var(--hover); color: var(--muted); }
+.cf-hist-pill.my.present { background: color-mix(in srgb, var(--ok) 15%, transparent); color: var(--ok); }
+.cf-hist-pill.my.partial { background: color-mix(in srgb, var(--warn) 18%, transparent); color: #b45309; }
+:root[data-mode="dark"] .cf-hist-pill.my.partial { color: #fbbf24; }
+.cf-hist-pill.my.absent { background: var(--hover); color: var(--muted); }
+.row.on .cf-hcard-sub { color: rgba(255, 255, 255, .82); }
+.row.on .cf-hist-pill { background: rgba(255, 255, 255, .2); color: var(--accent-ink); border-color: transparent; }
 @media (max-width: 860px) {
-  .row.on .cf-hist-att { background: var(--accent); color: var(--accent-ink); }
-  .row.on .cf-hist-rec { background: color-mix(in srgb, var(--danger) 15%, transparent); color: var(--danger); }
-  .row.on .cf-hist-my.present { background: color-mix(in srgb, var(--ok) 16%, transparent); color: var(--ok); }
-  .row.on .cf-hist-my.partial { background: color-mix(in srgb, var(--warn) 18%, transparent); color: #b45309; }
-  .row.on .cf-hist-my.absent { background: var(--hover); color: var(--muted); }
+  .row.on .cf-hcard-sub { color: var(--muted); }
+  .row.on .cf-hist-pill.rec { background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--accent); }
+  .row.on .cf-hist-pill.att { background: var(--hover); color: var(--text-2); border-color: var(--line); }
+  .row.on .cf-hist-pill.my.present { background: color-mix(in srgb, var(--ok) 16%, transparent); color: var(--ok); }
+  .row.on .cf-hist-pill.my.partial { background: color-mix(in srgb, var(--warn) 18%, transparent); color: #b45309; }
+  .row.on .cf-hist-pill.my.absent { background: var(--hover); color: var(--muted); }
 }
 
-/* Плеер записи конференции и карточка присутствия студента */
-.cf-rec-sec-h { display: inline-flex; align-items: center; gap: 6px; }
-.cf-rec-sec-h svg { width: 14px; height: 14px; }
-.cf-rec-meta { font-size: 12px; color: var(--muted); font-weight: 600; }
-.cf-rec-card {
-  background: var(--panel); border: 1px solid var(--line); border-radius: 16px;
-  overflow: hidden; box-shadow: var(--shadow);
+/* Компактная карточка скачивания записи и фоновый индикатор загрузки */
+.cf-rec-dl-card {
+  display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
+  padding: 14px 16px; border-radius: 16px;
+  background: var(--panel); border: 1px solid var(--line); box-shadow: var(--shadow);
 }
-.cf-rec-player-wrap {
-  position: relative; width: 100%; aspect-ratio: 16 / 9; background: #0b0e14;
-  display: flex; align-items: center; justify-content: center;
+.cf-rec-dl-card.uploading { border-color: color-mix(in srgb, var(--accent) 42%, var(--line)); }
+.cf-rec-dl-card.err { border-color: color-mix(in srgb, var(--danger) 42%, var(--line)); }
+.cf-rec-file-ic {
+  width: 48px; height: 48px; border-radius: 13px; flex-shrink: 0;
+  display: inline-flex; align-items: center; justify-content: center;
+  background: var(--accent-soft); color: var(--accent);
 }
-.cf-rec-video { width: 100%; height: 100%; display: block; object-fit: contain; background: #0b0e14; }
-.cf-rec-bar {
-  display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
-  padding: 10px 14px; border-top: 1px solid var(--line); background: var(--panel);
-}
-.cf-rec-bar a.btn { text-decoration: none; }
-.cf-rec-del-btn { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 30%, var(--line)); }
+.cf-rec-file-ic svg { width: 24px; height: 24px; }
+.cf-rec-file-ic.uploading { background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--accent); }
+.cf-rec-file-ic.err { background: color-mix(in srgb, var(--danger) 14%, transparent); color: var(--danger); }
+.cf-rec-file-info { flex: 1 1 200px; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.cf-rec-file-info b { font-size: 14.5px; font-weight: 700; color: var(--text); line-height: 1.25; }
+.cf-rec-file-info small { font-size: 12.5px; color: var(--muted); line-height: 1.35; }
+.cf-rec-file-acts { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; flex-shrink: 0; }
+.cf-rec-file-acts a.btn { text-decoration: none; }
+.cf-rec-dl-btn { min-height: 38px; padding: 0 14px; font-weight: 700; }
+.cf-rec-del-btn { min-height: 38px; color: var(--danger); border-color: color-mix(in srgb, var(--danger) 30%, var(--line)); }
 .cf-rec-del-btn:hover { background: color-mix(in srgb, var(--danger) 12%, transparent); }
+.cf-rec-prog { width: 100%; height: 6px; border-radius: 999px; background: var(--hover); overflow: hidden; margin-top: 5px; }
+.cf-rec-prog i { display: block; height: 100%; border-radius: 999px; background: var(--accent); transition: width .22s ease; }
 .cf-rec-empty {
   display: flex; align-items: center; gap: 10px; padding: 13px 15px; border-radius: 14px;
   background: var(--panel); border: 1px dashed var(--line); color: var(--muted); font-size: 13px;
 }
 .cf-rec-empty svg { width: 18px; height: 18px; flex-shrink: 0; opacity: .75; }
 
+/* Плавающая плашка фоновой загрузки записи, если преподаватель ушёл на другой экран */
+.cf-up-float {
+  position: fixed; right: 18px; bottom: 18px; z-index: 75;
+  display: flex; align-items: center; gap: 11px;
+  width: min(310px, calc(100vw - 28px)); padding: 11px 14px; border-radius: 14px;
+  background: var(--panel); color: var(--text); border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--line));
+  box-shadow: var(--pop);
+}
+.cf-up-ic {
+  width: 34px; height: 34px; border-radius: 10px; flex-shrink: 0;
+  background: var(--accent-soft); color: var(--accent);
+  display: inline-flex; align-items: center; justify-content: center;
+}
+.cf-up-ic svg { width: 18px; height: 18px; }
+.cf-up-meta { flex: 1; min-width: 0; }
+.cf-up-meta b { display: block; font-size: 12.5px; font-weight: 700; }
+
 .cf-stu-att-card { display: flex; flex-direction: column; gap: 12px; }
 .cf-stu-kpis { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
-.cf-stu-acts { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
-.cf-stu-acts .cf-act-tag { height: 28px; padding: 0 10px; font-size: 12px; border-radius: 999px; background: var(--panel); border: 1px solid var(--line); }
+.cf-stu-acts { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; }
+.cf-stu-acts .cf-act-tag { height: 30px; padding: 0 11px; font-size: 12.5px; border-radius: 999px; background: var(--panel); border: 1px solid var(--line); }
 
 .cf-rep-head-acts { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
 .cf-rep-body { background: var(--bg); padding: 18px 20px 32px; overflow: auto; }
@@ -1520,12 +1545,12 @@ textarea.inp { resize: vertical; line-height: 1.5; }
 :root[data-mode="dark"] .cf-st-pill.partial { color: #fbbf24; }
 .cf-st-pill.absent { background: color-mix(in srgb, var(--danger) 13%, transparent); color: var(--danger); }
 
-.cf-rep-acts { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; justify-content: flex-end; }
+.cf-rep-acts { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; justify-content: flex-end; }
 .cf-act-tag {
-  display: inline-flex; align-items: center; gap: 3px; height: 22px; padding: 0 6px;
-  border-radius: 6px; background: var(--hover); color: var(--text-2); font-size: 11px; font-weight: 600;
+  display: inline-flex; align-items: center; gap: 4px; height: 26px; padding: 0 8px;
+  border-radius: 8px; background: var(--hover); color: var(--text-2); font-size: 11.5px; font-weight: 600;
 }
-.cf-act-tag svg { width: 12px; height: 12px; }
+.cf-act-tag svg { width: 14px; height: 14px; }
 .cf-act-tag.hand { background: rgba(245, 158, 11, .16); color: #b45309; }
 :root[data-mode="dark"] .cf-act-tag.hand { color: #fbbf24; }
 
@@ -1552,8 +1577,10 @@ textarea.inp { resize: vertical; line-height: 1.5; }
   .cf-stu-kpis { grid-template-columns: 1fr; gap: 8px; }
   .cf-kpi { padding: 11px 12px; }
   .cf-kpi-val { font-size: 18px; }
-  .cf-rec-bar { padding: 10px 12px; }
-  .cf-rec-bar .btn { flex: 1 1 auto; justify-content: center; min-height: 40px; }
+  .cf-rec-dl-card { padding: 12px 13px; gap: 11px; }
+  .cf-rec-file-acts { width: 100%; }
+  .cf-rec-file-acts .btn { flex: 1 1 auto; justify-content: center; min-height: 42px; }
+  .cf-up-float { left: 12px; right: 12px; width: auto; bottom: calc(70px + env(safe-area-inset-bottom)); }
   .cf-rep-head-acts .btn span { display: none; }
   .cf-rep-head-acts .btn { padding: 8px 10px; min-height: 36px; }
   .cf-rep-row { flex-wrap: wrap; align-items: flex-start; padding: 11px 12px; }

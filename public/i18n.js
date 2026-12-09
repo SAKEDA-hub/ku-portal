@@ -1553,6 +1553,23 @@ const I18N = {
   'Превышена квота хранения записей конференций': ['Conference recording storage quota exceeded', 'Конференция жазбаларын сақтау квотасы толды'],
   'Нет доступа к этой записи': ['No access to this recording', 'Бұл жазбаға рұқсат жоқ'],
   'Нет доступа к этой конференции': ['No access to this conference', 'Бұл конференцияға рұқсат жоқ'],
+  'Запись загружается в фоне': ['Recording is uploading in the background', 'Жазба фондық режимде жүктелуде'],
+  'Сохраняем запись в фоне…': ['Saving recording in the background…', 'Жазба фондық режимде сақталуда…'],
+  'Конференция уже завершена, можно продолжать работу': ['The conference has already ended, you can continue working', 'Конференция аяқталды, жұмысты жалғастыра беруге болады'],
+  'Не удалось загрузить запись на сервер': ['Failed to upload recording to server', 'Жазбаны серверге жүктеу мүмкін болмады'],
+  'Запись сохранена в браузере — попробуйте повторить загрузку или скачайте файл напрямую.': ['The recording is kept in your browser — retry upload or save the file locally.', 'Жазба браузерде сақталған — қайта жүктеп көріңіз немесе файлды тікелей сақтаңыз.'],
+  'Повторить загрузку': ['Retry upload', 'Жүктеуді қайталау'],
+  'Сохранить на устройство': ['Save to device', 'Құрылғыға сақтау'],
+  'Готово к скачиванию': ['Ready to download', 'Жүктеуге дайын'],
+  'Запись обрабатывается': ['Recording is being processed', 'Жазба өңделуде'],
+  'Преподаватель завершает сохранение — файл скоро появится для скачивания.': ['The teacher is finishing the upload — the file will be ready to download soon.', 'Оқытушы сақтауды аяқтауда — файл жақында жүктеуге дайын болады.'],
+  'Конференция завершится сразу, а запись автоматически сохранится в фоне и станет доступна для скачивания.': ['The conference will end right away while the recording uploads in the background for download.', 'Конференция бірден аяқталады, ал жазба фондық режимде сақталып жүктеуге қолжетімді болады.'],
+  'Конференция завершена — запись сохраняется в фоне': ['Conference ended — recording is saving in the background', 'Конференция аяқталды — жазба фондық режимде сақталуда'],
+  'Сохранение записи в фоне': ['Saving recording in background', 'Жазбаны фондық сақтау'],
+  'Запись конференции сохранена и доступна для скачивания': ['Conference recording saved and ready to download', 'Конференция жазбасы сақталды және жүктеуге дайын'],
+  'Запись остановлена — сохраняем в фоне…': ['Recording stopped — saving in the background…', 'Жазба тоқтатылды — фондық режимде сақталуда…'],
+  'Загрузка записи прервана': ['Recording upload was aborted', 'Жазбаны жүктеу үзілді'],
+  'Запись превышает лимит 500 МБ': ['Recording exceeds the 500 MB limit', 'Жазба 500 МБ шегінен асып кетті'],
 };
 
 const I18N_MISSING = new Set();
