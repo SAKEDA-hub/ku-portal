@@ -619,10 +619,23 @@ async function handleRequest(req, res) {
 
   if (!p.startsWith('/api/')) return serveStatic(req, res, url);
 
+  // Потоковая загрузка и просмотр видеозаписей конференций (бинарный поток без base64 и без 1 МБ JSON-лимита;
+  // GET/HEAD поддерживают одноразовый подписанный ticket ?t=... для <video src> с Range-запросами).
+  const isConfRecordingUpload = p === '/api/message/conf/recording' && req.method === 'POST';
+  const isConfRecordingStream = /^\/api\/message\/conf\/recording\/[a-f0-9]{24}$/.test(p) && (req.method === 'GET' || req.method === 'HEAD');
+  if (isConfRecordingStream) {
+    const uStream = userOf(req);
+    if (await messages(p, req, res, uStream, {}, url) !== false) return;
+    return bad(res, 404, 'Не найдено');
+  }
+
   // загрузка файла приходит в base64 (+~37%), остальные запросы — до 1 МБ
   const bodyLimit = p === '/api/files' ? Math.ceil(MAX_FILE_BYTES * 1.4) + 1000 : 1e6;
-  if (p === '/api/files' && !userOf(req)) return bad(res, 401, 'Не авторизован');
-  const body = ['POST', 'PUT', 'PATCH'].includes(req.method) ? await readJson(req, bodyLimit) : {};
+  if ((p === '/api/files' || isConfRecordingUpload) && !userOf(req)) {
+    req.resume();
+    return bad(res, 401, 'Не авторизован');
+  }
+  const body = (!isConfRecordingUpload && ['POST', 'PUT', 'PATCH'].includes(req.method)) ? await readJson(req, bodyLimit) : {};
   const u = userOf(req);
 
     /* ---------- Аутентификация ---------- */

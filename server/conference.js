@@ -7,10 +7,13 @@
  * демонстрацией экрана (преподаватель всегда + выдача/отзыв прав студентам), «поднять руку» и чат эфира.
  */
 const crypto = require('node:crypto');
+const fs = require('node:fs');
+const path = require('node:path');
 
 const MODES = new Set(['audio_lecture', 'practice', 'video']);
 const SIGNAL_TYPES = new Set(['offer', 'answer', 'ice', 'ice_batch', 'meta']);
 const REACTIONS = new Set(['👍', '👏', '❤️', '🔥', '❓']);
+const RECORDING_MIMES = new Set(['video/webm', 'video/mp4', 'audio/webm', 'audio/mp4', 'audio/ogg']);
 const MAX_TITLE = 140;
 const MAX_CHAT = 800;
 const MAX_CHAT_HISTORY = 120;
@@ -20,6 +23,34 @@ const MAX_SIGNAL_BYTES = 64 * 1024;
 const MAX_PENDING_SIGNALS = 64;
 const PENDING_SIGNAL_TTL_MS = 20_000;
 const STALE_PEER_MS = 45_000;
+const MAX_RECORDING_BYTES = 150 * 1024 * 1024;
+const MAX_TOTAL_RECORDINGS_BYTES = 1536 * 1024 * 1024;
+const RECORDING_TICKET_TTL_MS = 2 * 60 * 60 * 1000;
+
+function normalizeRecMime(raw) {
+  const base = String(raw || '').split(';')[0].trim().toLowerCase();
+  return RECORDING_MIMES.has(base) ? base : '';
+}
+
+function hasValidMediaMagic(buf, mime) {
+  if (!buf || buf.length < 4) return false;
+  if (mime === 'video/webm' || mime === 'audio/webm') {
+    return buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3;
+  }
+  if (mime === 'video/mp4' || mime === 'audio/mp4') {
+    return buf.length >= 8 && buf.toString('ascii', 4, 8) === 'ftyp';
+  }
+  if (mime === 'audio/ogg') {
+    return buf.toString('ascii', 0, 4) === 'OggS';
+  }
+  return false;
+}
+
+function recExtOf(mime) {
+  if (mime === 'video/mp4' || mime === 'audio/mp4') return 'mp4';
+  if (mime === 'audio/ogg') return 'ogg';
+  return 'webm';
+}
 
 const ICE_SERVERS = (() => {
   if (process.env.KU_ICE_SERVERS) {
@@ -43,7 +74,271 @@ const ICE_SERVERS = (() => {
 const clip = (s, n) => String(s == null ? '' : s).trim().slice(0, n);
 
 function createConferences(ctx) {
-  const { access, spacesOf, notifySubject, subjName, teacherFio, getDB, saveDB, notifyUsers, markDirty } = ctx;
+  const { access, spacesOf, notifySubject, subjName, teacherFio, getDB, saveDB, notifyUsers, markDirty, RECORDINGS_DIR } = ctx;
+  const recDir = RECORDINGS_DIR || '';
+  if (recDir && !fs.existsSync(recDir)) {
+    try { fs.mkdirSync(recDir, { recursive: true, mode: 0o700 }); } catch {}
+  }
+  // Временные подписанные билеты для <video src> с Range-запросами (не раскрывают Bearer-токен сеанса)
+  const recordingTickets = new Map(); // ticket -> { recId, confId, userId, exp }
+
+  function recordingPath(recId) {
+    if (!recDir || !/^[a-f0-9]{24}$/.test(String(recId || ''))) return '';
+    return path.join(recDir, recId);
+  }
+
+  function removeRecordingFile(rec) {
+    if (!rec || !rec.id) return;
+    for (const [tk, meta] of recordingTickets.entries()) {
+      if (meta && meta.recId === rec.id) recordingTickets.delete(tk);
+    }
+    const p = recordingPath(rec.id);
+    if (p) {
+      try { if (fs.existsSync(p)) fs.unlinkSync(p); } catch {}
+    }
+  }
+
+  function totalRecordingsBytes() {
+    let total = 0;
+    const seen = new Set();
+    for (const r of live.values()) {
+      if (r.recording && r.recording.id && !seen.has(r.recording.id)) {
+        seen.add(r.recording.id);
+        total += Number(r.recording.size) || 0;
+      }
+    }
+    for (const h of historyStore()) {
+      if (h.recording && h.recording.id && !seen.has(h.recording.id)) {
+        seen.add(h.recording.id);
+        total += Number(h.recording.size) || 0;
+      }
+    }
+    return total;
+  }
+
+  function issueRecordingTicket(rec, confId, userId) {
+    if (!rec || !rec.id) return null;
+    const now = Date.now();
+    if (recordingTickets.size > 400) {
+      for (const [k, v] of recordingTickets.entries()) {
+        if (!v || v.exp <= now) recordingTickets.delete(k);
+      }
+    }
+    const ticket = crypto.randomBytes(24).toString('hex');
+    recordingTickets.set(ticket, { recId: rec.id, confId, userId, exp: now + RECORDING_TICKET_TTL_MS });
+    return {
+      id: rec.id,
+      mime: rec.mime,
+      size: rec.size,
+      durationMs: rec.durationMs || 0,
+      createdAt: rec.createdAt || 0,
+      url: `/api/message/conf/recording/${rec.id}?t=${ticket}`
+    };
+  }
+
+  function findRecordingOwner(recId) {
+    for (const r of live.values()) {
+      if (r.recording && r.recording.id === recId) return { target: r, isLive: true };
+    }
+    for (const h of historyStore()) {
+      if (h.recording && h.recording.id === recId) return { target: h, isLive: false };
+    }
+    return null;
+  }
+
+  function canAccessHistory(u, h) {
+    if (!u || !h || u.role === 'staff') return false;
+    if (u.id === h.teacherId) return true;
+    if (u.role !== 'student') return false;
+    const a = access(u, h.ch);
+    if (a && a.ok) return true;
+    if (Array.isArray(h.groups) && u.group && h.groups.includes(u.group)) return true;
+    if (Array.isArray(h.students) && h.students.some(s => s.userId === u.id)) return true;
+    return false;
+  }
+
+  function buildStudentReport(h, u) {
+    const mine = Array.isArray(h.students) ? h.students.find(s => s.userId === u.id) : null;
+    return {
+      id: h.id,
+      ch: h.ch,
+      subjectId: h.subjectId,
+      subjectTitle: h.subjectTitle,
+      teacherFio: h.teacherFio,
+      title: h.title,
+      mode: h.mode,
+      status: 'ended',
+      createdAt: h.createdAt,
+      endedAt: h.endedAt,
+      durationMs: h.durationMs || Math.max(0, (h.endedAt || 0) - (h.createdAt || 0)),
+      allowRecording: h.allowRecording !== false,
+      recording: h.recording ? issueRecordingTicket(h.recording, h.id, u.id) : null,
+      myAttendance: mine ? {
+        status: mine.status,
+        firstJoinedAt: mine.firstJoinedAt || 0,
+        lastLeftAt: mine.lastLeftAt || 0,
+        totalMs: mine.totalMs || 0,
+        stayPct: mine.stayPct || 0,
+        joinCount: mine.joinCount || 0,
+        hadMic: Boolean(mine.hadMic),
+        hadCam: Boolean(mine.hadCam),
+        hadScreen: Boolean(mine.hadScreen),
+        handsRaised: mine.handsRaised || 0,
+        chatCount: mine.chatCount || 0
+      } : {
+        status: 'absent',
+        firstJoinedAt: 0,
+        lastLeftAt: 0,
+        totalMs: 0,
+        stayPct: 0,
+        joinCount: 0,
+        hadMic: false,
+        hadCam: false,
+        hadScreen: false,
+        handsRaised: 0,
+        chatCount: 0
+      }
+    };
+  }
+
+  function streamRecordingFile(req, res, rec, title, forceDownload) {
+    const filePath = recordingPath(rec.id);
+    if (!filePath || !fs.existsSync(filePath)) return bad(res, 404, 'Файл записи не найден');
+    let stat;
+    try { stat = fs.statSync(filePath); } catch { return bad(res, 404, 'Файл записи не найден'); }
+    const total = stat.size;
+    const safeTitle = clip(title || 'conference', 80).replace(/[\\/:*?"<>|\x00-\x1f]/g, '_') || 'conference';
+    const fileName = `${safeTitle}.${recExtOf(rec.mime)}`;
+    const baseHeaders = {
+      'Content-Type': rec.mime || 'video/webm',
+      'Accept-Ranges': 'bytes',
+      'X-Content-Type-Options': 'nosniff',
+      'Cache-Control': 'private, no-store',
+      'Content-Disposition': `${forceDownload ? 'attachment' : 'inline'}; filename*=UTF-8''${encodeURIComponent(fileName)}`
+    };
+    const rangeHdr = String(req.headers.range || '');
+    if (rangeHdr && total > 0) {
+      const m = /^bytes=(\d*)-(\d*)$/.exec(rangeHdr.trim());
+      if (!m || (!m[1] && !m[2])) {
+        res.writeHead(416, { 'Content-Range': `bytes */${total}` });
+        res.end();
+        return true;
+      }
+      let start = m[1] ? Number(m[1]) : Math.max(0, total - Number(m[2]));
+      let end = m[2] ? Math.min(total - 1, Number(m[2])) : total - 1;
+      if (!m[1]) end = total - 1;
+      if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= total || end < start) {
+        res.writeHead(416, { 'Content-Range': `bytes */${total}` });
+        res.end();
+        return true;
+      }
+      const chunkLen = end - start + 1;
+      res.writeHead(206, Object.assign({}, baseHeaders, {
+        'Content-Range': `bytes ${start}-${end}/${total}`,
+        'Content-Length': chunkLen
+      }));
+      if (req.method === 'HEAD') { res.end(); return true; }
+      fs.createReadStream(filePath, { start, end }).on('error', () => res.destroy()).pipe(res);
+      return true;
+    }
+    res.writeHead(200, Object.assign({}, baseHeaders, { 'Content-Length': total }));
+    if (req.method === 'HEAD') { res.end(); return true; }
+    fs.createReadStream(filePath).on('error', () => res.destroy()).pipe(res);
+    return true;
+  }
+
+  function saveUploadedRecording(req, res, target, isLive, confId, mime, durationMs, u) {
+    if (!recDir) return bad(res, 500, 'Хранилище записей не настроено');
+    const recId = crypto.randomBytes(12).toString('hex');
+    const tmpPath = path.join(recDir, recId + '.tmp');
+    const finalPath = path.join(recDir, recId);
+    const maxLen = MAX_RECORDING_BYTES;
+    const declared = Number(req.headers['content-length'] || 0);
+    if (declared > maxLen) {
+      req.resume();
+      return bad(res, 413, 'Запись превышает лимит 150 МБ');
+    }
+    return new Promise((resolve) => {
+      let settled = false;
+      let written = 0;
+      const headChunks = [];
+      let headLen = 0;
+      const ws = fs.createWriteStream(tmpPath, { flags: 'wx', mode: 0o600 });
+      const fail = (code, msg) => {
+        if (settled) return;
+        settled = true;
+        try { ws.destroy(); } catch {}
+        try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch {}
+        req.resume();
+        bad(res, code, msg);
+        resolve(true);
+      };
+      ws.on('error', () => fail(500, 'Не удалось сохранить запись'));
+      req.on('aborted', () => fail(400, 'Загрузка записи прервана'));
+      req.on('error', () => fail(400, 'Ошибка чтения потока записи'));
+      req.on('data', (chunk) => {
+        if (settled) return;
+        written += chunk.length;
+        if (written > maxLen) return fail(413, 'Запись превышает лимит 150 МБ');
+        if (headLen < 16) {
+          headChunks.push(chunk);
+          headLen += chunk.length;
+        }
+        if (!ws.write(chunk)) req.pause();
+      });
+      ws.on('drain', () => { if (!settled) req.resume(); });
+      req.on('end', () => {
+        if (settled) return;
+        ws.end();
+      });
+      ws.on('finish', () => {
+        if (settled) return;
+        if (written < 16) return fail(400, 'Пустая запись конференции');
+        const head = Buffer.concat(headChunks);
+        if (!hasValidMediaMagic(head, mime)) {
+          return fail(400, 'Неподдерживаемый формат записи');
+        }
+        const prevSize = target.recording ? (Number(target.recording.size) || 0) : 0;
+        if (totalRecordingsBytes() - prevSize + written > MAX_TOTAL_RECORDINGS_BYTES) {
+          return fail(413, 'Превышена квота хранения записей конференций');
+        }
+        try {
+          fs.renameSync(tmpPath, finalPath);
+        } catch {
+          return fail(500, 'Не удалось завершить сохранение записи');
+        }
+        if (target.recording && target.recording.id !== recId) {
+          removeRecordingFile(target.recording);
+        }
+        const rec = {
+          id: recId,
+          mime,
+          size: written,
+          durationMs: Math.max(0, Math.round(Number(durationMs) || 0)),
+          createdAt: Date.now()
+        };
+        target.recording = rec;
+        if (isLive) {
+          target.recordingActive = false;
+          target.recordingStartedAt = 0;
+          broadcast(target.id, 'conf_update', {
+            confId: target.id,
+            allowStudentScreen: target.allowStudentScreen,
+            screenAllowedIds: [...target.screenAllowedIds],
+            allowRecording: target.allowRecording !== false,
+            recordingActive: false,
+            recordingStartedAt: 0,
+            hasRecording: true
+          });
+        } else {
+          persistHistory();
+        }
+        settled = true;
+        ok(res, { recording: issueRecordingTicket(rec, confId, u.id) });
+        resolve(true);
+      });
+    });
+  }
 
   // Конференции живут в оперативной памяти: отвечаем сразу, не блокируя WebRTC-сигналинг очередью записи PostgreSQL
   function writeJsonNow(res, code, obj) {
@@ -269,6 +564,8 @@ function createConferences(ctx) {
       endedAt,
       durationMs,
       peakParticipants: r.peakParticipants || 0,
+      allowRecording: r.allowRecording !== false,
+      recording: r.recording ? { ...r.recording } : null,
       stats: {
         durationMs,
         invitedCount,
@@ -291,6 +588,7 @@ function createConferences(ctx) {
 
   function historyListItem(h, viewer) {
     const canViewReport = Boolean(viewer && viewer.role === 'teacher' && viewer.id === h.teacherId);
+    const isStudentViewer = Boolean(viewer && viewer.role === 'student' && canAccessHistory(viewer, h));
     const base = {
       id: h.id,
       ch: h.ch,
@@ -306,10 +604,18 @@ function createConferences(ctx) {
       endedAt: h.endedAt,
       durationMs: h.durationMs || Math.max(0, (h.endedAt || 0) - (h.createdAt || 0)),
       peakParticipants: h.peakParticipants || 0,
-      hasReport: canViewReport
+      hasReport: canViewReport,
+      canView: canViewReport || isStudentViewer,
+      allowRecording: h.allowRecording !== false,
+      hasRecording: Boolean(h.recording && h.recording.id)
     };
     if (canViewReport && h.stats) {
       base.stats = h.stats;
+    } else if (isStudentViewer) {
+      const mine = Array.isArray(h.students) ? h.students.find(s => s.userId === viewer.id) : null;
+      base.myAttendance = mine
+        ? { status: mine.status, totalMs: mine.totalMs || 0, stayPct: mine.stayPct || 0 }
+        : { status: 'absent', totalMs: 0, stayPct: 0 };
     }
     return base;
   }
@@ -363,6 +669,11 @@ function createConferences(ctx) {
       mode: r.mode,
       status: r.status,
       allowStudentScreen: Boolean(r.allowStudentScreen),
+      allowRecording: r.allowRecording !== false,
+      autoRecord: Boolean(r.allowRecording !== false && r.autoRecord),
+      recordingActive: Boolean(r.recordingActive),
+      recordingStartedAt: r.recordingActive ? (r.recordingStartedAt || 0) : 0,
+      hasRecording: Boolean(r.recording && r.recording.id),
       screenAllowedIds: [...r.screenAllowedIds],
       canShareScreen,
       isHost,
@@ -430,7 +741,12 @@ function createConferences(ctx) {
     live.delete(r.id);
     const list = historyStore();
     list.unshift(summary);
-    if (list.length > MAX_CONF_HISTORY) list.length = MAX_CONF_HISTORY;
+    if (list.length > MAX_CONF_HISTORY) {
+      const dropped = list.splice(MAX_CONF_HISTORY);
+      for (const item of dropped) {
+        if (item && item.recording) removeRecordingFile(item.recording);
+      }
+    }
     persistHistory();
     return summary;
   }
@@ -461,7 +777,82 @@ function createConferences(ctx) {
 
   async function handle(p, req, res, u, body, url) {
     if (!p.startsWith('/api/message/conf')) return false;
+
+    // --- Потоковый просмотр/скачивание записи конференции (Range 206, подписанный билет ?t=... ИЛИ Bearer-токен) ---
+    const recMatch = /^\/api\/message\/conf\/recording\/([a-f0-9]{24})$/.exec(p);
+    if (recMatch && (req.method === 'GET' || req.method === 'HEAD')) {
+      const recId = recMatch[1];
+      const ticket = String((url && url.searchParams.get('t')) || '').trim();
+      const found = findRecordingOwner(recId);
+      if (!found || !found.target || !found.target.recording) return bad(res, 404, 'Запись не найдена');
+      let allowed = false;
+      if (ticket) {
+        const meta = recordingTickets.get(ticket);
+        if (meta && meta.recId === recId && meta.exp > Date.now()) {
+          allowed = true;
+        } else if (meta && meta.exp <= Date.now()) {
+          recordingTickets.delete(ticket);
+        }
+      }
+      if (!allowed && u) {
+        allowed = found.isLive ? canAccessRoom(u, found.target) : canAccessHistory(u, found.target);
+      }
+      if (!allowed) return bad(res, u ? 403 : 401, u ? 'Нет доступа к этой записи' : 'Не авторизован');
+      const forceDownload = Boolean(url && url.searchParams.get('download') === '1');
+      return streamRecordingFile(req, res, found.target.recording, found.target.title, forceDownload);
+    }
+
+    if (!u) return bad(res, 401, 'Не авторизован');
     if (u.role === 'staff') return bad(res, 403, 'Конференции доступны преподавателям и студентам');
+
+    // --- Загрузка видеозаписи конференции (только преподаватель-организатор, если запись не отключена) ---
+    if (p === '/api/message/conf/recording' && req.method === 'POST') {
+      if (u.role !== 'teacher') { req.resume(); return bad(res, 403, 'Сохранять запись может только преподаватель'); }
+      const confId = String((url && url.searchParams.get('id')) || '').trim();
+      const durationMs = Number((url && url.searchParams.get('durationMs')) || 0);
+      const mime = normalizeRecMime((url && url.searchParams.get('mime')) || req.headers['content-type']);
+      if (!confId) { req.resume(); return bad(res, 400, 'Укажите конференцию'); }
+      if (!mime) { req.resume(); return bad(res, 400, 'Неподдерживаемый формат записи'); }
+      const liveRoom = live.get(confId);
+      const histItem = liveRoom ? null : historyStore().find(h => h.id === confId);
+      const target = liveRoom || histItem;
+      if (!target) { req.resume(); return bad(res, 404, 'Конференция не найдена'); }
+      if (target.teacherId !== u.id) { req.resume(); return bad(res, 403, 'Нет доступа к чужой конференции'); }
+      if (target.allowRecording === false) { req.resume(); return bad(res, 403, 'Запись для этой конференции отключена'); }
+      return saveUploadedRecording(req, res, target, Boolean(liveRoom), confId, mime, durationMs, u);
+    }
+
+    // --- Удаление записи конференции преподавателем ---
+    if (p === '/api/message/conf/recording/delete' && req.method === 'POST') {
+      if (u.role !== 'teacher') return bad(res, 403, 'Удалять запись может только преподаватель');
+      const confId = String(body.confId || '').trim();
+      if (!confId) return bad(res, 400, 'Укажите конференцию');
+      const liveRoom = live.get(confId);
+      const histItem = liveRoom ? null : historyStore().find(h => h.id === confId);
+      const target = liveRoom || histItem;
+      if (!target) return bad(res, 404, 'Конференция не найдена');
+      if (target.teacherId !== u.id) return bad(res, 403, 'Нет доступа к чужой конференции');
+      if (target.recording) {
+        removeRecordingFile(target.recording);
+        target.recording = null;
+      }
+      if (liveRoom) {
+        liveRoom.recordingActive = false;
+        liveRoom.recordingStartedAt = 0;
+        broadcast(liveRoom.id, 'conf_update', {
+          confId: liveRoom.id,
+          allowStudentScreen: liveRoom.allowStudentScreen,
+          screenAllowedIds: [...liveRoom.screenAllowedIds],
+          allowRecording: liveRoom.allowRecording !== false,
+          recordingActive: false,
+          recordingStartedAt: 0,
+          hasRecording: false
+        });
+      } else {
+        persistHistory();
+      }
+      return ok(res, { ok: true });
+    }
 
     // --- Список активных и завершённых конференций ---
     if (p === '/api/message/conf/list' && req.method === 'GET') {
@@ -472,21 +863,33 @@ function createConferences(ctx) {
         .sort((a, b) => b.createdAt - a.createdAt)
         .map(r => roomSummary(r, u));
       const historyList = historyStore()
-        .filter(r => r.teacherId === u.id || allowedCh.has(r.ch))
+        .filter(h => h.teacherId === u.id || allowedCh.has(h.ch) || canAccessHistory(u, h))
         .slice(0, 30)
         .map(h => historyListItem(h, u));
       return ok(res, { active: activeList, history: historyList });
     }
 
-    // --- Подробный отчёт посещаемости завершённой конференции (только преподаватель-организатор) ---
+    // --- Просмотр завершённой конференции:
+    //     преподаватель-организатор — полный отчёт посещаемости + запись;
+    //     студент предмета — ТОЛЬКО запись конференции и своё собственное время присутствия (без данных других студентов!) ---
     if (p === '/api/message/conf/report' && req.method === 'GET') {
-      if (u.role !== 'teacher') return bad(res, 403, 'Отчёт о посещаемости доступен только преподавателю');
       const confId = String(url.searchParams.get('id') || '').trim();
       if (!confId) return bad(res, 400, 'Укажите конференцию');
       const found = historyStore().find(h => h.id === confId);
       if (!found) return bad(res, 404, 'Отчёт по этой конференции не найден');
-      if (found.teacherId !== u.id) return bad(res, 403, 'Нет доступа к отчёту чужой конференции');
-      return ok(res, { report: found });
+      if (u.role === 'teacher') {
+        if (found.teacherId !== u.id) return bad(res, 403, 'Нет доступа к отчёту чужой конференции');
+        const report = Object.assign({}, found, {
+          allowRecording: found.allowRecording !== false,
+          recording: found.recording ? issueRecordingTicket(found.recording, found.id, u.id) : null
+        });
+        return ok(res, { role: 'teacher', report });
+      }
+      if (u.role === 'student') {
+        if (!canAccessHistory(u, found)) return bad(res, 403, 'Нет доступа к этой конференции');
+        return ok(res, { role: 'student', report: buildStudentReport(found, u) });
+      }
+      return bad(res, 403, 'Нет доступа');
     }
 
     // --- Создание конференции (только преподаватель своего предмета) ---
@@ -507,6 +910,8 @@ function createConferences(ctx) {
       const space = spacesOf(u).find(s => s.id === ch);
       const groups = space ? space.groups : [];
       const id = 'conf-' + crypto.randomBytes(6).toString('hex');
+      const allowRecording = body.allowRecording !== false;
+      const autoRecord = Boolean(allowRecording && body.autoRecord);
       const room = {
         id,
         ch,
@@ -519,6 +924,11 @@ function createConferences(ctx) {
         mode,
         status: 'live',
         allowStudentScreen: Boolean(body.allowStudentScreen),
+        allowRecording,
+        autoRecord,
+        recordingActive: false,
+        recordingStartedAt: 0,
+        recording: null,
         screenAllowedIds: new Set(),
         createdAt: Date.now(),
         endedAt: 0,
@@ -710,6 +1120,13 @@ function createConferences(ctx) {
             broadcast(r.id, 'peer_state', { confId: r.id, peer: peerPublic(peer) });
           }
         }
+      } else if (action === 'set_recording') {
+        const wantOn = Boolean(body.on);
+        if (wantOn && r.allowRecording === false) {
+          return bad(res, 403, 'Запись для этой конференции отключена');
+        }
+        r.recordingActive = wantOn;
+        r.recordingStartedAt = wantOn ? Date.now() : 0;
       } else {
         return bad(res, 400, 'Неизвестное действие');
       }
@@ -717,7 +1134,11 @@ function createConferences(ctx) {
       broadcast(r.id, 'conf_update', {
         confId: r.id,
         allowStudentScreen: r.allowStudentScreen,
-        screenAllowedIds: [...r.screenAllowedIds]
+        screenAllowedIds: [...r.screenAllowedIds],
+        allowRecording: r.allowRecording !== false,
+        recordingActive: Boolean(r.recordingActive),
+        recordingStartedAt: r.recordingActive ? (r.recordingStartedAt || 0) : 0,
+        hasRecording: Boolean(r.recording && r.recording.id)
       });
       return ok(res, { room: roomSummary(r, u) });
     }
@@ -729,7 +1150,10 @@ function createConferences(ctx) {
       if (!r) return bad(res, 404, 'Конференция не найдена');
       if (u.id !== r.teacherId) return bad(res, 403, 'Завершить конференцию может только преподаватель');
       const summary = finishRoom(r, 'host_ended');
-      return ok(res, { summary });
+      const withRec = Object.assign({}, summary, {
+        recording: summary.recording ? issueRecordingTicket(summary.recording, summary.id, u.id) : null
+      });
+      return ok(res, { summary: withRec });
     }
 
     // --- Чат внутри конференции ---

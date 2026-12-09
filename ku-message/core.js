@@ -70,6 +70,9 @@ const I = {
   sliders: '<path d="M4 7h16M4 17h16M9 4.5v5M15 14.5v5"/>',
   more: '<circle cx="6" cy="12" r="1.7" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.7" fill="currentColor" stroke="none"/><circle cx="18" cy="12" r="1.7" fill="currentColor" stroke="none"/>',
   flipCam: '<path d="M4 9a7 7 0 0 1 12.6-3.2L19 8M20 4v4h-4"/><path d="M20 15a7 7 0 0 1-12.6 3.2L5 16M4 20v-4h4"/>',
+  rec: '<circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3.6" fill="currentColor" stroke="none"/>',
+  play: '<polygon points="8 5.5 19 12 8 18.5" fill="currentColor" stroke="none"/>',
+  download: '<path d="M12 4.5v10.5M7.5 11.5 12 16l4.5-4.5M5 19.5h14"/>',
 };
 function svg(name) { return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">${I[name] || ''}</svg>`; }
 

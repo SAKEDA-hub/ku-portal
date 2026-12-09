@@ -30,6 +30,8 @@ function createMessages(ctx) {
   const assigned = ctx.teacherGroups || (() => []); // группы, закреплённые за преподавателем в админ-панели
   const UPLOADS = path.join(FILE_STORAGE || DATA, 'uploads');
   if (!fs.existsSync(UPLOADS)) fs.mkdirSync(UPLOADS, { recursive: true, mode: 0o700 });
+  const RECORDINGS_DIR = path.join(FILE_STORAGE || DATA, 'conf-recordings');
+  if (!fs.existsSync(RECORDINGS_DIR)) fs.mkdirSync(RECORDINGS_DIR, { recursive: true, mode: 0o700 });
 
   function store() {
     const db = getDB();
@@ -190,7 +192,7 @@ function createMessages(ctx) {
   const pubTask = (t) => ({ id: t.id, title: t.title, text: t.text, due: t.due, file: t.file || null, at: t.at, edited: t.edited || null });
 
   /* ------------------------------ Ответы ------------------------------ */
-  const conferences = createConferences({ ok, bad, access, spacesOf, notifySubject, subjName, teacherFio, getDB, saveDB, notifyUsers, markDirty });
+  const conferences = createConferences({ ok, bad, access, spacesOf, notifySubject, subjName, teacherFio, getDB, saveDB, notifyUsers, markDirty, RECORDINGS_DIR });
 
   function listView(db, u) {
     const today = ymd(new Date());

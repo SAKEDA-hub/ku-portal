@@ -1531,14 +1531,23 @@ test('teacher gets persistent attendance and analytics report upon ending a conf
   assert.equal(summary.messages.length, 1);
   assert.equal(summary.messages[0].text, 'Присутствую на занятии!');
 
-  // Студенту отчёт посещаемости закрыт (403), а в /list у него нет hasReport/students
+  // Студент видит в /report ТОЛЬКО свою посещаемость и запись (без чужих студентов, статистики и чата),
+  // а в /list у него canView: true, hasReport: false и нет students
   const stuRep = await app.request('/api/message/conf/report?id=' + encodeURIComponent(confId), { token: student.token });
-  assert.equal(stuRep.status, 403);
+  assert.equal(stuRep.status, 200);
+  assert.equal(stuRep.value.role, 'student');
+  assert.ok(stuRep.value.report && stuRep.value.report.myAttendance);
+  assert.equal(stuRep.value.report.myAttendance.status, 'present');
+  assert.equal(stuRep.value.report.students, undefined, 'student report must never leak other students');
+  assert.equal(stuRep.value.report.stats, undefined, 'student report must never leak aggregate class stats');
+  assert.equal(stuRep.value.report.messages, undefined, 'student report must never leak teacher chat export');
   const stuList = await app.request('/api/message/conf/list', { token: student.token });
   const stuHist = stuList.value.history.find(h => h.id === confId);
   assert.ok(stuHist);
   assert.equal(stuHist.hasReport, false);
+  assert.equal(stuHist.canView, true);
   assert.equal(stuHist.students, undefined);
+  assert.ok(stuHist.myAttendance && stuHist.myAttendance.status === 'present');
 
   // Преподавателю история отдаёт hasReport: true и полный отчёт через /report
   const tchList = await app.request('/api/message/conf/list', { token: teacher.token });
@@ -1564,7 +1573,10 @@ test('teacher gets persistent attendance and analytics report upon ending a conf
       textContent: '', value: '', hidden: false, disabled: false, children: [], dataset: {}, style: {},
       classList: { _set: new Set(), add(c) { this._set.add(c); }, remove(c) { this._set.delete(c); }, toggle(c, on) { if (on === undefined ? !this._set.has(c) : on) this._set.add(c); else this._set.delete(c); }, contains(c) { return this._set.has(c); } },
       setAttribute() {}, remove() {}, focus() {}, appendChild(c) { return c; }, addEventListener() {},
-      querySelector(sel) { return sel.startsWith('#') ? (elements.get(sel.slice(1)) || null) : null; },
+      querySelector(sel) {
+        if (sel === '.dlg-b') return el;
+        return sel.startsWith('#') ? (elements.get(sel.slice(1)) || null) : null;
+      },
       querySelectorAll() { return []; }
     };
     if (id) elements.set(id, el);
@@ -1912,11 +1924,226 @@ test('conference prevents black video boxes, rebinds fresh MediaStreams on track
   assert.equal(elements.get('cfStage').hidden, false, 'swiping right returns cleanly to Speaker Slide 0');
 
   // 9. Проверка CSS-каскада дока: на ПК .only-cf-m («Ещё») идёт ПОСЛЕ .cf-d-btn и скрыт,
-  //    а на узких контейнерах (< 760px) автоматически включается 5-кнопочная сетка с рабочей шторкой .cf-dock-more.open
+  //    кнопки масштабируются через clamp()/cqi под монитор, иконка руки крупная и понятная (.cf-hp-x),
+  //    а на узких контейнерах (< 820px) автоматически включается 5-кнопочная сетка с рабочей шторкой .cf-dock-more.open
   const css = fs.readFileSync(path.join(root, 'ku-message/style.css'), 'utf8');
   const dBtnPos = css.indexOf('.cf-d-btn {');
   const onlyMHidePos = css.indexOf('.only-cf-m, .cf-dock .only-cf-m { display: none; }');
   assert.ok(dBtnPos > 0 && onlyMHidePos > dBtnPos, '.only-cf-m display:none must come after .cf-d-btn so More button never leaks on desktop');
   assert.match(css, /container-name:\s*cfroom;/, 'conference root must define cfroom container for overlap-free responsive dock');
-  assert.match(css, /@container cfroom \(max-width:\s*759px\)/, 'narrow conference panes must switch cleanly to 5-button grid + working More sheet');
+  assert.match(css, /\.cf-d-btn\s*\{[^}]*clamp\([^)]*cqi/, 'desktop dock buttons must scale smoothly with monitor/container width');
+  assert.match(css, /@container cfroom \(max-width:\s*819px\)/, 'narrow conference panes must switch cleanly to 5-button grid + working More sheet');
+  assert.match(css, /\.cf-hand-pill\s*\{[^}]*min-width:\s*44px;\s*height:\s*38px;/, 'raise-hand pill must have a generous easy-to-hit target');
+  assert.match(tileA.innerHTML, /cf-hp-x/, 'raise-hand pill markup must include clear lower-hand cue');
+});
+
+test('conference recording: pre-start opt-out blocks recording, valid WebM upload streams with Range 206 for students (only own attendance + recording), and delete removes file', async (t) => {
+  const vm = require('node:vm');
+  const app = installation(t, true);
+  await app.start();
+  const baseMatch = /KU Portal: (http:\/\/127\.0\.0\.1:\d+)/.exec(app.output());
+  assert.ok(baseMatch);
+  const baseUrl = baseMatch[1];
+
+  const creds = demoCredentials(app);
+  const teacher = await loginPortal(app, 'teacher@demo.kz', creds['teacher@demo.kz']);
+  const student = await loginPortal(app, 'student@demo.kz', creds['student@demo.kz']);
+  const tList = await app.request('/api/message/list', { token: teacher.token });
+  const space = tList.value.spaces[0];
+
+  // 1. Отключение записи ДО начала презентации (allowRecording: false)
+  const noRecCreated = await app.request('/api/message/conf/create', {
+    token: teacher.token,
+    body: { ch: space.id, mode: 'audio_lecture', title: 'Лекция без записи', allowRecording: false, autoRecord: true }
+  });
+  assert.equal(noRecCreated.status, 200);
+  assert.equal(noRecCreated.value.room.allowRecording, false);
+  assert.equal(noRecCreated.value.room.autoRecord, false);
+  const noRecId = noRecCreated.value.room.id;
+
+  const modBlocked = await app.request('/api/message/conf/moderate', {
+    token: teacher.token,
+    body: { confId: noRecId, action: 'set_recording', on: true }
+  });
+  assert.equal(modBlocked.status, 403, 'starting recording must be blocked when disabled before start');
+
+  const webmPayload = Buffer.concat([
+    Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42, 0x86, 0x81, 0x01]),
+    Buffer.from('ku-portal-conference-recording-test-payload-0123456789')
+  ]);
+  const upBlocked = await fetch(`${baseUrl}/api/message/conf/recording?id=${encodeURIComponent(noRecId)}&durationMs=5000&mime=video/webm`, {
+    method: 'POST',
+    headers: { Authorization: 'Bearer ' + teacher.token, 'Content-Type': 'video/webm' },
+    body: webmPayload
+  });
+  assert.equal(upBlocked.status, 403, 'uploading recording must be rejected when allowRecording is false');
+  await app.request('/api/message/conf/end', { token: teacher.token, body: { confId: noRecId } });
+
+  const stuNoRec = await app.request('/api/message/conf/report?id=' + encodeURIComponent(noRecId), { token: student.token });
+  assert.equal(stuNoRec.status, 200);
+  assert.equal(stuNoRec.value.report.allowRecording, false);
+  assert.equal(stuNoRec.value.report.recording, null);
+
+  // 2. Включённая запись: загрузка валидного WebM, отклонение поддельного файла, Range 206 по подписанному билету
+  const recCreated = await app.request('/api/message/conf/create', {
+    token: teacher.token,
+    body: { ch: space.id, mode: 'video', title: 'Лекция с записью', allowRecording: true, autoRecord: true }
+  });
+  assert.equal(recCreated.status, 200);
+  assert.equal(recCreated.value.room.allowRecording, true);
+  assert.equal(recCreated.value.room.autoRecord, true);
+  const recConfId = recCreated.value.room.id;
+
+  await app.request('/api/message/conf/join', { token: teacher.token, body: { confId: recConfId, micOn: true, camOn: true } });
+  await app.request('/api/message/conf/join', { token: student.token, body: { confId: recConfId, micOn: false, camOn: false } });
+
+  // Студент не может загружать запись
+  const stuUp = await fetch(`${baseUrl}/api/message/conf/recording?id=${encodeURIComponent(recConfId)}&durationMs=5000&mime=video/webm`, {
+    method: 'POST',
+    headers: { Authorization: 'Bearer ' + student.token, 'Content-Type': 'video/webm' },
+    body: webmPayload
+  });
+  assert.equal(stuUp.status, 403);
+
+  // Поддельный (не WebM) бинарный файл отклоняется по magic-байтам
+  const badMagic = await fetch(`${baseUrl}/api/message/conf/recording?id=${encodeURIComponent(recConfId)}&durationMs=5000&mime=video/webm`, {
+    method: 'POST',
+    headers: { Authorization: 'Bearer ' + teacher.token, 'Content-Type': 'video/webm' },
+    body: Buffer.from('not-a-valid-webm-file-at-all-123456')
+  });
+  assert.equal(badMagic.status, 400);
+
+  // Преподаватель загружает валидную запись
+  const goodUp = await fetch(`${baseUrl}/api/message/conf/recording?id=${encodeURIComponent(recConfId)}&durationMs=42000&mime=video/webm`, {
+    method: 'POST',
+    headers: { Authorization: 'Bearer ' + teacher.token, 'Content-Type': 'video/webm' },
+    body: webmPayload
+  });
+  assert.equal(goodUp.status, 200);
+  const upJson = await goodUp.json();
+  assert.ok(upJson.recording && upJson.recording.url);
+
+  const ended = await app.request('/api/message/conf/end', { token: teacher.token, body: { confId: recConfId } });
+  assert.equal(ended.status, 200);
+  assert.ok(ended.value.summary.recording && ended.value.summary.recording.url);
+
+  // Студент видит запись в списке прошедших конференций и открывает её в /report
+  const stuList = await app.request('/api/message/conf/list', { token: student.token });
+  const histItem = stuList.value.history.find(h => h.id === recConfId);
+  assert.ok(histItem);
+  assert.equal(histItem.canView, true);
+  assert.equal(histItem.hasRecording, true);
+  assert.equal(histItem.hasReport, false);
+  assert.equal(histItem.students, undefined);
+
+  const stuRep = await app.request('/api/message/conf/report?id=' + encodeURIComponent(recConfId), { token: student.token });
+  assert.equal(stuRep.status, 200);
+  assert.equal(stuRep.value.role, 'student');
+  assert.equal(stuRep.value.report.students, undefined);
+  assert.equal(stuRep.value.report.stats, undefined);
+  assert.equal(stuRep.value.report.messages, undefined);
+  assert.equal(stuRep.value.report.myAttendance.status, 'present');
+  const signedUrl = stuRep.value.report.recording.url;
+  assert.match(signedUrl, /^\/api\/message\/conf\/recording\/[a-f0-9]{24}\?t=/);
+
+  // Без билета и без токена поток записи закрыт (401)
+  const bareUrl = signedUrl.split('?')[0];
+  const unauthStream = await fetch(baseUrl + bareUrl);
+  assert.equal(unauthStream.status, 401);
+
+  // По подписанному билету (?t=...) работает HTTP Range 206 (перемотка в <video>)
+  const rangeRes = await fetch(baseUrl + signedUrl, { headers: { Range: 'bytes=0-15' } });
+  assert.equal(rangeRes.status, 206);
+  assert.equal(rangeRes.headers.get('accept-ranges'), 'bytes');
+  assert.equal(rangeRes.headers.get('content-range'), `bytes 0-15/${webmPayload.length}`);
+  const rangeBuf = Buffer.from(await rangeRes.arrayBuffer());
+  assert.deepEqual(rangeBuf, webmPayload.subarray(0, 16));
+
+  // Клиент: экран прошедшей конференции для студента показывает видеоплеер + личное присутствие (и НЕ показывает чужой список/удаление)
+  //         + диалог создания преподавателя содержит галочки отключения записи до начала
+  const elements = new Map();
+  let lastModalHtml = '';
+  const makeEl = (id = '') => {
+    const el = {
+      id, _html: '',
+      get innerHTML() { return this._html; },
+      set innerHTML(val) {
+        this._html = String(val || '');
+        if (this._html.includes('cfAllowRecording')) lastModalHtml = this._html;
+        for (const m of this._html.matchAll(/\bid="([^"]+)"/g)) if (!elements.has(m[1])) makeEl(m[1]);
+      },
+      textContent: '', value: '', checked: true, hidden: false, disabled: false, children: [], dataset: {}, style: {},
+      classList: { _set: new Set(), add(c) { this._set.add(c); }, remove(c) { this._set.delete(c); }, toggle(c, on) { if (on === undefined ? !this._set.has(c) : on) this._set.add(c); else this._set.delete(c); }, contains(c) { return this._set.has(c); } },
+      setAttribute() {}, remove() {}, focus() {}, appendChild(c) { return c; }, addEventListener() {},
+      querySelector(sel) {
+        if (sel === '.dlg-b') return el;
+        return sel.startsWith('#') ? (elements.get(sel.slice(1)) || null) : null;
+      },
+      querySelectorAll() { return []; }
+    };
+    if (id) elements.set(id, el);
+    return el;
+  };
+  const mainEl = makeEl('main');
+  makeEl('app'); makeEl('list'); makeEl('km');
+  const sandbox = {
+    console, setTimeout, clearTimeout, setInterval: () => 0, clearInterval: () => {},
+    AbortController, TextDecoder, URL, URLSearchParams,
+    CSS: { escape: (s) => String(s) },
+    fetch: (u, opts) => fetch(String(u).startsWith('http') ? u : baseUrl + u, opts),
+    localStorage: { _m: {}, getItem(k) { return this._m[k] || null; }, setItem(k, v) { this._m[k] = String(v); }, removeItem(k) { delete this._m[k]; } },
+    sessionStorage: { _m: {}, getItem(k) { return this._m[k] || null; }, setItem(k, v) { this._m[k] = String(v); } },
+    navigator: { mediaDevices: null },
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    location: { origin: baseUrl, hostname: '127.0.0.1', pathname: '/ku-message/', href: baseUrl + '/ku-message/', hash: '#/conf/' + recConfId },
+    history: { replaceState() {} },
+    document: {
+      title: '', visibilityState: 'visible', activeElement: null,
+      documentElement: { dataset: {}, lang: 'ru' },
+      body: makeEl('body'),
+      createElement: () => makeEl(),
+      getElementById: (id) => elements.get(id) || null,
+      querySelector: () => null, querySelectorAll: () => [],
+      addEventListener() {}, removeEventListener() {}
+    },
+    addEventListener() {}, removeEventListener() {}
+  };
+  sandbox.window = sandbox; sandbox.self = sandbox;
+  vm.createContext(sandbox);
+  const root = path.join(__dirname, '..');
+  for (const rel of ['public/i18n.js', 'ku-message/core.js', 'ku-message/conference.js', 'ku-message/views.js']) {
+    vm.runInContext(fs.readFileSync(path.join(root, rel), 'utf8'), sandbox, { filename: rel });
+  }
+  vm.runInContext(`
+    M.token = ${JSON.stringify(student.token)};
+    M.user = ${JSON.stringify(student.user)};
+    M.list = { spaces: ${JSON.stringify(tList.value.spaces)} };
+    M.tab = 'confs';
+  `, sandbox);
+  await vm.runInContext('window.KUConf.refreshConfs()', sandbox);
+  const stuHistHtml = vm.runInContext('window.KUConf.confsListHTML(() => true)', sandbox);
+  assert.match(stuHistHtml, new RegExp(`#/conf/${recConfId}`), 'student finished conference must be clickable in history list');
+  assert.match(stuHistHtml, /cf-hist-rec/, 'history item with recording must show play badge');
+
+  await vm.runInContext(`window.KUConf.openConference(${JSON.stringify(recConfId)})`, sandbox);
+  assert.match(mainEl.innerHTML, /cfStudentConfPane/, 'student opens dedicated recording + personal attendance screen');
+  assert.match(mainEl.innerHTML, /id="cfRecPlayer"/, 'student view embeds responsive HTML5 video player');
+  assert.match(mainEl.innerHTML, /cfRecDownloadBtn/, 'student view includes download recording button');
+  assert.match(mainEl.innerHTML, /Ваше присутствие/);
+  assert.doesNotMatch(mainEl.innerHTML, /cfRepList/, 'student view must never render other students attendance roster');
+  assert.doesNotMatch(mainEl.innerHTML, /cfRepDelRecBtn/, 'student view must never render delete recording button');
+
+  // Диалог создания преподавателя содержит переключатели записи перед началом
+  vm.runInContext(`M.user = ${JSON.stringify(teacher.user)}; window.KUConf.openCreateConfDlg();`, sandbox);
+  assert.match(lastModalHtml, /id="cfAllowRecording"/, 'create dialog must include toggle to disable recording before start');
+  assert.match(lastModalHtml, /id="cfAutoRecord"/, 'create dialog must include auto-record checkbox');
+
+  // 3. Удаление записи преподавателем стирает файл и делает старый билет недействительным
+  const delRes = await app.request('/api/message/conf/recording/delete', {
+    token: teacher.token,
+    body: { confId: recConfId }
+  });
+  assert.equal(delRes.status, 200);
+  const afterDelStream = await fetch(baseUrl + signedUrl);
+  assert.equal(afterDelStream.status, 404, 'deleted recording must return 404');
 });
