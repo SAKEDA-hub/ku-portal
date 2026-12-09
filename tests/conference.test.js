@@ -1910,4 +1910,13 @@ test('conference prevents black video boxes, rebinds fresh MediaStreams on track
   assert.equal(elements.get('cfGrid').children.filter(c => !c.hidden).length, 2, 'Gallery Slide 2 shows remaining 2 tiles');
   vm.runInContext(`window.__cfFix.stepMobileSlide(-2);`, sandbox);
   assert.equal(elements.get('cfStage').hidden, false, 'swiping right returns cleanly to Speaker Slide 0');
+
+  // 9. Проверка CSS-каскада дока: на ПК .only-cf-m («Ещё») идёт ПОСЛЕ .cf-d-btn и скрыт,
+  //    а на узких контейнерах (< 760px) автоматически включается 5-кнопочная сетка с рабочей шторкой .cf-dock-more.open
+  const css = fs.readFileSync(path.join(root, 'ku-message/style.css'), 'utf8');
+  const dBtnPos = css.indexOf('.cf-d-btn {');
+  const onlyMHidePos = css.indexOf('.only-cf-m, .cf-dock .only-cf-m { display: none; }');
+  assert.ok(dBtnPos > 0 && onlyMHidePos > dBtnPos, '.only-cf-m display:none must come after .cf-d-btn so More button never leaks on desktop');
+  assert.match(css, /container-name:\s*cfroom;/, 'conference root must define cfroom container for overlap-free responsive dock');
+  assert.match(css, /@container cfroom \(max-width:\s*759px\)/, 'narrow conference panes must switch cleanly to 5-button grid + working More sheet');
 });

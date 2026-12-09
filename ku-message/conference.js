@@ -4264,6 +4264,7 @@
     else if (code === 'KeyV') { e.preventDefault(); toggleCamera(); }
     else if (code === 'KeyH') { e.preventDefault(); toggleHand(); }
     else if (code === 'KeyF') { e.preventDefault(); toggleFullConference(); }
+    else if (code === 'Escape' && C.popover) { e.preventDefault(); C.popover = ''; patchHeaderAndDock(); }
     else if (code === 'Escape' && C.expanded) { e.preventDefault(); toggleFullConference(false); }
   });
 
