@@ -576,6 +576,24 @@
     }
   }
 
+  function encodeCanvasAsync(canvas, mime, quality) {
+    return new Promise((resolve) => {
+      if (typeof canvas.toBlob === 'function') {
+        try {
+          canvas.toBlob((blob) => {
+            if (!blob) return resolve('');
+            const reader = new FileReader();
+            reader.onloadend = () => resolve(typeof reader.result === 'string' ? reader.result : '');
+            reader.onerror = () => resolve('');
+            reader.readAsDataURL(blob);
+          }, mime, quality);
+          return;
+        } catch {}
+      }
+      try { resolve(canvas.toDataURL(mime, quality)); } catch { resolve(''); }
+    });
+  }
+
   function captureCameraFrame() {
     if (!active || camInFlight || !isCameraHealthy() || !camCanvasEl) return;
     camInFlight = true;
@@ -583,12 +601,18 @@
       const vw = camVideoEl.videoWidth || 320;
       const vh = camVideoEl.videoHeight || 240;
       const scale = Math.min(1, 320 / vw);
-      camCanvasEl.width = Math.max(160, Math.round(vw * scale));
-      camCanvasEl.height = Math.max(120, Math.round(vh * scale));
+      const cw = Math.max(160, Math.round(vw * scale));
+      const ch = Math.max(120, Math.round(vh * scale));
+      if (camCanvasEl.width !== cw) camCanvasEl.width = cw;
+      if (camCanvasEl.height !== ch) camCanvasEl.height = ch;
       const ctx = camCanvasEl.getContext('2d');
-      ctx.drawImage(camVideoEl, 0, 0, camCanvasEl.width, camCanvasEl.height);
-      const frame = camCanvasEl.toDataURL(FRAME_MIME, 0.52);
-      proctorPost('camera', { frame, recordingActive: Boolean(recordingActive || isCameraHealthy()) })
+      ctx.drawImage(camVideoEl, 0, 0, cw, ch);
+      encodeCanvasAsync(camCanvasEl, FRAME_MIME, 0.52)
+        .then((frame) => {
+          if (!active || !frame) return;
+          return proctorPost('camera', { frame, recordingActive: Boolean(recordingActive || isCameraHealthy()) });
+        })
+        .catch(() => {})
         .finally(() => { camInFlight = false; });
     } catch {
       camInFlight = false;
@@ -602,12 +626,18 @@
       const vw = screenVideoEl.videoWidth || 960;
       const vh = screenVideoEl.videoHeight || 540;
       const scale = Math.min(1, 960 / vw);
-      screenCanvasEl.width = Math.round(vw * scale);
-      screenCanvasEl.height = Math.round(vh * scale);
+      const sw = Math.round(vw * scale);
+      const sh = Math.round(vh * scale);
+      if (screenCanvasEl.width !== sw) screenCanvasEl.width = sw;
+      if (screenCanvasEl.height !== sh) screenCanvasEl.height = sh;
       const ctx = screenCanvasEl.getContext('2d');
-      ctx.drawImage(screenVideoEl, 0, 0, screenCanvasEl.width, screenCanvasEl.height);
-      const frame = screenCanvasEl.toDataURL(FRAME_MIME, 0.56);
-      proctorPost('screen', { frame, screenSurface: screenSurface || 'monitor' })
+      ctx.drawImage(screenVideoEl, 0, 0, sw, sh);
+      encodeCanvasAsync(screenCanvasEl, FRAME_MIME, 0.56)
+        .then((frame) => {
+          if (!active || !frame) return;
+          return proctorPost('screen', { frame, screenSurface: screenSurface || 'monitor' });
+        })
+        .catch(() => {})
         .finally(() => { screenInFlight = false; });
     } catch {
       screenInFlight = false;

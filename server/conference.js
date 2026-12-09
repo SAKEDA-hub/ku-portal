@@ -9,7 +9,7 @@
 const crypto = require('node:crypto');
 
 const MODES = new Set(['audio_lecture', 'practice', 'video']);
-const SIGNAL_TYPES = new Set(['offer', 'answer', 'ice', 'meta']);
+const SIGNAL_TYPES = new Set(['offer', 'answer', 'ice', 'ice_batch', 'meta']);
 const REACTIONS = new Set(['👍', '👏', '❤️', '🔥', '❓']);
 const MAX_TITLE = 140;
 const MAX_CHAT = 800;
@@ -27,14 +27,12 @@ const ICE_SERVERS = (() => {
       if (Array.isArray(parsed) && parsed.length) return parsed;
     } catch {}
   }
+  // Не более 2 STUN-серверов по умолчанию: большее число замедляет ICE-сбор и вызывает предупреждения браузера.
+  // Для сложных корпоративных NAT/файрволов задайте TURN через переменную окружения KU_ICE_SERVERS.
   return [
     {
       urls: [
         'stun:stun.l.google.com:19302',
-        'stun:stun1.l.google.com:19302',
-        'stun:stun2.l.google.com:19302',
-        'stun:stun3.l.google.com:19302',
-        'stun:stun4.l.google.com:19302',
         'stun:stun.cloudflare.com:3478'
       ]
     }
@@ -44,7 +42,17 @@ const ICE_SERVERS = (() => {
 const clip = (s, n) => String(s == null ? '' : s).trim().slice(0, n);
 
 function createConferences(ctx) {
-  const { ok, bad, access, spacesOf, notifySubject, subjName, teacherFio, getDB, notifyUsers, markDirty } = ctx;
+  const { access, spacesOf, notifySubject, subjName, teacherFio, getDB, notifyUsers, markDirty } = ctx;
+
+  // Конференции живут в оперативной памяти: отвечаем сразу, не блокируя WebRTC-сигналинг очередью записи PostgreSQL
+  function writeJsonNow(res, code, obj) {
+    if (!res || res.destroyed || res.headersSent) return;
+    const payload = JSON.stringify(obj);
+    res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+    res.end(payload);
+  }
+  const ok = (res, obj) => writeJsonNow(res, 200, obj || { ok: true });
+  const bad = (res, code, msg) => writeJsonNow(res, code, { error: msg });
 
   function audienceIds(r) {
     const ids = new Set();
@@ -530,6 +538,9 @@ function createConferences(ctx) {
       if (!to || to === u.id || !r.peers.has(to)) return bad(res, 404, 'Собеседник не в конференции');
       if (!SIGNAL_TYPES.has(type) || !body.data || typeof body.data !== 'object') {
         return bad(res, 400, 'Некорректный WebRTC-сигнал');
+      }
+      if (type === 'ice_batch' && (!Array.isArray(body.data.candidates) || !body.data.candidates.length || body.data.candidates.length > 64)) {
+        return bad(res, 400, 'Некорректный пакет ICE-кандидатов');
       }
       const meta = body.meta && typeof body.meta === 'object' ? body.meta : null;
       const serialized = JSON.stringify({ data: body.data, meta });

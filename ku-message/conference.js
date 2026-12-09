@@ -17,9 +17,9 @@
   const REACTION_LIST = ['👍', '👏', '❤️', '🔥', '❓'];
   const PREFS_KEY = 'ku_conf_prefs_v1';
   const SCREEN_QUALITY_PRESETS = {
-    max: { label: 'Максимум (до 4K, 60 fps)', maxWidth: 3840, maxHeight: 2160, idealWidth: 2560, idealHeight: 1440, idealFps: 30, maxFps: 60, bitrate: 6_500_000 },
-    high: { label: 'Высокое (1080p, 30 fps)', maxWidth: 1920, maxHeight: 1080, idealWidth: 1920, idealHeight: 1080, idealFps: 30, maxFps: 30, bitrate: 4_500_000 },
-    balanced: { label: 'Эконом (720p, 24 fps)', maxWidth: 1280, maxHeight: 720, idealWidth: 1280, idealHeight: 720, idealFps: 24, maxFps: 24, bitrate: 2_200_000 }
+    max: { label: 'Максимум (до 4K, 60 fps)', maxWidth: 3840, maxHeight: 2160, idealWidth: 2560, idealHeight: 1440, idealFps: 30, maxFps: 60, bitrate: 4_500_000, totalBudget: 6_000_000, minPeerBitrate: 600_000 },
+    high: { label: 'Высокое (1080p, 30 fps)', maxWidth: 1920, maxHeight: 1080, idealWidth: 1920, idealHeight: 1080, idealFps: 24, maxFps: 30, bitrate: 2_800_000, totalBudget: 4_200_000, minPeerBitrate: 500_000 },
+    balanced: { label: 'Эконом (720p, 24 fps)', maxWidth: 1280, maxHeight: 720, idealWidth: 1280, idealHeight: 720, idealFps: 15, maxFps: 20, bitrate: 1_500_000, totalBudget: 2_400_000, minPeerBitrate: 350_000 }
   };
   const DEFAULT_PREFS = {
     viewMode: 'gallery',    // 'gallery' | 'speaker'
@@ -57,6 +57,7 @@
     camOn: false,
     screenOn: false,
     handRaised: false,
+    activeSpeakerId: '',
     lastSpeakerId: '',
     audioStream: null,
     camStream: null,
@@ -70,13 +71,17 @@
     remoteCam: new Map(),    // peerId -> MediaStream
     remoteScreen: new Map(), // peerId -> MediaStream
     speaking: new Set(),
+    voiceLevels: new Map(),
+    speakingSince: new Map(),
     analysers: new Map(),
+    audioCtx: null,
+    speakerHoldUntil: 0,
     speakTimer: null,
     clockTimer: null,
     sseAbort: null,
     sseTimer: null,
     drawer: '',        // '' | 'people' | 'chat' | 'devices'
-    popover: '',       // '' | 'react' | 'host'
+    popover: '',       // '' | 'react' | 'host' | 'more'
     pinnedId: '',      // '' или userId
     expanded: false,
     mobilePage: 0,
@@ -98,27 +103,38 @@
     savePrefs();
     applyConfPrefs();
     if (opts && opts.reapplyMedia) {
+      rebalanceAllPeerEncodings();
       for (const entry of C.peers.values()) {
-        if (entry.screenSender) applyScreenSenderParams(entry.screenSender);
-        if (entry.camSender) applyCamSenderParams(entry.camSender);
-        if (entry.audioSender) applyAudioSenderParams(entry.audioSender);
         if (entry.pc && typeof entry.pc.getTransceivers === 'function') {
           for (const tx of entry.pc.getTransceivers()) applyLowLatencyReceiver(tx);
         }
       }
-      const scrTr = liveTrack(C.screenStream, 'video');
-      if (scrTr && 'contentHint' in scrTr) {
-        try { scrTr.contentHint = 'detail'; } catch {}
-      }
+      applyActiveScreenConstraints();
     }
     if (C.joined && C.room) patchActiveRoom();
   }
 
+  function getSharedAudioContext() {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return null;
+    if (C.audioCtx && C.audioCtx.state !== 'closed') return C.audioCtx;
+    try {
+      C.audioCtx = new AC();
+      return C.audioCtx;
+    } catch {
+      return null;
+    }
+  }
+
   function playHandChime() {
     try {
-      const AC = window.AudioContext || window.webkitAudioContext;
-      if (!AC) return;
-      const ctx = new AC();
+      const shared = getSharedAudioContext();
+      const ctx = shared || (() => {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        return AC ? new AC() : null;
+      })();
+      if (!ctx) return;
+      if (ctx.state === 'suspended') ctx.resume().catch(() => {});
       const now = ctx.currentTime;
       const playTone = (freq, start, dur) => {
         const osc = ctx.createOscillator();
@@ -135,16 +151,67 @@
       };
       playTone(659.25, now, 0.14);
       playTone(880, now + 0.12, 0.22);
-      setTimeout(() => { try { ctx.close(); } catch {} }, 600);
+      if (!shared) setTimeout(() => { try { ctx.close(); } catch {} }, 600);
     } catch {}
   }
 
-  // Минимальная задержка стрима всегда включена автоматически (без лишних переключателей в UI)
+  // Плавная низкая задержка приёмника: небольшой джиттер-буфер (50–80 мс) убирает рывки,
+  // пропуски ключевых кадров и PLI-штормы, которые возникали при нулевом буфере (0 мс).
   function applyLowLatencyReceiver(tx) {
     const receiver = tx && tx.receiver;
     if (!receiver) return;
-    try { if ('playoutDelayHint' in receiver) receiver.playoutDelayHint = 0; } catch {}
-    try { if ('jitterBufferTarget' in receiver) receiver.jitterBufferTarget = 0; } catch {}
+    const kind = (receiver.track && receiver.track.kind) || '';
+    const delaySec = kind === 'audio' ? 0.05 : 0.08;
+    const jitterMs = kind === 'audio' ? 50 : 80;
+    try { if ('playoutDelayHint' in receiver && receiver.playoutDelayHint !== delaySec) receiver.playoutDelayHint = delaySec; } catch {}
+    try { if ('jitterBufferTarget' in receiver && receiver.jitterBufferTarget !== jitterMs) receiver.jitterBufferTarget = jitterMs; } catch {}
+  }
+
+  function activePeerCount() {
+    return Math.max(1, C.peers.size);
+  }
+
+  function computeCamEncoding(peerCount, screenActive) {
+    const n = Math.max(1, Number(peerCount) || 1);
+    const scr = Boolean(screenActive);
+    if (n === 1) {
+      return scr
+        ? { maxBitrate: 450_000, maxFramerate: 18, scaleResolutionDownBy: 1.5, degradationPreference: 'balanced' }
+        : { maxBitrate: 1_100_000, maxFramerate: 24, scaleResolutionDownBy: 1.0, degradationPreference: 'balanced' };
+    }
+    if (n <= 3) {
+      return scr
+        ? { maxBitrate: 300_000, maxFramerate: 15, scaleResolutionDownBy: 2.0, degradationPreference: 'balanced' }
+        : { maxBitrate: 550_000, maxFramerate: 24, scaleResolutionDownBy: 1.5, degradationPreference: 'balanced' };
+    }
+    if (n <= 6) {
+      return scr
+        ? { maxBitrate: 200_000, maxFramerate: 12, scaleResolutionDownBy: 2.5, degradationPreference: 'balanced' }
+        : { maxBitrate: 320_000, maxFramerate: 18, scaleResolutionDownBy: 2.0, degradationPreference: 'balanced' };
+    }
+    return scr
+      ? { maxBitrate: 140_000, maxFramerate: 10, scaleResolutionDownBy: 3.0, degradationPreference: 'balanced' }
+      : { maxBitrate: 180_000, maxFramerate: 15, scaleResolutionDownBy: 2.5, degradationPreference: 'balanced' };
+  }
+
+  function computeScreenEncoding(preset, peerCount) {
+    const p = preset || SCREEN_QUALITY_PRESETS.high;
+    const n = Math.max(1, Number(peerCount) || 1);
+    const totalBudget = p.totalBudget || p.bitrate;
+    const minPeer = p.minPeerBitrate || 400_000;
+    const maxBitrate = Math.max(minPeer, Math.min(p.bitrate, Math.round(totalBudget / n)));
+    const maxFramerate = n === 1
+      ? p.maxFps
+      : n === 2
+        ? Math.min(p.maxFps, p.idealFps)
+        : n <= 4
+          ? Math.min(p.idealFps, 15)
+          : Math.min(p.idealFps, 12);
+    const scaleResolutionDownBy = n >= 7 ? 1.5 : 1.0;
+    // При 1–3 собеседниках держим строгое нативное разрешение (чёткий текст/код);
+    // при большей аудитории в P2P-сетке позволяем balanced-адаптацию, чтобы демка не падала до 1 fps.
+    const degradationPreference = n <= 3 ? 'maintain-resolution' : 'balanced';
+    return { maxBitrate, maxFramerate, scaleResolutionDownBy, degradationPreference };
   }
 
   function applyAudioSenderParams(sender) {
@@ -154,40 +221,70 @@
       if (!params.encodings || !params.encodings.length) params.encodings = [{}];
       params.encodings[0].priority = 'high';
       params.encodings[0].networkPriority = 'high';
-      params.encodings[0].maxBitrate = 96_000;
+      params.encodings[0].maxBitrate = activePeerCount() >= 5 ? 48_000 : 64_000;
       sender.setParameters(params).catch(() => {});
     } catch {}
   }
 
-  function applyCamSenderParams(sender) {
+  function applyCamSenderParams(sender, peerCountOverride) {
     if (!sender || typeof sender.getParameters !== 'function') return;
+    const cfg = computeCamEncoding(peerCountOverride || activePeerCount(), C.screenOn);
     try {
       const params = sender.getParameters();
       if (!params.encodings || !params.encodings.length) params.encodings = [{}];
-      params.encodings[0].maxBitrate = 2_000_000;
-      params.encodings[0].maxFramerate = 30;
-      params.encodings[0].priority = 'medium';
-      params.encodings[0].networkPriority = 'medium';
-      params.degradationPreference = 'balanced';
+      params.encodings[0].maxBitrate = cfg.maxBitrate;
+      params.encodings[0].maxFramerate = cfg.maxFramerate;
+      params.encodings[0].scaleResolutionDownBy = cfg.scaleResolutionDownBy;
+      params.encodings[0].priority = C.screenOn ? 'low' : 'medium';
+      params.encodings[0].networkPriority = C.screenOn ? 'low' : 'medium';
+      params.degradationPreference = cfg.degradationPreference;
       sender.setParameters(params).catch(() => {});
     } catch {}
   }
 
-  function applyScreenSenderParams(sender) {
+  function applyScreenSenderParams(sender, peerCountOverride) {
     if (!sender || typeof sender.getParameters !== 'function') return;
     const preset = SCREEN_QUALITY_PRESETS[C.prefs.screenQuality] || SCREEN_QUALITY_PRESETS.high;
+    const cfg = computeScreenEncoding(preset, peerCountOverride || activePeerCount());
     try {
       const params = sender.getParameters();
       if (!params.encodings || !params.encodings.length) params.encodings = [{}];
-      // НЕ снижаем разрешение при демонстрации экрана (чёткий текст/код без мыла!)
-      params.encodings[0].scaleResolutionDownBy = 1.0;
-      params.encodings[0].maxBitrate = preset.bitrate;
-      params.encodings[0].maxFramerate = preset.maxFps;
+      params.encodings[0].scaleResolutionDownBy = cfg.scaleResolutionDownBy;
+      params.encodings[0].maxBitrate = cfg.maxBitrate;
+      params.encodings[0].maxFramerate = cfg.maxFramerate;
       params.encodings[0].priority = 'high';
       params.encodings[0].networkPriority = 'high';
-      params.degradationPreference = 'maintain-resolution';
+      params.degradationPreference = cfg.degradationPreference;
       sender.setParameters(params).catch(() => {});
     } catch {}
+  }
+
+  function applyEntrySenderParams(entry) {
+    if (!entry) return;
+    if (entry.audioSender) applyAudioSenderParams(entry.audioSender);
+    if (entry.camSender) applyCamSenderParams(entry.camSender);
+    if (entry.screenSender) applyScreenSenderParams(entry.screenSender);
+  }
+
+  function rebalanceAllPeerEncodings() {
+    for (const entry of C.peers.values()) applyEntrySenderParams(entry);
+  }
+
+  function applyActiveScreenConstraints() {
+    const scrTr = liveTrack(C.screenStream, 'video');
+    if (!scrTr) return;
+    const preset = SCREEN_QUALITY_PRESETS[C.prefs.screenQuality] || SCREEN_QUALITY_PRESETS.high;
+    if ('contentHint' in scrTr) {
+      try { scrTr.contentHint = 'detail'; } catch {}
+    }
+    if (typeof scrTr.applyConstraints === 'function') {
+      const cfg = computeScreenEncoding(preset, activePeerCount());
+      scrTr.applyConstraints({
+        width: { ideal: preset.idealWidth, max: preset.maxWidth },
+        height: { ideal: preset.idealHeight, max: preset.maxHeight },
+        frameRate: { ideal: Math.min(preset.idealFps, cfg.maxFramerate), max: cfg.maxFramerate }
+      }).catch(() => {});
+    }
   }
 
   function ensureAudioBin() {
@@ -296,8 +393,8 @@
     const devId = forceDeviceId !== undefined ? forceDeviceId : C.selectedCamId;
     const baseVid = devId ? { deviceId: { exact: devId } } : {};
     const attempts = [
-      { video: Object.assign({ width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30, max: 30 } }, baseVid), audio: false },
-      { video: Object.assign({ width: { ideal: 640 }, height: { ideal: 360 }, frameRate: { ideal: 24 } }, devId ? { deviceId: { ideal: devId } } : {}), audio: false },
+      { video: Object.assign({ width: { ideal: 960, max: 1280 }, height: { ideal: 540, max: 720 }, frameRate: { ideal: 24, max: 30 } }, baseVid), audio: false },
+      { video: Object.assign({ width: { ideal: 640 }, height: { ideal: 360 }, frameRate: { ideal: 20, max: 24 } }, devId ? { deviceId: { ideal: devId } } : {}), audio: false },
       { video: true, audio: false }
     ];
     for (const c of attempts) {
@@ -329,22 +426,23 @@
   async function acquireScreen() {
     if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) return null;
     const preset = SCREEN_QUALITY_PRESETS[C.prefs.screenQuality] || SCREEN_QUALITY_PRESETS.high;
+    const cfg = computeScreenEncoding(preset, activePeerCount());
+    const targetFps = Math.min(preset.idealFps, cfg.maxFramerate);
     const attempts = [
       {
         video: {
           width: { ideal: preset.idealWidth, max: preset.maxWidth },
           height: { ideal: preset.idealHeight, max: preset.maxHeight },
-          frameRate: { ideal: preset.idealFps, max: preset.maxFps },
-          cursor: 'always',
-          resizeMode: 'none'
+          frameRate: { ideal: targetFps, max: cfg.maxFramerate },
+          cursor: 'always'
         },
         audio: false
       },
       {
         video: {
-          width: { ideal: preset.idealWidth },
-          height: { ideal: preset.idealHeight },
-          frameRate: { ideal: preset.idealFps }
+          width: { ideal: preset.idealWidth, max: preset.maxWidth },
+          height: { ideal: preset.idealHeight, max: preset.maxHeight },
+          frameRate: { ideal: targetFps }
         },
         audio: false
       },
@@ -660,9 +758,11 @@
       }
       try {
         const c = C.selectedCamId
-          ? { video: { deviceId: { ideal: C.selectedCamId }, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false }
-          : { video: { width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false };
+          ? { video: { deviceId: { ideal: C.selectedCamId }, width: { ideal: 960, max: 1280 }, height: { ideal: 540, max: 720 }, frameRate: { ideal: 24, max: 30 } }, audio: false }
+          : { video: { width: { ideal: 960, max: 1280 }, height: { ideal: 540, max: 720 }, frameRate: { ideal: 24, max: 30 } }, audio: false };
         C.preCamStream = await navigator.mediaDevices.getUserMedia(c).catch(() => navigator.mediaDevices.getUserMedia({ video: true, audio: false }));
+        const preTr = liveTrack(C.preCamStream, 'video');
+        if (preTr && 'contentHint' in preTr) { try { preTr.contentHint = 'motion'; } catch {} }
         C.preCam = true;
         preVid.srcObject = C.preCamStream;
         preVid.hidden = false;
@@ -701,13 +801,27 @@
     if (C.joined && C.activeId && C.activeId !== confId) {
       await leaveConference(true);
     }
-    C.joining = true;
-    C.viewedId = confId;
-    try {
+      C.joining = true;
+      C.viewedId = confId;
+      try {
+        const sharedCtx = getSharedAudioContext();
+        if (sharedCtx && sharedCtx.state === 'suspended') sharedCtx.resume().catch(() => {});
       if (C.preCam && C.preCamStream && liveTrack(C.preCamStream, 'video')) {
         C.camStream = C.preCamStream;
         C.preCamStream = null;
         C.camOn = true;
+        const preTr = liveTrack(C.camStream, 'video');
+        if (preTr) {
+          try { if ('contentHint' in preTr) preTr.contentHint = 'motion'; } catch {}
+          preTr.onended = () => {
+            if (C.camOn) {
+              C.camOn = false;
+              C.camStream = null;
+              syncAllPeerTracks();
+              syncMyState().catch(() => {});
+            }
+          };
+        }
       } else if (C.preCam) {
         C.camOn = await acquireCam();
         if (!C.camOn) toast(t('Камера не найдена — вы вошли без видео'));
@@ -798,6 +912,11 @@
     clearAudioBin();
     clearAllAnalysers();
     C.speaking.clear();
+    C.voiceLevels.clear();
+    C.speakingSince.clear();
+    C.activeSpeakerId = '';
+    C.lastSpeakerId = '';
+    C.speakerHoldUntil = 0;
 
     if (!skipServerLeave && prevId && M && M.token) {
       try {
@@ -970,6 +1089,10 @@
       C.remoteScreen.delete(d.userId);
       removeAnalyser(d.userId);
       C.speaking.delete(d.userId);
+      C.voiceLevels.delete(d.userId);
+      C.speakingSince.delete(d.userId);
+      if (C.activeSpeakerId === d.userId) C.activeSpeakerId = '';
+      if (C.lastSpeakerId === d.userId) C.lastSpeakerId = '';
       if (C.pinnedId === d.userId || C.pinnedId === 'screen:' + d.userId) C.pinnedId = '';
       C.room.participants = (C.room.participants || []).filter(p => p.userId !== d.userId);
       C.room.participantCount = C.room.participants.length;
@@ -1080,16 +1203,53 @@
     api('/message/conf/signal', { method: 'POST', body }).catch(() => {});
   }
 
+  function flushIceBatch(peerId, entry) {
+    if (!entry) return;
+    if (entry.outIceTimer) { clearTimeout(entry.outIceTimer); entry.outIceTimer = null; }
+    if (!entry.outIceBatch || !entry.outIceBatch.length) return;
+    const batch = entry.outIceBatch.splice(0, entry.outIceBatch.length);
+    if (batch.length === 1) sendSignal(peerId, 'ice', batch[0]);
+    else sendSignal(peerId, 'ice_batch', { candidates: batch });
+  }
+
+  function queueIceCandidate(peerId, entry, cand) {
+    if (!entry || !cand) return;
+    entry.outIceBatch.push(cand);
+    if (entry.outIceBatch.length >= 8) {
+      flushIceBatch(peerId, entry);
+      return;
+    }
+    if (!entry.outIceTimer) {
+      entry.outIceTimer = setTimeout(() => flushIceBatch(peerId, entry), 40);
+    }
+  }
+
+  function scheduleNegotiation(peerId, entry, forceIceRestart) {
+    if (!entry || !entry.pc || entry.pc.signalingState === 'closed') return;
+    if (forceIceRestart) entry.pendingIceRestart = true;
+    if (entry.negTimer) return;
+    entry.negTimer = setTimeout(() => {
+      entry.negTimer = null;
+      if (!C.joined || C.peers.get(peerId) !== entry) return;
+      const restart = Boolean(entry.pendingIceRestart);
+      entry.pendingIceRestart = false;
+      negotiatePeer(peerId, entry, restart);
+    }, 0);
+  }
+
   async function negotiatePeer(peerId, entry, forceIceRestart) {
     const pc = entry && entry.pc;
     if (!pc || pc.signalingState === 'closed') return;
+    if (entry.negTimer) { clearTimeout(entry.negTimer); entry.negTimer = null; }
     if (entry.makingOffer || pc.signalingState !== 'stable') {
       entry.pendingNegotiation = true;
+      if (forceIceRestart) entry.pendingIceRestart = true;
       return;
     }
     try {
       entry.makingOffer = true;
       entry.pendingNegotiation = false;
+      entry.pendingIceRestart = false;
       entry.negotiatedVersion = entry.trackVersion || 0;
       if (forceIceRestart && typeof pc.createOffer === 'function') {
         const offer = await pc.createOffer({ iceRestart: true });
@@ -1111,9 +1271,11 @@
       }
     } finally {
       entry.makingOffer = false;
-      if (pc.signalingState === 'stable' && (entry.pendingNegotiation || (entry.trackVersion || 0) !== (entry.negotiatedVersion || 0))) {
+      if (pc.signalingState === 'stable' && (entry.pendingNegotiation || entry.pendingIceRestart || (entry.trackVersion || 0) !== (entry.negotiatedVersion || 0))) {
+        const restart = Boolean(entry.pendingIceRestart);
         entry.pendingNegotiation = false;
-        negotiatePeer(peerId, entry);
+        entry.pendingIceRestart = false;
+        scheduleNegotiation(peerId, entry, restart);
       }
     }
   }
@@ -1199,7 +1361,7 @@
       entry.trackVersion = (entry.trackVersion || 0) + 1;
       if (peerId) {
         if (pc.signalingState === 'stable' && !entry.makingOffer) {
-          negotiatePeer(peerId, entry);
+          scheduleNegotiation(peerId, entry);
         } else {
           entry.pendingNegotiation = true;
         }
@@ -1330,7 +1492,7 @@
       iceServers: (C.room && C.room.iceServers) || [],
       bundlePolicy: 'max-bundle',
       rtcpMuxPolicy: 'require',
-      iceCandidatePoolSize: 4
+      iceCandidatePoolSize: 2
     });
     const entry = {
       pc,
@@ -1338,11 +1500,16 @@
       makingOffer: false,
       ignoreOffer: false,
       pendingNegotiation: false,
+      pendingIceRestart: false,
+      negTimer: null,
       trackVersion: 0,
       negotiatedVersion: 0,
       sigChain: Promise.resolve(),
       disconnectTimer: null,
+      lastIceRestartAt: 0,
       iceQueue: [],
+      outIceBatch: [],
+      outIceTimer: null,
       audioSender: null,
       camSender: null,
       screenSender: null,
@@ -1353,28 +1520,48 @@
     };
     C.peers.set(peerId, entry);
 
-    // Если нет локальных треков, инициатор добавляет dataChannel — гарантирует ICE-связь заранее!
-    if (!polite) {
-      try { pc.createDataChannel('keepalive'); } catch {}
-    }
+    const triggerIceRestart = () => {
+      if (!C.joined || C.peers.get(peerId) !== entry || pc.signalingState === 'closed') return;
+      const now = Date.now();
+      if (now - (entry.lastIceRestartAt || 0) < 6000) return;
+      entry.lastIceRestartAt = now;
+      try { if (typeof pc.restartIce === 'function') pc.restartIce(); } catch {}
+      scheduleNegotiation(peerId, entry, true);
+    };
 
-    syncPeerTracks(entry, peerId);
+    const scheduleIceRecovery = (delayMs) => {
+      if (entry.disconnectTimer) clearTimeout(entry.disconnectTimer);
+      entry.disconnectTimer = setTimeout(() => {
+        entry.disconnectTimer = null;
+        if (!C.joined || C.peers.get(peerId) !== entry) return;
+        if (pc.connectionState === 'disconnected' || pc.connectionState === 'failed' || pc.iceConnectionState === 'failed' || pc.iceConnectionState === 'disconnected') {
+          triggerIceRestart();
+        }
+      }, delayMs);
+    };
 
     pc.onicecandidate = (e) => {
-      if (e.candidate) sendSignal(peerId, 'ice', e.candidate.toJSON ? e.candidate.toJSON() : e.candidate);
+      if (e.candidate) {
+        queueIceCandidate(peerId, entry, e.candidate.toJSON ? e.candidate.toJSON() : e.candidate);
+      } else {
+        flushIceBatch(peerId, entry);
+      }
     };
 
     pc.onnegotiationneeded = () => {
-      if (entry.makingOffer && (entry.trackVersion || 0) === (entry.negotiatedVersion || 0)) return;
-      negotiatePeer(peerId, entry);
+      if ((entry.makingOffer || entry.negTimer) && (entry.trackVersion || 0) === (entry.negotiatedVersion || 0)) return;
+      scheduleNegotiation(peerId, entry);
     };
 
     pc.onsignalingstatechange = () => {
       if (pc.signalingState === 'stable') {
+        applyEntrySenderParams(entry);
         routePeerRemoteTracks(peerId, entry);
-        if ((entry.pendingNegotiation || (entry.trackVersion || 0) !== (entry.negotiatedVersion || 0) || hasUnnegotiatedLocalSender(entry)) && !entry.makingOffer) {
+        if ((entry.pendingNegotiation || entry.pendingIceRestart || (entry.trackVersion || 0) !== (entry.negotiatedVersion || 0) || hasUnnegotiatedLocalSender(entry)) && !entry.makingOffer) {
+          const restart = Boolean(entry.pendingIceRestart);
           entry.pendingNegotiation = false;
-          negotiatePeer(peerId, entry);
+          entry.pendingIceRestart = false;
+          scheduleNegotiation(peerId, entry, restart);
         }
       }
     };
@@ -1395,40 +1582,40 @@
       routePeerRemoteTracks(peerId, entry);
     };
 
-    const scheduleIceRecovery = () => {
-      if (entry.disconnectTimer) clearTimeout(entry.disconnectTimer);
-      entry.disconnectTimer = setTimeout(() => {
-        if (!C.joined || C.peers.get(peerId) !== entry) return;
-        if (pc.connectionState === 'disconnected' || pc.connectionState === 'failed' || pc.iceConnectionState === 'failed') {
-          try { if (typeof pc.restartIce === 'function') pc.restartIce(); } catch {}
-          negotiatePeer(peerId, entry);
-        }
-      }, 4500);
-    };
-
     pc.onconnectionstatechange = () => {
       if (pc.connectionState === 'connected') {
         if (entry.disconnectTimer) { clearTimeout(entry.disconnectTimer); entry.disconnectTimer = null; }
+        applyEntrySenderParams(entry);
         routePeerRemoteTracks(peerId, entry);
       } else if (pc.connectionState === 'failed') {
-        try { if (typeof pc.restartIce === 'function') pc.restartIce(); } catch {}
-        negotiatePeer(peerId, entry);
+        if (polite) scheduleIceRecovery(2500);
+        else triggerIceRestart();
       } else if (pc.connectionState === 'disconnected') {
-        scheduleIceRecovery();
+        scheduleIceRecovery(polite ? 5500 : 3500);
       }
     };
 
     pc.oniceconnectionstatechange = () => {
       if (pc.iceConnectionState === 'failed') {
-        try { if (typeof pc.restartIce === 'function') pc.restartIce(); } catch {}
-        negotiatePeer(peerId, entry);
+        if (polite) scheduleIceRecovery(2500);
+        else triggerIceRestart();
       } else if (pc.iceConnectionState === 'disconnected') {
-        scheduleIceRecovery();
+        scheduleIceRecovery(polite ? 5500 : 3500);
       } else if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
         if (entry.disconnectTimer) { clearTimeout(entry.disconnectTimer); entry.disconnectTimer = null; }
+        applyEntrySenderParams(entry);
         routePeerRemoteTracks(peerId, entry);
       }
     };
+
+    // Если нет локальных треков, инициатор добавляет dataChannel — гарантирует ICE-связь заранее!
+    if (!polite) {
+      try { pc.createDataChannel('keepalive'); } catch {}
+    }
+
+    syncPeerTracks(entry, peerId);
+    // Масштабируем битрейт/fps существующих соединений под новое число участников в P2P-сетке
+    if (C.peers.size > 1) rebalanceAllPeerEncodings();
 
     return entry;
   }
@@ -1493,15 +1680,26 @@
           try { await pc.addIceCandidate(cand); } catch {}
         }
         routePeerRemoteTracks(sig.from, entry);
-        if (pc.signalingState === 'stable' && (entry.pendingNegotiation || (entry.trackVersion || 0) !== (entry.negotiatedVersion || 0) || hasUnnegotiatedLocalSender(entry)) && !entry.makingOffer) {
+        if (pc.signalingState === 'stable') applyEntrySenderParams(entry);
+        if (pc.signalingState === 'stable' && (entry.pendingNegotiation || entry.pendingIceRestart || (entry.trackVersion || 0) !== (entry.negotiatedVersion || 0) || hasUnnegotiatedLocalSender(entry)) && !entry.makingOffer) {
+          const restart = Boolean(entry.pendingIceRestart);
           entry.pendingNegotiation = false;
-          negotiatePeer(sig.from, entry);
+          entry.pendingIceRestart = false;
+          scheduleNegotiation(sig.from, entry, restart);
         }
       } else if (sig.type === 'ice') {
         if (!pc.remoteDescription) {
           entry.iceQueue.push(sig.data);
         } else {
           try { await pc.addIceCandidate(sig.data); } catch (e) { if (!entry.ignoreOffer) throw e; }
+        }
+      } else if (sig.type === 'ice_batch' && Array.isArray(sig.data && sig.data.candidates)) {
+        for (const cand of sig.data.candidates) {
+          if (!pc.remoteDescription) {
+            entry.iceQueue.push(cand);
+          } else {
+            try { await pc.addIceCandidate(cand); } catch (e) { if (!entry.ignoreOffer) throw e; }
+          }
         }
       }
     } catch (err) {
@@ -1515,8 +1713,11 @@
     const entry = C.peers.get(peerId);
     if (!entry) return;
     if (entry.disconnectTimer) { clearTimeout(entry.disconnectTimer); entry.disconnectTimer = null; }
+    if (entry.negTimer) { clearTimeout(entry.negTimer); entry.negTimer = null; }
+    if (entry.outIceTimer) { clearTimeout(entry.outIceTimer); entry.outIceTimer = null; }
     try { entry.pc.close(); } catch {}
     C.peers.delete(peerId);
+    if (C.joined && C.peers.size) rebalanceAllPeerEncodings();
   }
 
   /* ============================== Управление микрофоном, камерой, экраном, рукой, реакциями ============================== */
@@ -1542,6 +1743,8 @@
     C.busyMic = true;
     try {
       if (on) {
+        const sharedCtx = getSharedAudioContext();
+        if (sharedCtx && sharedCtx.state === 'suspended') sharedCtx.resume().catch(() => {});
         const okMic = await acquireMic();
         if (!okMic) {
           toast(t('Нет доступа к микрофону. Разрешите микрофон в браузере.'), true);
@@ -1692,19 +1895,29 @@
     }
   }
 
-  /* ============================== Индикация активной речи ============================== */
+  /* ============================== Индикация активной речи и живой докладчик ============================== */
   function attachVoiceMonitor(uid, stream) {
+    const tr = liveTrack(stream, 'audio');
+    if (!tr) { removeAnalyser(uid); return; }
+    const existing = C.analysers.get(uid);
+    // Не пересоздаём AnalyserNode и AudioContext, если аудиотрек участника не изменился
+    if (existing && existing.trackId === tr.id && existing.ctx === C.audioCtx && existing.ctx && existing.ctx.state !== 'closed') return;
     removeAnalyser(uid);
-    if (!stream || !stream.getAudioTracks().length) return;
     try {
-      const AC = window.AudioContext || window.webkitAudioContext;
-      if (!AC) return;
-      const ctx = new AC();
+      const ctx = getSharedAudioContext();
+      if (!ctx) return;
       const src = ctx.createMediaStreamSource(stream);
       const analyser = ctx.createAnalyser();
       analyser.fftSize = 256;
       src.connect(analyser);
-      C.analysers.set(uid, { ctx, src, analyser, data: new Uint8Array(analyser.frequencyBinCount) });
+      C.analysers.set(uid, {
+        ctx,
+        src,
+        analyser,
+        trackId: tr.id,
+        data: new Uint8Array(analyser.frequencyBinCount),
+        timeData: new Uint8Array(analyser.fftSize)
+      });
     } catch {}
   }
 
@@ -1712,49 +1925,184 @@
     const a = C.analysers.get(uid);
     if (!a) return;
     try { a.src.disconnect(); } catch {}
-    try { a.ctx.close(); } catch {}
+    try { a.analyser.disconnect(); } catch {}
     C.analysers.delete(uid);
   }
 
   function clearAllAnalysers() {
     for (const uid of [...C.analysers.keys()]) removeAnalyser(uid);
+    if (C.audioCtx) {
+      try { C.audioCtx.close(); } catch {}
+      C.audioCtx = null;
+    }
   }
 
-  function startTimers() {
-    stopTimers();
-    C.speakTimer = setInterval(() => {
-      if (!C.joined || !M || !M.user) return;
-      let changed = false;
-      for (const [uid, a] of C.analysers) {
-        if (uid === M.user.id && !C.micOn) {
-          if (C.speaking.delete(uid)) changed = true;
-          continue;
+  function sampleAnalyserLevel(a) {
+    if (!a || !a.analyser) return 0;
+    try {
+      if (typeof a.analyser.getByteTimeDomainData === 'function' && a.timeData) {
+        a.analyser.getByteTimeDomainData(a.timeData);
+        let sumSq = 0;
+        for (let i = 0; i < a.timeData.length; i++) {
+          const v = (a.timeData[i] - 128) / 128;
+          sumSq += v * v;
         }
-        try {
-          a.analyser.getByteFrequencyData(a.data);
-          let sum = 0;
-          for (let i = 0; i < a.data.length; i++) sum += a.data[i];
-          const nowTalking = (sum / a.data.length) > 15;
-          if (nowTalking && !C.speaking.has(uid)) {
-            C.speaking.add(uid);
-            if (uid !== M.user.id) C.lastSpeakerId = uid;
-            changed = true;
-          } else if (!nowTalking && C.speaking.has(uid)) {
-            C.speaking.delete(uid);
-            changed = true;
-          }
-        } catch {}
+        const rms = Math.sqrt(sumSq / a.timeData.length);
+        if (rms > 0.0005) return Math.min(1, rms * 2.2);
       }
-      if (changed) {
-        document.querySelectorAll('[data-cf-tile]').forEach(el => {
-          el.classList.toggle('speaking', C.speaking.has(el.dataset.cfTile));
-        });
-        if (C.prefs.viewMode === 'speaker' && !C.pinnedId && !(C.room && C.room.participants.some(p => p.screenOn))) {
+      if (typeof a.analyser.getByteFrequencyData === 'function' && a.data) {
+        a.analyser.getByteFrequencyData(a.data);
+        let sum = 0;
+        for (let i = 0; i < a.data.length; i++) sum += a.data[i];
+        return Math.min(1, (sum / a.data.length) / 255);
+      }
+    } catch {}
+    return 0;
+  }
+
+  function sampleRemoteRtpAudioLevel(peerId) {
+    const entry = C.peers.get(peerId);
+    const pc = entry && entry.pc;
+    if (!pc) return 0;
+    let receivers = [];
+    if (typeof pc.getReceivers === 'function') {
+      receivers = pc.getReceivers() || [];
+    } else if (typeof pc.getTransceivers === 'function') {
+      receivers = (pc.getTransceivers() || []).map(tx => tx && tx.receiver).filter(Boolean);
+    }
+    let best = 0;
+    const now = Date.now();
+    for (const rx of receivers) {
+      if (!rx || !rx.track || rx.track.kind !== 'audio' || rx.track.readyState !== 'live') continue;
+      if (typeof rx.getSynchronizationSources !== 'function') continue;
+      try {
+        const srcs = rx.getSynchronizationSources() || [];
+        for (const s of srcs) {
+          if (!s || typeof s.audioLevel !== 'number') continue;
+          // Игнорируем устаревшие источники (> 1.5 сек назад)
+          if (typeof s.timestamp === 'number' && s.timestamp > 1e12 && now - s.timestamp > 1500) continue;
+          if (s.audioLevel > best) best = s.audioLevel;
+        }
+      } catch {}
+    }
+    return Math.min(1, Math.max(0, best));
+  }
+
+  function sampleVoiceLevel(uid) {
+    const myId = M && M.user ? M.user.id : '';
+    if (uid === myId) {
+      if (!C.micOn) return 0;
+      return sampleAnalyserLevel(C.analysers.get(uid));
+    }
+    const peerInfo = C.room && (C.room.participants || []).find(p => p.userId === uid);
+    if (peerInfo && peerInfo.micOn === false) return 0;
+    const rtp = sampleRemoteRtpAudioLevel(uid);
+    const ana = sampleAnalyserLevel(C.analysers.get(uid));
+    return Math.max(rtp, ana);
+  }
+
+  function pollActiveSpeakers(nowOverride) {
+    if (!C.joined || !M || !M.user) return;
+    const now = typeof nowOverride === 'number' ? nowOverride : Date.now();
+    const myId = M.user.id;
+    const uidSet = new Set();
+    for (const p of (C.room && C.room.participants) || []) {
+      if (p && p.userId) uidSet.add(p.userId);
+    }
+    for (const uid of C.analysers.keys()) uidSet.add(uid);
+    for (const uid of C.peers.keys()) uidSet.add(uid);
+
+    let changed = false;
+    let bestRemoteId = '';
+    let bestRemoteLvl = 0;
+    let localLvl = 0;
+
+    for (const uid of uidSet) {
+      const raw = sampleVoiceLevel(uid);
+      const prev = C.voiceLevels.get(uid) || 0;
+      // Быстрая атака и быстрый спад при тишине (~400 мс), чтобы докладчик переключался живо, но без мерцания между словами
+      const lvl = raw > prev ? (prev * 0.2 + raw * 0.8) : (prev * 0.18 + raw * 0.82);
+      C.voiceLevels.set(uid, lvl);
+      const wasTalking = C.speaking.has(uid);
+      // Гистерезис на нормализованной шкале [0..1]
+      const nowTalking = wasTalking ? lvl >= 0.018 : lvl >= 0.035;
+      if (nowTalking && !wasTalking) {
+        C.speaking.add(uid);
+        C.speakingSince.set(uid, now);
+        changed = true;
+      } else if (!nowTalking && wasTalking) {
+        C.speaking.delete(uid);
+        C.speakingSince.delete(uid);
+        changed = true;
+      }
+      if (nowTalking) {
+        if (uid === myId) {
+          localLvl = lvl;
+        } else if (lvl > bestRemoteLvl) {
+          bestRemoteLvl = lvl;
+          bestRemoteId = uid;
+        }
+      }
+    }
+
+    // Выбираем самого громкого говорящего прямо сейчас (если говорят удалённый и я — приоритет удалённому; если говорю только я — я докладчик)
+    const bestId = bestRemoteId || (localLvl > 0 ? myId : '');
+    let speakerChanged = false;
+    const curId = C.activeSpeakerId || C.lastSpeakerId;
+    if (bestId) {
+      const bestSince = C.speakingSince.get(bestId) || now;
+      if (!curId || curId === bestId) {
+        if (C.activeSpeakerId !== bestId) speakerChanged = true;
+        C.activeSpeakerId = bestId;
+        C.lastSpeakerId = bestId;
+        C.speakerHoldUntil = Math.max(C.speakerHoldUntil || 0, now + 1200);
+      } else if (!C.speaking.has(curId)) {
+        // Предыдущий докладчик замолчал — быстро переключаемся на нового говорящего (порог 180 мс от случайных щелчков)
+        if (now - bestSince >= 180) {
+          C.activeSpeakerId = bestId;
+          C.lastSpeakerId = bestId;
+          C.speakerHoldUntil = now + 1200;
+          speakerChanged = true;
+        }
+      } else {
+        // Говорят двое одновременно — переключаемся после короткого удержания, если новый докладчик заметно громче
+        const curLvl = C.voiceLevels.get(curId) || 0;
+        const bestLvl = bestId === myId ? localLvl : bestRemoteLvl;
+        if (now >= (C.speakerHoldUntil || 0) && bestLvl > curLvl * 1.15) {
+          C.activeSpeakerId = bestId;
+          C.lastSpeakerId = bestId;
+          C.speakerHoldUntil = now + 1200;
+          speakerChanged = true;
+        }
+      }
+    }
+
+    if (changed || speakerChanged) {
+      document.querySelectorAll('[data-cf-tile]').forEach(el => {
+        el.classList.toggle('speaking', C.speaking.has(el.dataset.cfTile));
+      });
+      const stage = document.getElementById('cfStage');
+      const stageVid = document.getElementById('cfStageVideo');
+      if (stage && stageVid && stageVid.dataset.stageTarget && stageVid.dataset.stageTarget.startsWith('cam:')) {
+        const stUid = stageVid.dataset.stageTarget.slice(4);
+        stage.classList.toggle('is-speaking', C.speaking.has(stUid));
+      }
+      const hasScreen = Boolean(C.room && (C.room.participants || []).some(p => p.screenOn));
+      if (speakerChanged && !C.pinnedId && !hasScreen) {
+        if (C.prefs.viewMode === 'speaker') {
+          patchStageAndGrid();
+          syncMediaElements();
+        } else if (isMobileViewport() && ((C.room && C.room.participants) || []).length > MOBILE_PAGE_SIZE) {
           patchStageAndGrid();
           syncMediaElements();
         }
       }
-    }, 220);
+    }
+  }
+
+  function startTimers() {
+    stopTimers();
+    C.speakTimer = setInterval(() => pollActiveSpeakers(), 200);
 
     C.clockTimer = setInterval(() => {
       const el = document.getElementById('cfClock');
@@ -1781,6 +2129,7 @@
     const list = (C.room && C.room.participants) ? C.room.participants.slice() : [];
     const hostId = C.room ? C.room.teacherId : '';
     const meId = M && M.user ? M.user.id : '';
+    const liveSpkId = C.activeSpeakerId && C.speaking.has(C.activeSpeakerId) ? C.activeSpeakerId : '';
     return list.sort((a, b) => {
       if (a.screenOn !== b.screenOn) return a.screenOn ? -1 : 1;
       // Поднятые руки всегда выходят в самое начало (в точном порядке очереди, как в Zoom!)
@@ -1789,8 +2138,15 @@
         const diff = (a.handRaisedAt || a.joinedAt || 0) - (b.handRaisedAt || b.joinedAt || 0);
         if (diff !== 0) return diff;
       }
+      // Тот, кто говорит прямо сейчас, поднимается выше остальных (виден на 1-й странице на телефоне)
+      if (liveSpkId) {
+        if (a.userId === liveSpkId && b.userId !== liveSpkId) return -1;
+        if (b.userId === liveSpkId && a.userId !== liveSpkId) return 1;
+      }
       if (a.userId === hostId) return -1;
       if (b.userId === hostId) return 1;
+      // Участники с включённой камерой идут перед пустыми аватарками
+      if (Boolean(a.camOn) !== Boolean(b.camOn)) return a.camOn ? -1 : 1;
       if (a.userId === meId) return -1;
       if (b.userId === meId) return 1;
       return a.joinedAt - b.joinedAt;
@@ -1837,8 +2193,8 @@
       const raw = portrait
         ? ((e.clientY - rect.top) / rect.height) * 100
         : ((e.clientX - rect.left) / rect.width) * 100;
-      const min = portrait ? 36 : 44;
-      const max = portrait ? 80 : 82;
+      const min = portrait ? 44 : 44;
+      const max = portrait ? 82 : 82;
       C.splitRatio = Math.round(Math.max(min, Math.min(max, raw)));
       applySplitStyle();
     };
@@ -1881,6 +2237,7 @@
       if (next !== C.mobilePage) {
         C.mobilePage = next;
         patchStageAndGrid();
+        syncMediaElements();
       }
     }, { passive: true });
   }
@@ -1942,6 +2299,15 @@
     }
     bindSplitter(document.getElementById('cfSplitter'), document.getElementById('cfStageBody'));
     bindMobileSwipe(document.getElementById('cfGridWrap'));
+    const stageArea = document.getElementById('cfStageArea');
+    if (stageArea && typeof stageArea.addEventListener === 'function') {
+      stageArea.addEventListener('click', () => {
+        if (C.popover) {
+          C.popover = '';
+          patchHeaderAndDock();
+        }
+      });
+    }
   }
 
   function patchActiveRoom() {
@@ -2027,9 +2393,11 @@
       topbar.querySelector('#cfBtnExpand').onclick = () => toggleFullConference();
     }
 
-    // Нижняя панель управления в стиле Zoom (понятные названия и цвета в едином стиле KU Message)
+    // Нижняя панель управления: на ПК — классическая строка Zoom, на телефоне — 5 крупных удобных кнопок + шторка «Ещё»
     const dock = document.getElementById('cfDock');
     if (dock) {
+      const moreOpen = C.popover === 'more';
+      const moreAlert = Boolean(handsCount || C.handRaised || C.screenOn || C.drawer === 'people' || C.drawer === 'devices' || C.popover === 'react' || C.popover === 'host');
       dock.innerHTML = `
         <div class="cf-dock-group cf-dock-left">
           <button type="button" class="cf-d-btn ${C.micOn ? 'on' : 'muted'}" id="cfMicBtn" title="${t(C.micOn ? 'Выключить микрофон (M)' : 'Включить микрофон (M)')}">
@@ -2044,15 +2412,6 @@
         </div>
 
         <div class="cf-dock-group cf-dock-center">
-          <button type="button" class="cf-d-btn ${C.drawer === 'people' ? 'active-tab' : ''}" id="cfBtnPeople" title="${t('Список участников')}">
-            <span class="cf-d-ic">
-              ${svg('users')}
-              <em class="cf-d-cnt">${people.length}</em>
-              ${handsCount ? `<em class="cf-d-hand-dot" title="${t('Поднятые руки')}">✋${handsCount}</em>` : ''}
-            </span>
-            <span class="cf-d-lbl">${t('Участники')}</span>
-          </button>
-
           <button type="button" class="cf-d-btn ${C.drawer === 'chat' ? 'active-tab' : ''}" id="cfBtnChat" title="${t('Чат конференции')}">
             <span class="cf-d-ic">
               ${svg('chat')}
@@ -2061,60 +2420,91 @@
             <span class="cf-d-lbl">${t('Чат')}</span>
           </button>
 
-          <button type="button" class="cf-d-btn cf-d-share ${C.screenOn ? 'sharing' : ''} ${!allowScr ? 'locked' : ''}" id="cfScreenBtn" title="${t(C.screenOn ? 'Остановить демонстрацию экрана' : allowScr ? 'Показать свой экран' : 'Преподаватель может выдать право на экран')} (${esc(qPreset.maxWidth === 3840 ? '4K' : qPreset.maxWidth === 1920 ? '1080p' : '720p')})">
-            <span class="cf-d-ic">${svg(C.screenOn ? 'screenOff' : 'screen')}</span>
-            <span class="cf-d-lbl">${t(C.screenOn ? 'Стоп экран' : 'Экран')}</span>
+          <button type="button" class="cf-d-btn only-cf-m ${moreOpen ? 'active-tab' : ''}" id="cfMoreBtn" aria-expanded="${moreOpen}" title="${t('Ещё')}">
+            <span class="cf-d-ic">
+              ${svg('more')}
+              ${moreAlert ? `<em class="cf-d-more-dot">${handsCount ? handsCount : ''}</em>` : ''}
+            </span>
+            <span class="cf-d-lbl">${t('Ещё')}</span>
           </button>
 
-          <button type="button" class="cf-d-btn ${C.handRaised ? 'hand' : ''}" id="cfHandBtn" title="${t(C.handRaised ? 'Опустить руку (H)' : 'Поднять руку (H)')}">
-            <span class="cf-d-ic">${svg('hand')}</span>
-            <span class="cf-d-lbl">${t(C.handRaised ? 'Опустить' : 'Рука')}</span>
-          </button>
-
-          <button type="button" class="cf-d-btn ${C.popover === 'react' ? 'active-tab' : ''}" id="cfReactBtn" title="${t('Отправить реакцию')}">
-            <span class="cf-d-ic">${svg('smile')}</span>
-            <span class="cf-d-lbl">${t('Реакции')}</span>
-          </button>
-
-          ${host ? `
-            <button type="button" class="cf-d-btn ${C.popover === 'host' || r.allowStudentScreen ? 'active-tab' : ''}" id="cfHostScreenPerm" title="${t('Управление конференцией и правами студентов')}">
-              <span class="cf-d-ic">${svg('shield')}</span>
-              <span class="cf-d-lbl">${t('Управление')}</span>
+          <div class="cf-dock-more ${moreOpen ? 'open' : ''}" id="cfDockMore">
+            <button type="button" class="cf-d-btn ${C.drawer === 'people' ? 'active-tab' : ''}" id="cfBtnPeople" title="${t('Список участников')}">
+              <span class="cf-d-ic">
+                ${svg('users')}
+                <em class="cf-d-cnt">${people.length}</em>
+                ${handsCount ? `<em class="cf-d-hand-dot" title="${t('Поднятые руки')}">✋${handsCount}</em>` : ''}
+              </span>
+              <span class="cf-d-lbl">${t('Участники')}</span>
             </button>
-          ` : ''}
 
-          <button type="button" class="cf-d-btn ${C.drawer === 'devices' ? 'active-tab' : ''}" id="cfBtnDevices" title="${t('Настройки микрофона и камеры')}">
-            <span class="cf-d-ic">${svg('sliders')}</span>
-            <span class="cf-d-lbl">${t('Настройки')}</span>
-          </button>
+            <button type="button" class="cf-d-btn cf-d-share ${C.screenOn ? 'sharing' : ''} ${!allowScr ? 'locked' : ''}" id="cfScreenBtn" title="${t(C.screenOn ? 'Остановить демонстрацию экрана' : allowScr ? 'Показать свой экран' : 'Преподаватель может выдать право на экран')} (${esc(qPreset.maxWidth === 3840 ? '4K' : qPreset.maxWidth === 1920 ? '1080p' : '720p')})">
+              <span class="cf-d-ic">${svg(C.screenOn ? 'screenOff' : 'screen')}</span>
+              <span class="cf-d-lbl">${t(C.screenOn ? 'Стоп экран' : 'Экран')}</span>
+            </button>
+
+            <button type="button" class="cf-d-btn ${C.handRaised ? 'hand' : ''}" id="cfHandBtn" title="${t(C.handRaised ? 'Опустить руку (H)' : 'Поднять руку (H)')}">
+              <span class="cf-d-ic">${svg('hand')}</span>
+              <span class="cf-d-lbl">${t(C.handRaised ? 'Опустить' : 'Рука')}</span>
+            </button>
+
+            <button type="button" class="cf-d-btn ${C.popover === 'react' ? 'active-tab' : ''}" id="cfReactBtn" title="${t('Отправить реакцию')}">
+              <span class="cf-d-ic">${svg('smile')}</span>
+              <span class="cf-d-lbl">${t('Реакции')}</span>
+            </button>
+
+            ${host ? `
+              <button type="button" class="cf-d-btn ${C.popover === 'host' || r.allowStudentScreen ? 'active-tab' : ''}" id="cfHostScreenPerm" title="${t('Управление конференцией и правами студентов')}">
+                <span class="cf-d-ic">${svg('shield')}</span>
+                <span class="cf-d-lbl">${t('Управление')}</span>
+              </button>
+            ` : ''}
+
+            <button type="button" class="cf-d-btn ${C.drawer === 'devices' ? 'active-tab' : ''}" id="cfBtnDevices" title="${t('Настройки микрофона и камеры')}">
+              <span class="cf-d-ic">${svg('sliders')}</span>
+              <span class="cf-d-lbl">${t('Настройки')}</span>
+            </button>
+
+            ${host ? `
+              <button type="button" class="cf-d-btn only-cf-m muted" id="cfMoreLeaveBtn" title="${t('Выйти из конференции, не завершая её')}">
+                <span class="cf-d-ic">${svg('phoneOff')}</span>
+                <span class="cf-d-lbl">${t('Выйти')}</span>
+              </button>
+            ` : ''}
+          </div>
         </div>
 
         <div class="cf-dock-group cf-dock-right">
           ${host ? `
             <button type="button" class="cf-zoom-end" id="cfEndAllBtn" title="${t('Завершить конференцию для всех')}">
-              ${t('Завершить')}
+              <span class="cf-end-ic only-cf-m">${svg('phoneOff')}</span>
+              <span>${t('Завершить')}</span>
             </button>
             <button type="button" class="cf-zoom-leave-sub" id="cfLeaveBtn" title="${t('Выйти из конференции, не завершая её')}">
               ${svg('phoneOff')}
             </button>
           ` : `
             <button type="button" class="cf-zoom-end" id="cfLeaveBtn" title="${t('Выйти из конференции')}">
-              ${t('Выйти')}
+              <span class="cf-end-ic only-cf-m">${svg('phoneOff')}</span>
+              <span>${t('Выйти')}</span>
             </button>
           `}
         </div>
       `;
-      dock.querySelector('#cfMicBtn').onclick = () => setMic(!C.micOn, false);
-      dock.querySelector('#cfCamBtn').onclick = () => toggleCamera();
-      dock.querySelector('#cfBtnPeople').onclick = () => { C.drawer = C.drawer === 'people' ? '' : 'people'; patchHeaderAndDock(); patchDrawer(); };
-      dock.querySelector('#cfBtnChat').onclick = () => { C.drawer = C.drawer === 'chat' ? '' : 'chat'; if (C.drawer === 'chat') C.unreadChat = 0; patchHeaderAndDock(); patchDrawer(); };
-      dock.querySelector('#cfScreenBtn').onclick = () => toggleScreenShare();
-      dock.querySelector('#cfHandBtn').onclick = () => toggleHand();
+      dock.querySelector('#cfMicBtn').onclick = () => { if (C.popover === 'more') C.popover = ''; setMic(!C.micOn, false); };
+      dock.querySelector('#cfCamBtn').onclick = () => { if (C.popover === 'more') C.popover = ''; toggleCamera(); };
+      dock.querySelector('#cfMoreBtn').onclick = () => { C.popover = C.popover === 'more' ? '' : 'more'; patchHeaderAndDock(); };
+      dock.querySelector('#cfBtnPeople').onclick = () => { C.popover = ''; C.drawer = C.drawer === 'people' ? '' : 'people'; patchHeaderAndDock(); patchDrawer(); };
+      dock.querySelector('#cfBtnChat').onclick = () => { C.popover = ''; C.drawer = C.drawer === 'chat' ? '' : 'chat'; if (C.drawer === 'chat') C.unreadChat = 0; patchHeaderAndDock(); patchDrawer(); };
+      dock.querySelector('#cfScreenBtn').onclick = () => { C.popover = ''; patchHeaderAndDock(); toggleScreenShare(); };
+      dock.querySelector('#cfHandBtn').onclick = () => { C.popover = ''; patchHeaderAndDock(); toggleHand(); };
       dock.querySelector('#cfReactBtn').onclick = () => { C.popover = C.popover === 'react' ? '' : 'react'; patchHeaderAndDock(); };
-      dock.querySelector('#cfBtnDevices').onclick = async () => { C.drawer = C.drawer === 'devices' ? '' : 'devices'; await refreshDevices(); patchHeaderAndDock(); patchDrawer(); };
+      dock.querySelector('#cfBtnDevices').onclick = async () => { C.popover = ''; C.drawer = C.drawer === 'devices' ? '' : 'devices'; await refreshDevices(); patchHeaderAndDock(); patchDrawer(); };
       dock.querySelector('#cfLeaveBtn').onclick = () => leaveConference(false);
+      const moreLeave = dock.querySelector('#cfMoreLeaveBtn');
+      if (moreLeave) moreLeave.onclick = () => { C.popover = ''; leaveConference(false); };
       const endBtn = dock.querySelector('#cfEndAllBtn');
-      if (endBtn) endBtn.onclick = () => endConferenceForAll();
+      if (endBtn) endBtn.onclick = () => { C.popover = ''; endConferenceForAll(); };
       const hostBtn = dock.querySelector('#cfHostScreenPerm');
       if (hostBtn) hostBtn.onclick = () => { C.popover = C.popover === 'host' ? '' : 'host'; patchHeaderAndDock(); };
     }
@@ -2201,10 +2591,12 @@
 
     const sharer = allPeople.find(p => p.screenOn) || null;
     const pinnedPeer = C.pinnedId ? allPeople.find(p => p.userId === C.pinnedId) : null;
-    // В режиме «Докладчик» (как в Zoom Speaker View) на сцене автоматически активный говорящий / поднявший руку / преподаватель
+    // В режиме «Докладчик» (как в Zoom Speaker View) на сцене всегда тот, кто говорит прямо сейчас (или последний докладчик / поднявший руку / преподаватель)
     let speakerPeer = null;
     if (!sharer && !pinnedPeer && C.prefs.viewMode === 'speaker' && allPeople.length > 1) {
-      const activeSpeakingId = [...C.speaking].find(uid => uid !== myId) || C.lastSpeakerId;
+      const activeSpeakingId = (C.activeSpeakerId && allPeople.some(p => p.userId === C.activeSpeakerId))
+        ? C.activeSpeakerId
+        : ([...C.speaking].find(uid => allPeople.some(p => p.userId === uid)) || C.lastSpeakerId);
       speakerPeer = allPeople.find(p => p.userId === activeSpeakingId)
         || handQueue[0]
         || allPeople.find(p => p.userId === r.teacherId)
@@ -2215,6 +2607,7 @@
     // Определяем, что на главной сцене: демонстрация экрана (приоритет!) -> закреплённый -> докладчик (Speaker View)
     const stagePeer = pinnedPeer || speakerPeer;
     const hasStage = Boolean(sharer || stagePeer);
+    const hideStagePeerTile = Boolean(!sharer && stagePeer && allPeople.length > 1);
     area.classList.toggle('with-stage', hasStage);
     const stageBody = document.getElementById('cfStageBody');
     if (stageBody) {
@@ -2222,6 +2615,7 @@
       stageBody.classList.toggle('is-screen', Boolean(sharer));
     }
     stage.hidden = !hasStage;
+    stage.classList.toggle('is-speaking', Boolean(!sharer && stagePeer && C.speaking.has(stagePeer.userId)));
     const splitter = document.getElementById('cfSplitter');
     if (splitter) splitter.hidden = !hasStage;
     applySplitStyle();
@@ -2234,7 +2628,7 @@
     if (hasStage) {
       if (sharer) {
         const qTag = sharer.userId === myId ? ` · ${C.prefs.screenQuality === 'max' ? '4K' : C.prefs.screenQuality === 'balanced' ? '720p' : '1080p'}` : '';
-        if (badge) badge.innerHTML = `${svg('screen')} <b>${esc(sharer.fio)}</b> · ${t('Демонстрация экрана')}${qTag}`;
+        if (badge) badge.innerHTML = `${svg('screen')} <span class="cf-sb-name"><b>${esc(sharer.fio)}</b> · ${t('Демонстрация экрана')}${qTag}</span>`;
         if (unpinBtn) unpinBtn.hidden = true;
         if (stageVid) {
           stageVid.muted = true;
@@ -2248,7 +2642,9 @@
       } else if (stagePeer) {
         const rank = handRank.get(stagePeer.userId);
         const handTag = rank ? ` · ✋ #${rank}` : '';
-        if (badge) badge.innerHTML = `${svg(pinnedPeer ? 'pin' : 'mic')} <b>${esc(stagePeer.fio)}</b>${stagePeer.group ? ` (${esc(stagePeer.group)})` : ''}${handTag}`;
+        const isLiveSpk = C.speaking.has(stagePeer.userId);
+        const spkTag = isLiveSpk ? `<i class="cf-speak-dot" aria-hidden="true"></i>` : '';
+        if (badge) badge.innerHTML = `${spkTag}${svg(pinnedPeer ? 'pin' : 'mic')} <span class="cf-sb-name"><b>${esc(stagePeer.fio)}</b>${isLiveSpk ? ` · ${t('Говорит')}` : (stagePeer.group ? ` (${esc(stagePeer.group)})` : '')}${handTag}</span>`;
         if (unpinBtn) unpinBtn.hidden = !pinnedPeer;
         if (stageVid) {
           stageVid.muted = true;
@@ -2274,18 +2670,25 @@
     if (C.mobilePage < 0) C.mobilePage = 0;
     const pageStart = mobileGal && totalPages > 1 ? C.mobilePage * MOBILE_PAGE_SIZE : 0;
     const pageEnd = mobileGal && totalPages > 1 ? pageStart + MOBILE_PAGE_SIZE : people.length;
-    const visibleCount = mobileGal && totalPages > 1 ? Math.max(1, Math.min(MOBILE_PAGE_SIZE, people.length - pageStart)) : people.length;
+    const visiblePeople = people.filter((p, idx) => {
+      if (hideStagePeerTile && stagePeer && p.userId === stagePeer.userId) return false;
+      return idx >= pageStart && idx < pageEnd;
+    });
+    const visibleCount = visiblePeople.length;
+    const spanLastUserId = (!hasStage && visibleCount === 3 && visiblePeople[2]) ? visiblePeople[2].userId : '';
 
     const gridWrap = document.getElementById('cfGridWrap');
     if (gridWrap) gridWrap.classList.toggle('filmstrip-wrap', hasStage);
 
-    // Обновляем классы сетки под количество видимых камер (как в Zoom Gallery / Mobile 2x2 / Filmstrip)
+    // Обновляем классы сетки под количество видимых камер (1, 2, 3, 4, 5–6, 7–9, 10+ / Filmstrip)
     grid.className = 'cf-grid' +
-      (hasStage ? ' filmstrip' : '') +
+      (hasStage ? (' filmstrip' + (visibleCount <= 1 ? ' filmstrip-single' : '')) : '') +
       (!hasStage && visibleCount === 1 ? ' n1'
         : !hasStage && visibleCount === 2 ? ' n2'
         : !hasStage && visibleCount === 3 ? ' n3'
-        : !hasStage && visibleCount <= 4 ? ' n4' : '');
+        : !hasStage && visibleCount === 4 ? ' n4'
+        : !hasStage && visibleCount <= 6 ? ' n6'
+        : !hasStage && visibleCount <= 9 ? ' n9' : '');
 
     // Переиспользуем существующие DOM-плитки, чтобы <video> НЕ мигали и НЕ ставились на паузу!
     const wantedIds = new Set(people.map(p => p.userId));
@@ -2330,7 +2733,9 @@
 
       const vidEl = tile.querySelector('.cf-tile-vid');
       if (vidEl && isMe) vidEl.classList.add('mirror');
-      tile.hidden = idx < pageStart || idx >= pageEnd;
+      const dupOnStage = hideStagePeerTile && stagePeer && p.userId === stagePeer.userId;
+      tile.hidden = dupOnStage || idx < pageStart || idx >= pageEnd;
+      tile.classList.toggle('cf-tile-span-last', p.userId === spanLastUserId);
       tile.classList.toggle('speaking', C.speaking.has(p.userId));
       tile.classList.toggle('pinned', isPinned);
       tile.classList.toggle('hand-raised', Boolean(p.handRaised));
@@ -2346,8 +2751,12 @@
       if (pinBtn) pinBtn.classList.toggle('on', isPinned);
       const micIc = tile.querySelector('.cf-mic-ic');
       if (micIc) {
-        micIc.className = 'cf-mic-ic ' + (p.micOn ? 'on' : 'off');
-        micIc.innerHTML = svg(p.micOn ? 'mic' : 'micOff');
+        const micKey = p.micOn ? '1' : '0';
+        if (micIc.dataset.micOn !== micKey) {
+          micIc.dataset.micOn = micKey;
+          micIc.className = 'cf-mic-ic ' + (p.micOn ? 'on' : 'off');
+          micIc.innerHTML = svg(p.micOn ? 'mic' : 'micOff');
+        }
       }
       // Перемещаем узел ТОЛЬКО если порядок реально изменился (безусловный appendChild ставит <video> на паузу!)
       if (grid.children[idx] !== tile) {
@@ -2367,9 +2776,9 @@
         `;
         const prev = pager.querySelector('#cfPgPrev');
         const next = pager.querySelector('#cfPgNext');
-        if (prev) prev.onclick = () => { if (C.mobilePage > 0) { C.mobilePage--; patchStageAndGrid(); } };
-        if (next) next.onclick = () => { if (C.mobilePage < totalPages - 1) { C.mobilePage++; patchStageAndGrid(); } };
-        pager.querySelectorAll('[data-pg]').forEach(b => { b.onclick = () => { C.mobilePage = Number(b.dataset.pg) || 0; patchStageAndGrid(); }; });
+        if (prev) prev.onclick = () => { if (C.mobilePage > 0) { C.mobilePage--; patchStageAndGrid(); syncMediaElements(); } };
+        if (next) next.onclick = () => { if (C.mobilePage < totalPages - 1) { C.mobilePage++; patchStageAndGrid(); syncMediaElements(); } };
+        pager.querySelectorAll('[data-pg]').forEach(b => { b.onclick = () => { C.mobilePage = Number(b.dataset.pg) || 0; patchStageAndGrid(); syncMediaElements(); }; });
       } else {
         pager.hidden = true;
         pager.innerHTML = '';
@@ -2625,7 +3034,9 @@
       if (vid) {
         vid.muted = true;
         const stream = isMe ? C.camStream : C.remoteCam.get(p.userId);
-        const hasLiveCam = Boolean(p.camOn && stream && liveTrack(stream, 'video'));
+        // Не декодируем и не рендерим скрытые плитки на других страницах мобильной сетки
+        const tileVisible = !tile.hidden;
+        const hasLiveCam = Boolean(tileVisible && p.camOn && stream && liveTrack(stream, 'video'));
         if (hasLiveCam) {
           if (vid.srcObject !== stream) vid.srcObject = stream;
           vid.hidden = false;
@@ -2634,7 +3045,10 @@
           if (ava) ava.hidden = true;
           if (vid.paused) vid.play().catch(() => {});
         } else {
-          if (vid.srcObject) vid.srcObject = null;
+          if (vid.srcObject) {
+            try { if (typeof vid.pause === 'function') vid.pause(); } catch {}
+            vid.srcObject = null;
+          }
           vid.hidden = true;
           tile.classList.remove('has-vid');
           const ava = tile.querySelector('.cf-tile-ava');
@@ -2761,9 +3175,7 @@
         if (v.srcObject && !v.hidden && v.paused) v.play().catch(() => {});
       });
     }
-    for (const a of C.analysers.values()) {
-      if (a && a.ctx && a.ctx.state === 'suspended') a.ctx.resume().catch(() => {});
-    }
+    if (C.audioCtx && C.audioCtx.state === 'suspended') C.audioCtx.resume().catch(() => {});
     C.audioUnlockToastShown = false;
   }
   document.addEventListener('pointerdown', unlockConfMedia, { passive: true });
@@ -2797,7 +3209,7 @@
     if (!C.joined || !C.room) return;
     if (resizeTimer) clearTimeout(resizeTimer);
     resizeTimer = setTimeout(() => {
-      if (C.joined && C.room) patchStageAndGrid();
+      if (C.joined && C.room) { patchStageAndGrid(); syncMediaElements(); }
     }, 120);
   });
 

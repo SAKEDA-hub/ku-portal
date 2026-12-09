@@ -954,12 +954,19 @@ test('Zoom-style raise-hand queue, lower_all_hands moderation, low-latency WebRT
   };
 
   let lastScreenParams = null;
+  let lastCamParams = null;
   const fakeScreenSender = {
     track: { id: 'scr-1', kind: 'video', readyState: 'live' },
     getParameters: () => ({ encodings: [{}] }),
     setParameters: async (p) => { lastScreenParams = p; }
   };
-  const fakeReceiver = { playoutDelayHint: 0.5, jitterBufferTarget: 250 };
+  const fakeCamSender = {
+    track: { id: 'cam-1', kind: 'video', readyState: 'live' },
+    getParameters: () => ({ encodings: [{}] }),
+    setParameters: async (p) => { lastCamParams = p; }
+  };
+  const fakeVideoReceiver = { track: { kind: 'video' }, playoutDelayHint: 0.5, jitterBufferTarget: 250 };
+  const fakeAudioReceiver = { track: { kind: 'audio' }, playoutDelayHint: 0.5, jitterBufferTarget: 250 };
 
   const ls = { _m: {}, getItem(k) { return this._m[k] || null; }, setItem(k, v) { this._m[k] = String(v); }, removeItem(k) { delete this._m[k]; } };
   const bodyEl = makeEl('body', 'body');
@@ -993,7 +1000,7 @@ test('Zoom-style raise-hand queue, lower_all_hands moderation, low-latency WebRT
     vm.runInContext(fs.readFileSync(path.join(root, rel), 'utf8'), sandbox, { filename: rel });
   }
   const confCode = fs.readFileSync(path.join(root, 'ku-message/conference.js'), 'utf8')
-    .replace('window.KUConf = {', 'window.__cfZoom = { C, mountActiveShell, patchActiveRoom, updatePref, applyScreenSenderParams, applyLowLatencyReceiver };\n  window.KUConf = {');
+    .replace('window.KUConf = {', 'window.__cfZoom = { C, mountActiveShell, patchActiveRoom, updatePref, applyScreenSenderParams, applyCamSenderParams, applyLowLatencyReceiver };\n  window.KUConf = {');
   vm.runInContext(confCode, sandbox, { filename: 'ku-message/conference.js' });
 
   vm.runInContext(`
@@ -1029,18 +1036,38 @@ test('Zoom-style raise-hand queue, lower_all_hands moderation, low-latency WebRT
   assert.equal(grid.children[0].classList.contains('hand-raised'), true);
   assert.equal(grid.children[1].dataset.cfTile, 'std_2');
 
-  // Проверяем низкую задержку приёмника (playoutDelayHint=0, jitterBufferTarget=0)
-  sandbox.__rx = { receiver: fakeReceiver };
+  // Проверяем плавную низкую задержку приёмника (не 0 мс, чтобы не было рывков и PLI-штормов!)
+  sandbox.__rxVid = { receiver: fakeVideoReceiver };
+  sandbox.__rxAud = { receiver: fakeAudioReceiver };
   sandbox.__tx = fakeScreenSender;
+  sandbox.__camTx = fakeCamSender;
   vm.runInContext(`
-    window.__cfZoom.applyLowLatencyReceiver(window.__rx);
-    window.__cfZoom.applyScreenSenderParams(window.__tx);
+    window.__cfZoom.applyLowLatencyReceiver(window.__rxVid);
+    window.__cfZoom.applyLowLatencyReceiver(window.__rxAud);
+    window.__cfZoom.applyScreenSenderParams(window.__tx, 1);
+    window.__cfZoom.applyCamSenderParams(window.__camTx, 1);
   `, sandbox);
-  assert.equal(fakeReceiver.playoutDelayHint, 0);
-  assert.equal(fakeReceiver.jitterBufferTarget, 0);
-  assert.equal(lastScreenParams.degradationPreference, 'maintain-resolution', 'screen share must never drop resolution');
+  assert.equal(fakeVideoReceiver.playoutDelayHint, 0.08);
+  assert.equal(fakeVideoReceiver.jitterBufferTarget, 80);
+  assert.equal(fakeAudioReceiver.playoutDelayHint, 0.05);
+  assert.equal(fakeAudioReceiver.jitterBufferTarget, 50);
+  assert.equal(lastScreenParams.degradationPreference, 'maintain-resolution', '1-on-1 screen share keeps crisp resolution');
   assert.equal(lastScreenParams.encodings[0].scaleResolutionDownBy, 1.0);
-  assert.ok(lastScreenParams.encodings[0].maxBitrate >= 4_500_000, 'high screen preset should allocate >= 4.5 Mbps');
+  assert.equal(lastScreenParams.encodings[0].maxBitrate, 2_800_000, 'high screen preset caps per-peer bitrate cleanly');
+  assert.equal(lastCamParams.encodings[0].maxBitrate, 1_100_000, '1-on-1 camera uses smooth 1.1 Mbps budget');
+
+  // При 6 собеседниках в P2P-сетке битрейт, fps и деградация автоматически адаптируются под нагрузку
+  vm.runInContext(`
+    window.__cfZoom.C.screenOn = true;
+    window.__cfZoom.applyScreenSenderParams(window.__tx, 6);
+    window.__cfZoom.applyCamSenderParams(window.__camTx, 6);
+    window.__cfZoom.C.screenOn = false;
+  `, sandbox);
+  assert.ok(lastScreenParams.encodings[0].maxBitrate <= 800_000, 'multi-peer screen share scales per-peer bitrate down');
+  assert.ok(lastScreenParams.encodings[0].maxFramerate <= 12, 'multi-peer screen share lowers fps to avoid encoder saturation');
+  assert.equal(lastScreenParams.degradationPreference, 'balanced', 'multi-peer screen share avoids 1fps stalls');
+  assert.ok(lastCamParams.encodings[0].maxBitrate <= 200_000, 'camera scales down strongly when sharing screen to many peers');
+  assert.ok(lastCamParams.encodings[0].scaleResolutionDownBy >= 2.0);
 
   // Проверяем, что бесполезная кнопка приближения (#cfStageFitBtn) удалена, а Zoom-разделитель (#cfSplitter) присутствует
   assert.equal(elements.has('cfStageFitBtn'), false, 'useless zoom/fit button must be removed');
@@ -1053,14 +1080,14 @@ test('Zoom-style raise-hand queue, lower_all_hands moderation, low-latency WebRT
     setPref('mode', 'midnight');
     setPref('palette', 'violet');
     window.__cfZoom.updatePref({ screenQuality: 'max', viewMode: 'speaker' }, { reapplyMedia: true });
-    window.__cfZoom.applyScreenSenderParams(window.__tx);
+    window.__cfZoom.applyScreenSenderParams(window.__tx, 1);
     window.__cfZoom.C.drawer = 'devices';
     window.__cfZoom.patchActiveRoom();
   `, sandbox);
   assert.equal(sandbox.document.documentElement.dataset.mode, 'dark');
   assert.equal(sandbox.document.documentElement.dataset.surface, 'midnight');
   assert.equal(sandbox.document.documentElement.dataset.palette, 'violet');
-  assert.equal(lastScreenParams.encodings[0].maxBitrate, 6_500_000);
+  assert.equal(lastScreenParams.encodings[0].maxBitrate, 4_500_000);
   assert.equal(JSON.parse(ls.getItem('ku_conf_prefs_v1')).screenQuality, 'max');
   // В режиме Speaker View сцена и Zoom-разделитель автоматически активируются
   assert.equal(elements.get('cfStage').hidden, false);
@@ -1095,4 +1122,360 @@ test('Zoom-style raise-hand queue, lower_all_hands moderation, low-latency WebRT
     window.__cfZoom.patchActiveRoom();
   `, sandbox);
   assert.equal(mobileGrid.children.filter(c => !c.hidden).length, 2, 'page 2 should display remaining 2 tiles');
+});
+
+test('conference avoids lag regressions: <=2 default STUN servers, ice_batch signaling, single shared AudioContext, and coalesced SDP offers', async (t) => {
+  const vm = require('node:vm');
+
+  const app = installation(t, true);
+  await app.start();
+  const baseMatch = /KU Portal: (http:\/\/127\.0\.0\.1:\d+)/.exec(app.output());
+  assert.ok(baseMatch);
+  const baseUrl = baseMatch[1];
+  const creds = demoCredentials(app);
+  const teacher = await loginPortal(app, 'teacher@demo.kz', creds['teacher@demo.kz']);
+  const student = await loginPortal(app, 'student@demo.kz', creds['student@demo.kz']);
+  const tList = await app.request('/api/message/list', { token: teacher.token });
+  const space = tList.value.spaces[0];
+
+  const created = await app.request('/api/message/conf/create', {
+    token: teacher.token,
+    body: { ch: space.id, mode: 'video', title: 'Lag Fix Verification' }
+  });
+  const confId = created.value.room.id;
+  const stunUrls = (created.value.room.iceServers || []).flatMap(s => Array.isArray(s.urls) ? s.urls : [s.urls]).filter(Boolean);
+  assert.ok(stunUrls.length >= 1 && stunUrls.length <= 2, 'default ICE config should use at most 2 STUN servers to avoid slow discovery');
+
+  await app.request('/api/message/conf/join', { token: teacher.token, body: { confId, micOn: true, camOn: true } });
+  await app.request('/api/message/conf/join', { token: student.token, body: { confId, micOn: false, camOn: false } });
+
+  // Проверяем пакетную отправку ICE-кандидатов (ice_batch) через сервер
+  const badBatch = await app.request('/api/message/conf/signal', {
+    token: teacher.token,
+    body: { confId, to: student.user.id, type: 'ice_batch', data: { candidates: [] } }
+  });
+  assert.equal(badBatch.status, 400);
+
+  const sseAbort = new AbortController();
+  const sseRes = await fetch(baseUrl + '/api/message/conf/events?id=' + encodeURIComponent(confId), {
+    headers: { Authorization: 'Bearer ' + student.token },
+    signal: sseAbort.signal
+  });
+  assert.equal(sseRes.status, 200);
+  const reader = sseRes.body.getReader();
+  const dec = new TextDecoder();
+  await reader.read(); // connected
+
+  const okBatch = await app.request('/api/message/conf/signal', {
+    token: teacher.token,
+    body: {
+      confId,
+      to: student.user.id,
+      type: 'ice_batch',
+      data: { candidates: [{ candidate: 'candidate:1 1 udp 1 127.0.0.1 5000 typ host' }, { candidate: 'candidate:2 1 udp 1 127.0.0.1 5001 typ host' }] }
+    }
+  });
+  assert.equal(okBatch.status, 200);
+  const batchChunk = await reader.read();
+  sseAbort.abort();
+  const batchText = dec.decode(batchChunk.value);
+  assert.match(batchText, /"type":"ice_batch"/);
+  assert.match(batchText, /candidate:2/);
+
+  // Клиент: единый AudioContext (не пересоздаётся) и схлопывание дублирующихся offer при addTrack + onnegotiationneeded
+  let audioCtxCreated = 0;
+  let audioCtxClosed = 0;
+  let offersSent = 0;
+  class FakeAudioContext {
+    constructor() { audioCtxCreated += 1; this.state = 'running'; }
+    createMediaStreamSource() { return { connect() {}, disconnect() {} }; }
+    createAnalyser() { return { fftSize: 256, frequencyBinCount: 128, getByteFrequencyData() {}, disconnect() {} }; }
+    close() { audioCtxClosed += 1; this.state = 'closed'; }
+  }
+  class FakeMediaStream {
+    constructor(tracks = []) { this._tracks = [...tracks]; }
+    getTracks() { return [...this._tracks]; }
+    getVideoTracks() { return this._tracks.filter(x => x.kind === 'video'); }
+    getAudioTracks() { return this._tracks.filter(x => x.kind === 'audio'); }
+  }
+  let createdPc = null;
+  class CoalescePC {
+    constructor() {
+      this.signalingState = 'stable';
+      this.connectionState = 'connected';
+      this.iceConnectionState = 'connected';
+      this._senders = [];
+      createdPc = this;
+    }
+    addTrack(track) {
+      const sender = { track, getParameters: () => ({ encodings: [{}] }), setParameters: async () => {} };
+      this._senders.push(sender);
+      return sender;
+    }
+    getTransceivers() { return []; }
+    createDataChannel() { return {}; }
+    async setLocalDescription() {
+      this.localDescription = { type: 'offer', sdp: 'v=0' };
+      this.signalingState = 'have-local-offer';
+    }
+    async addIceCandidate() {}
+    close() { this.signalingState = 'closed'; }
+  }
+
+  const sandbox = {
+    console, setTimeout, clearTimeout, setInterval: () => 0, clearInterval: () => {},
+    AbortController, TextDecoder, URL, URLSearchParams,
+    CSS: { escape: (s) => String(s) },
+    AudioContext: FakeAudioContext,
+    MediaStream: FakeMediaStream,
+    RTCPeerConnection: CoalescePC,
+    fetch: async (u, opts) => {
+      if (String(u).includes('/message/conf/signal') && opts && opts.body) {
+        const parsed = JSON.parse(opts.body);
+        if (parsed.type === 'offer') offersSent += 1;
+      }
+      return { ok: true, json: async () => ({ ok: true }) };
+    },
+    localStorage: { _m: {}, getItem(k) { return this._m[k] || null; }, setItem(k, v) { this._m[k] = String(v); }, removeItem(k) { delete this._m[k]; } },
+    sessionStorage: { _m: {}, getItem(k) { return this._m[k] || null; }, setItem(k, v) { this._m[k] = String(v); } },
+    navigator: { mediaDevices: null },
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    location: { origin: 'http://127.0.0.1:3000', hostname: '127.0.0.1', pathname: '/ku-message/', href: 'http://127.0.0.1:3000/ku-message/', hash: '#/conf/c1' },
+    history: { replaceState() {} },
+    document: {
+      title: '', visibilityState: 'visible', activeElement: null,
+      documentElement: { dataset: {}, lang: 'ru' },
+      body: { appendChild() {}, querySelector: () => null },
+      createElement: () => ({ dataset: {}, style: {}, classList: { add() {}, remove() {}, toggle() {} }, querySelector: () => null, querySelectorAll: () => [], addEventListener() {} }),
+      getElementById: () => null,
+      querySelector: () => null, querySelectorAll: () => [],
+      addEventListener() {}, removeEventListener() {}
+    },
+    addEventListener() {}, removeEventListener() {}
+  };
+  sandbox.window = sandbox; sandbox.self = sandbox;
+  vm.createContext(sandbox);
+  const root = path.join(__dirname, '..');
+  for (const rel of ['public/i18n.js', 'ku-message/core.js']) {
+    vm.runInContext(fs.readFileSync(path.join(root, rel), 'utf8'), sandbox, { filename: rel });
+  }
+  const confCode = fs.readFileSync(path.join(root, 'ku-message/conference.js'), 'utf8')
+    .replace('window.KUConf = {', 'window.__cfPerf = { C, ensurePeer, attachVoiceMonitor, clearAllAnalysers };\n  window.KUConf = {');
+  vm.runInContext(confCode, sandbox, { filename: 'ku-message/conference.js' });
+
+  vm.runInContext(`
+    M.token = 'tok';
+    M.user = { id: 'u_z', fio: 'Teacher', role: 'teacher' };
+    window.__cfPerf.C.joined = true;
+    window.__cfPerf.C.activeId = 'c1';
+    window.__cfPerf.C.room = { id: 'c1', participants: [], iceServers: [] };
+    window.__cfPerf.C.camOn = true;
+    window.__cfPerf.C.camStream = new MediaStream([{ id: 'cam-1', kind: 'video', readyState: 'live' }]);
+    const s1 = new MediaStream([{ id: 'aud-1', kind: 'audio', readyState: 'live' }]);
+    const s2 = new MediaStream([{ id: 'aud-2', kind: 'audio', readyState: 'live' }]);
+    window.__cfPerf.attachVoiceMonitor('p1', s1);
+    window.__cfPerf.attachVoiceMonitor('p1', s1);
+    window.__cfPerf.attachVoiceMonitor('p2', s2);
+    window.__cfPerf.ensurePeer('u_a');
+  `, sandbox);
+
+  // Симулируем немедленный onnegotiationneeded после addTrack — должен уйти строго ОДИН offer!
+  assert.ok(createdPc);
+  createdPc.onnegotiationneeded();
+  await new Promise(r => setTimeout(r, 30));
+
+  assert.equal(audioCtxCreated, 1, 'multiple voice monitors and repeated calls must share a single AudioContext');
+  assert.equal(audioCtxClosed, 0, 'shared AudioContext must not be destroyed on repeated attachVoiceMonitor calls');
+  assert.equal(offersSent, 1, 'addTrack + onnegotiationneeded must coalesce into a single SDP offer');
+
+  vm.runInContext('window.__cfPerf.clearAllAnalysers();', sandbox);
+  assert.equal(audioCtxClosed, 1, 'shared AudioContext closes cleanly on leave');
+});
+
+test('active speaker switches dynamically to whoever is talking right now, deduplicates stage camera tile, and renders mobile More dock cleanly', async () => {
+  const vm = require('node:vm');
+  const elements = new Map();
+  const makeEl = (tag = 'div', id = '') => {
+    const el = {
+      tagName: String(tag).toUpperCase(),
+      _id: id,
+      get id() { return this._id; },
+      set id(v) { this._id = String(v || ''); if (this._id) elements.set(this._id, el); },
+      _html: '',
+      get innerHTML() { return this._html; },
+      set innerHTML(val) {
+        this._html = String(val || '');
+        for (const m of this._html.matchAll(/\bid="([^"]+)"/g)) {
+          if (!elements.has(m[1])) makeEl('div', m[1]);
+        }
+      },
+      className: '', textContent: '', value: '', hidden: false, disabled: false,
+      muted: false, autoplay: false, playsInline: false, paused: false, srcObject: null,
+      children: [], dataset: {},
+      style: { _vars: {}, setProperty(k, v) { this._vars[k] = v; }, removeProperty(k) { delete this._vars[k]; } },
+      classList: {
+        _set: new Set(),
+        add(...cs) { cs.forEach(c => this._set.add(c)); },
+        remove(...cs) { cs.forEach(c => this._set.delete(c)); },
+        toggle(c, on) { if (on === undefined ? !this._set.has(c) : on) this._set.add(c); else this._set.delete(c); },
+        contains(c) { return this._set.has(c); }
+      },
+      setAttribute() {},
+      remove() {
+        if (this.parentNode) {
+          const i = this.parentNode.children.indexOf(this);
+          if (i >= 0) this.parentNode.children.splice(i, 1);
+          this.parentNode = null;
+        }
+      },
+      focus() {}, play: async () => {}, pause() {},
+      appendChild(ch) { if (ch) { this.children.push(ch); ch.parentNode = this; if (ch.id) elements.set(ch.id, ch); } return ch; },
+      insertBefore(ch, ref) {
+        if (!ch) return ch;
+        const cur = this.children.indexOf(ch);
+        if (cur >= 0) this.children.splice(cur, 1);
+        const rIdx = ref ? this.children.indexOf(ref) : -1;
+        if (rIdx >= 0) this.children.splice(rIdx, 0, ch);
+        else this.children.push(ch);
+        return ch;
+      },
+      addEventListener() {},
+      querySelector(sel) {
+        if (sel.startsWith('#')) return elements.get(sel.slice(1)) || null;
+        if (sel.startsWith('[data-cf-tile=')) return this.children.find(c => sel.includes(c.dataset?.cfTile || '__none__')) || null;
+        if (sel === '.cf-tile-vid') return this._vid || (this._vid = makeEl('video'));
+        if (sel === '.cf-tile-ava') return this._ava || (this._ava = makeEl('div'));
+        if (sel === '.cf-pin-btn') return this._pinBtn || (this._pinBtn = makeEl('button'));
+        if (sel === '.cf-mic-ic') return this._micIc || (this._micIc = makeEl('span'));
+        return null;
+      },
+      querySelectorAll(sel) {
+        if (sel === '[data-cf-tile]') return (elements.get('cfGrid')?.children || []).filter(c => c.dataset?.cfTile);
+        return [];
+      }
+    };
+    if (id) elements.set(id, el);
+    return el;
+  };
+
+  const bodyEl = makeEl('body', 'body');
+  makeEl('div', 'main'); makeEl('div', 'app'); makeEl('div', 'list'); makeEl('div', 'km');
+
+  const levels = { std_1: 0, std_2: 0 };
+  const makePeerEntry = (uid) => ({
+    pc: {
+      signalingState: 'stable',
+      getReceivers: () => [{
+        track: { kind: 'audio', readyState: 'live' },
+        getSynchronizationSources: () => [{ audioLevel: levels[uid] || 0 }]
+      }],
+      getTransceivers: () => []
+    }
+  });
+
+  const sandbox = {
+    console, setTimeout, clearTimeout, setInterval: () => 0, clearInterval: () => {},
+    AbortController, TextDecoder, URL, URLSearchParams,
+    CSS: { escape: (s) => String(s) },
+    fetch: async () => ({ ok: true, json: async () => ({ ok: true }) }),
+    localStorage: { _m: {}, getItem(k) { return this._m[k] || null; }, setItem(k, v) { this._m[k] = String(v); }, removeItem(k) { delete this._m[k]; } },
+    sessionStorage: { _m: {}, getItem(k) { return this._m[k] || null; }, setItem(k, v) { this._m[k] = String(v); } },
+    navigator: { mediaDevices: null },
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    location: { origin: 'http://127.0.0.1:3000', hostname: '127.0.0.1', pathname: '/ku-message/', href: 'http://127.0.0.1:3000/ku-message/', hash: '#/conf/c1' },
+    history: { replaceState() {} },
+    document: {
+      title: '', visibilityState: 'visible', activeElement: null,
+      documentElement: { dataset: {}, lang: 'ru' },
+      body: bodyEl,
+      createElement: (tag) => makeEl(tag),
+      getElementById: (id) => elements.get(id) || null,
+      querySelector: () => null,
+      querySelectorAll: (sel) => sel === '[data-cf-tile]' ? (elements.get('cfGrid')?.children || []).filter(c => c.dataset?.cfTile) : [],
+      addEventListener() {}, removeEventListener() {}
+    },
+    addEventListener() {}, removeEventListener() {}
+  };
+  sandbox.window = sandbox; sandbox.self = sandbox;
+  vm.createContext(sandbox);
+  const root = path.join(__dirname, '..');
+  for (const rel of ['public/i18n.js', 'ku-message/core.js']) {
+    vm.runInContext(fs.readFileSync(path.join(root, rel), 'utf8'), sandbox, { filename: rel });
+  }
+  const confCode = fs.readFileSync(path.join(root, 'ku-message/conference.js'), 'utf8')
+    .replace('window.KUConf = {', 'window.__cfSpk = { C, mountActiveShell, patchActiveRoom, pollActiveSpeakers, updatePref };\n  window.KUConf = {');
+  vm.runInContext(confCode, sandbox, { filename: 'ku-message/conference.js' });
+
+  sandbox.__p1 = makePeerEntry('std_1');
+  sandbox.__p2 = makePeerEntry('std_2');
+  vm.runInContext(`
+    M.token = 'tok';
+    M.user = { id: 'tch_1', fio: 'Преподаватель', role: 'teacher' };
+    window.__cfSpk.C.joined = true;
+    window.__cfSpk.C.activeId = 'c1';
+    window.__cfSpk.C.viewedId = 'c1';
+    window.__cfSpk.C.prefs.viewMode = 'speaker';
+    window.__cfSpk.C.peers.set('std_1', window.__p1);
+    window.__cfSpk.C.peers.set('std_2', window.__p2);
+    window.__cfSpk.C.room = {
+      id: 'c1', title: 'Семинар', subjectTitle: 'Предмет', teacherId: 'tch_1',
+      mode: 'video', status: 'live', createdAt: Date.now() - 5000, participantCount: 3,
+      participants: [
+        { userId: 'tch_1', fio: 'Преподаватель', role: 'teacher', micOn: true, camOn: true, screenOn: false, handRaised: false, joinedAt: 1 },
+        { userId: 'std_1', fio: 'Алина', role: 'student', micOn: true, camOn: true, screenOn: false, handRaised: false, joinedAt: 2 },
+        { userId: 'std_2', fio: 'Данияр', role: 'student', micOn: true, camOn: true, screenOn: false, handRaised: false, joinedAt: 3 }
+      ]
+    };
+    window.__cfSpk.mountActiveShell();
+    window.__cfSpk.patchActiveRoom();
+  `, sandbox);
+
+  // 1. Начинает говорить Алина (std_1) -> мгновенно становится докладчиком на сцене, её дублирующая плитка в ленте скрывается
+  levels.std_1 = 0.25; levels.std_2 = 0;
+  vm.runInContext('window.__cfSpk.pollActiveSpeakers(1000);', sandbox);
+  assert.equal(elements.get('cfStageVideo').dataset.stageTarget, 'cam:std_1', 'speaking participant std_1 must become active stage speaker');
+  assert.match(elements.get('cfStageBadge').innerHTML, /Алина/);
+  assert.match(elements.get('cfStageBadge').innerHTML, /Говорит/);
+  const visibleTiles1 = elements.get('cfGrid').children.filter(c => !c.hidden).map(c => c.dataset.cfTile);
+  assert.equal(visibleTiles1.includes('std_1'), false, 'active stage speaker tile must not duplicate in filmstrip');
+  assert.equal(visibleTiles1.length, 2, 'other 2 participants remain visible in filmstrip');
+
+  // 2. Алина замолкает, начинает говорить Данияр (std_2) -> сцена быстро переключается на Данияра (без залипания!)
+  levels.std_1 = 0; levels.std_2 = 0.30;
+  vm.runInContext('window.__cfSpk.pollActiveSpeakers(1300); window.__cfSpk.pollActiveSpeakers(1600);', sandbox);
+  assert.equal(elements.get('cfStageVideo').dataset.stageTarget, 'cam:std_2', 'stage must switch cleanly to std_2 once std_1 stops talking');
+  assert.match(elements.get('cfStageBadge').innerHTML, /Данияр/);
+  const visibleTiles2 = elements.get('cfGrid').children.filter(c => !c.hidden).map(c => c.dataset.cfTile);
+  assert.equal(visibleTiles2.includes('std_2'), false, 'new stage speaker std_2 must not duplicate in filmstrip');
+  assert.equal(visibleTiles2.includes('std_1'), true, 'previous speaker std_1 reappears in filmstrip');
+
+  // 3. Мобильная кнопка «Ещё» (#cfMoreBtn) открывает и закрывает шторку .cf-dock-more
+  const dockEl = elements.get('cfDock');
+  assert.match(dockEl.innerHTML, /cfMoreBtn/);
+  assert.match(dockEl.innerHTML, /cfDockMore/);
+  const moreBtn = elements.get('cfMoreBtn');
+  assert.ok(moreBtn && typeof moreBtn.onclick === 'function');
+  moreBtn.onclick();
+  assert.match(dockEl.innerHTML, /cf-dock-more open/);
+  elements.get('cfMoreBtn').onclick();
+  assert.doesNotMatch(dockEl.innerHTML, /cf-dock-more open/);
+
+  // 4. Мобильная страница 2 с 3 оставшимися плитками выставляет класс cf-tile-span-last на 3-й видимой плитке (а не по :nth-of-type)
+  sandbox.matchMedia = (q) => ({ matches: q.includes('max-width: 720px'), addEventListener() {} });
+  vm.runInContext(`
+    window.__cfSpk.C.room.participants = [
+      { userId: 'tch_1', fio: 'Преп', role: 'teacher', micOn: true, camOn: true, screenOn: false, handRaised: false, joinedAt: 1 },
+      { userId: 's1', fio: 'S1', role: 'student', micOn: false, camOn: true, screenOn: false, handRaised: false, joinedAt: 2 },
+      { userId: 's2', fio: 'S2', role: 'student', micOn: false, camOn: true, screenOn: false, handRaised: false, joinedAt: 3 },
+      { userId: 's3', fio: 'S3', role: 'student', micOn: false, camOn: true, screenOn: false, handRaised: false, joinedAt: 4 },
+      { userId: 's4', fio: 'S4', role: 'student', micOn: false, camOn: true, screenOn: false, handRaised: false, joinedAt: 5 },
+      { userId: 's5', fio: 'S5', role: 'student', micOn: false, camOn: true, screenOn: false, handRaised: false, joinedAt: 6 },
+      { userId: 's6', fio: 'S6', role: 'student', micOn: false, camOn: true, screenOn: false, handRaised: false, joinedAt: 7 }
+    ];
+    window.__cfSpk.C.mobilePage = 1;
+    window.__cfSpk.updatePref({ viewMode: 'gallery' });
+  `, sandbox);
+  const page2Visible = elements.get('cfGrid').children.filter(c => !c.hidden);
+  assert.equal(page2Visible.length, 3, 'page 2 should show remaining 3 tiles');
+  assert.equal(page2Visible[2].classList.contains('cf-tile-span-last'), true, '3rd visible tile on page 2 must get cf-tile-span-last for centered 2+1 layout');
 });
