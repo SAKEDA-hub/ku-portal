@@ -91,7 +91,9 @@
     busyCam: false,
     busyScreen: false,
     unreadChat: 0,
-    shellMounted: false
+    shellMounted: false,
+    reportCache: new Map(),
+    reportFilter: { id: '', status: 'all', group: 'all', q: '', showChat: false }
   };
 
   function applyConfPrefs() {
@@ -322,6 +324,17 @@
     return h ? `${h}:${pad(m)}:${pad(sec)}` : `${pad(m)}:${pad(sec)}`;
   }
 
+  function fmtDurHuman(ms) {
+    const totalSec = Math.max(0, Math.round((Number(ms) || 0) / 1000));
+    if (totalSec < 60) return `${totalSec} ${t('сек')}`;
+    const h = Math.floor(totalSec / 3600);
+    const m = Math.floor((totalSec % 3600) / 60);
+    const sec = totalSec % 60;
+    if (h > 0) return m > 0 ? `${h} ${t('ч')} ${m} ${t('мин')}` : `${h} ${t('ч')}`;
+    if (m < 5 && sec > 0) return `${m} ${t('мин')} ${sec} ${t('сек')}`;
+    return `${m} ${t('мин')}`;
+  }
+
   function isHost() {
     return Boolean(C.room && M && M.user && C.room.teacherId === M.user.id);
   }
@@ -506,12 +519,22 @@
     const histHTML = hist.length
       ? `<div class="sep">${t('Завершённые')}</div>` + hist.map(r => {
           const mm = modeMeta(r.mode);
-          const dur = r.endedAt && r.createdAt ? fmtDur(r.endedAt - r.createdAt) : '';
+          const durMs = r.durationMs || (r.endedAt && r.createdAt ? Math.max(0, r.endedAt - r.createdAt) : 0);
+          const dur = durMs ? fmtDurHuman(durMs) : '';
+          const sub = `${esc(tv(r.subjectTitle))}${dur ? ' · ' + esc(dur) : ''}`;
+          if (r.hasReport) {
+            const on = C.viewedId === r.id && !(C.joined && C.activeId === r.id);
+            const st = r.stats;
+            const badge = st && st.invitedCount > 0
+              ? `<span class="cf-hist-att" title="${t('Присутствовали на занятии')}">${st.attendedCount}/${st.invitedCount}</span>`
+              : `<small class="muted">${esc(String(r.peakParticipants || 0))} ${t('уч.')}</small>`;
+            return rowHTML(`#/conf/${encodeURIComponent(r.id)}`, `<span class="sq cf-sq done" style="--h:${hue(r.ch)}">${svg(mm.icon)}</span>`, r.title, sub, esc(whenShort(r.endedAt || r.createdAt)), badge, on, false);
+          }
           return `<div class="row cf-hist-row" title="${esc(r.title)}">
             <span class="sq cf-sq done" style="--h:${hue(r.ch)}">${svg(mm.icon)}</span>
             <span class="row-t">
               <span class="row-1"><b>${esc(r.title)}</b><small>${esc(whenShort(r.endedAt || r.createdAt))}</small></span>
-              <span class="row-2"><span class="row-s">${esc(tv(r.subjectTitle))}${dur ? ' · ' + esc(dur) : ''}</span><small class="muted">${esc(String(r.peakParticipants || 0))} ${t('уч.')}</small></span>
+              <span class="row-2"><span class="row-s">${sub}</span><small class="muted">${esc(String(r.peakParticipants || 0))} ${t('уч.')}</small></span>
             </span>
           </div>`;
         }).join('')
@@ -628,6 +651,24 @@
     await Promise.all([refreshConfs(), refreshDevices()]);
     const found = (C.list.active || []).find(r => r.id === confId);
     if (!found) {
+      // Для преподавателя завершённые конференции открываются как подробный отчёт посещаемости и аналитики
+      if (M && M.user && M.user.role === 'teacher') {
+        let report = C.reportCache.get(confId) || null;
+        if (!report) {
+          try {
+            const res = await api('/message/conf/report?id=' + encodeURIComponent(confId));
+            if (res && res.report) {
+              report = res.report;
+              C.reportCache.set(confId, report);
+            }
+          } catch {}
+        }
+        if (report && C.viewedId === confId) {
+          renderConfReport(report);
+          if (M.tab === 'confs' && typeof paintList === 'function') paintList();
+          return;
+        }
+      }
       if (main) {
         main.innerHTML = `<div class="pane">
           <header class="pane-h"><a class="ib only-m" href="#/">${svg('back')}</a><div class="pane-t"><b>${t('Конференция')}</b></div></header>
@@ -641,6 +682,277 @@
     C.preMic = host || found.mode !== 'audio_lecture';
     C.preCam = false;
     renderPreJoin(found);
+  }
+
+  /* ============================== Отчёт посещаемости и аналитика завершённой конференции (для преподавателя) ============================== */
+  function statusLabel(st) {
+    if (st === 'present') return t('Присутствовал');
+    if (st === 'partial') return t('Частично');
+    return t('Отсутствовал');
+  }
+
+  function buildReportPlainText(report) {
+    const st = report.stats || {};
+    const students = Array.isArray(report.students) ? report.students : [];
+    const lines = [
+      `${report.title} (${tv(report.subjectTitle)})`,
+      `${fmtDay(isoOf(report.createdAt), true)}, ${timeOf(report.createdAt)}–${timeOf(report.endedAt)} (${fmtDurHuman(report.durationMs || 0)})`,
+      `${t('Посещаемость')}: ${st.attendedCount || 0} / ${st.invitedCount || 0} (${st.attendancePct || 0}%)`,
+      ''
+    ];
+    students.forEach((s, i) => {
+      const timeStr = s.status === 'absent'
+        ? t('Отсутствовал')
+        : `${statusLabel(s.status)} · ${fmtDurHuman(s.totalMs)} (${s.stayPct}%) · ${timeOf(s.firstJoinedAt)}–${timeOf(s.lastLeftAt)}`;
+      lines.push(`${i + 1}. ${s.fio}${s.group ? ' (' + s.group + ')' : ''} — ${timeStr}`);
+    });
+    return lines.join('\n');
+  }
+
+  function buildReportCsv(report) {
+    const students = Array.isArray(report.students) ? report.students : [];
+    const cell = (v) => {
+      let s = String(v == null ? '' : v);
+      if (/^[=+\-@\t\r]/.test(s)) s = "'" + s;
+      return '"' + s.replace(/"/g, '""') + '"';
+    };
+    const header = [t('ФИО'), t('Группа'), t('Статус'), t('Время на встрече'), '%', t('Вход'), t('Выход'), t('Подключений'), t('Поднятых рук'), t('Сообщений')];
+    const rows = students.map(s => [
+      s.fio,
+      s.group || '',
+      statusLabel(s.status),
+      s.status === 'absent' ? '0' : fmtDurHuman(s.totalMs),
+      s.status === 'absent' ? '0%' : `${s.stayPct}%`,
+      s.firstJoinedAt ? timeOf(s.firstJoinedAt) : '—',
+      s.lastLeftAt ? timeOf(s.lastLeftAt) : '—',
+      s.joinCount || 0,
+      s.handsRaised || 0,
+      s.chatCount || 0
+    ]);
+    return '\uFEFF' + [header, ...rows].map(r => r.map(cell).join(';')).join('\r\n');
+  }
+
+  function renderConfReport(report) {
+    const main = document.getElementById('main');
+    if (!main || !report) return;
+    if (C.reportFilter.id !== report.id) {
+      C.reportFilter = { id: report.id, status: 'all', group: 'all', q: '', showChat: false };
+    }
+    const f = C.reportFilter;
+    const mm = modeMeta(report.mode);
+    const durMs = report.durationMs || Math.max(0, (report.endedAt || 0) - (report.createdAt || 0));
+    const st = report.stats || {
+      durationMs: durMs,
+      invitedCount: (report.students || []).length,
+      attendedCount: (report.students || []).filter(s => s.status !== 'absent').length,
+      presentCount: (report.students || []).filter(s => s.status === 'present').length,
+      partialCount: (report.students || []).filter(s => s.status === 'partial').length,
+      absentCount: (report.students || []).filter(s => s.status === 'absent').length,
+      attendancePct: 0,
+      avgStayMs: 0,
+      peakParticipants: report.peakParticipants || 0,
+      chatCount: (report.messages || []).length,
+      reactionsCount: 0,
+      handsTotal: 0,
+      groupStats: []
+    };
+    const allStudents = Array.isArray(report.students) ? report.students : [];
+    const groupStats = Array.isArray(st.groupStats) ? st.groupStats : [];
+    const msgs = Array.isArray(report.messages) ? report.messages : [];
+    const qNorm = String(f.q || '').trim().toLowerCase();
+
+    const filtered = allStudents.filter(s => {
+      if (f.group !== 'all' && s.group !== f.group) return false;
+      if (f.status === 'attended' && s.status === 'absent') return false;
+      if (f.status === 'present' && s.status !== 'present') return false;
+      if (f.status === 'partial' && s.status !== 'partial') return false;
+      if (f.status === 'absent' && s.status !== 'absent') return false;
+      if (qNorm && !String(s.fio || '').toLowerCase().includes(qNorm) && !String(s.group || '').toLowerCase().includes(qNorm)) return false;
+      return true;
+    });
+
+    const dateLabel = report.createdAt ? fmtDay(isoOf(report.createdAt), true) : '';
+    const timeRange = report.createdAt && report.endedAt ? `${timeOf(report.createdAt)}–${timeOf(report.endedAt)}` : '';
+
+    main.innerHTML = `<div class="pane cf-pane cf-report-pane" id="cfReportPane">
+      <header class="pane-h">
+        <a class="ib only-m" href="#/" aria-label="${t('Назад')}">${svg('back')}</a>
+        <span class="sq cf-sq done" style="--h:${hue(report.ch)}">${svg(mm.icon)}</span>
+        <div class="pane-t">
+          <b>${esc(report.title)}</b>
+          <small>${esc(tv(report.subjectTitle))} · ${esc(t(mm.short))}${dateLabel ? ' · ' + esc(dateLabel) : ''}${timeRange ? ', ' + esc(timeRange) : ''}</small>
+        </div>
+        <div class="cf-rep-head-acts">
+          <button type="button" class="btn sm" id="cfRepCopyBtn" title="${t('Скопировать список присутствия')}">${svg('checks')}<span>${t('Копировать')}</span></button>
+          <button type="button" class="btn sm" id="cfRepCsvBtn" title="${t('Скачать таблицу CSV')}">${svg('file')}<span>CSV</span></button>
+        </div>
+      </header>
+
+      <div class="pane-b cf-rep-body">
+        <div class="cf-rep-col">
+          <div class="cf-rep-kpis">
+            <div class="cf-kpi">
+              <span class="cf-kpi-lbl">${t('Посещаемость')}</span>
+              <b class="cf-kpi-val">${st.attendedCount} <small>/ ${st.invitedCount}</small></b>
+              <div class="cf-rep-bar"><i style="width:${Math.max(0, Math.min(100, st.attendancePct || 0))}%"></i></div>
+              <span class="cf-kpi-sub">${st.attendancePct || 0}% · ${t('не были')}: ${st.absentCount}</span>
+            </div>
+            <div class="cf-kpi">
+              <span class="cf-kpi-lbl">${t('Длительность')}</span>
+              <b class="cf-kpi-val">${esc(fmtDurHuman(durMs))}</b>
+              <span class="cf-kpi-sub">${esc(timeRange || '—')}</span>
+            </div>
+            <div class="cf-kpi">
+              <span class="cf-kpi-lbl">${t('Среднее время')}</span>
+              <b class="cf-kpi-val">${st.attendedCount ? esc(fmtDurHuman(st.avgStayMs)) : '—'}</b>
+              <span class="cf-kpi-sub">${t('Пик онлайн')}: ${st.peakParticipants || 0}</span>
+            </div>
+            <div class="cf-kpi">
+              <span class="cf-kpi-lbl">${t('Активность')}</span>
+              <b class="cf-kpi-val">${st.chatCount || 0} <small>· ${st.handsTotal || 0}</small></b>
+              <span class="cf-kpi-sub">${t('Сообщ. в чате · поднятых рук')}</span>
+            </div>
+          </div>
+
+          ${groupStats.length > 1 ? `
+            <div class="cf-rep-sec">
+              <div class="cf-rep-sec-h">${t('По группам')}</div>
+              <div class="cf-rep-groups">
+                <button type="button" class="cf-rep-chip ${f.group === 'all' ? 'on' : ''}" data-rep-grp="all">
+                  <span>${t('Все группы')}</span><em>${st.attendedCount}/${st.invitedCount}</em>
+                </button>
+                ${groupStats.map(g => `
+                  <button type="button" class="cf-rep-chip ${f.group === g.group ? 'on' : ''}" data-rep-grp="${esc(g.group)}">
+                    <span>${esc(g.group)}</span><em>${g.attended}/${g.invited} · ${g.pct}%</em>
+                  </button>
+                `).join('')}
+              </div>
+            </div>
+          ` : ''}
+
+          <div class="cf-rep-sec">
+            <div class="cf-rep-sec-top">
+              <div class="cf-rep-sec-h">${t('Список присутствия')} (${filtered.length})</div>
+              <div class="cf-rep-filters" role="tablist">
+                <button type="button" class="cf-rf-btn ${f.status === 'all' ? 'on' : ''}" data-rep-st="all">${t('Все')} (${allStudents.length})</button>
+                <button type="button" class="cf-rf-btn ok ${f.status === 'attended' ? 'on' : ''}" data-rep-st="attended">${t('Были')} (${st.attendedCount})</button>
+                ${st.partialCount ? `<button type="button" class="cf-rf-btn warn ${f.status === 'partial' ? 'on' : ''}" data-rep-st="partial">${t('Частично')} (${st.partialCount})</button>` : ''}
+                <button type="button" class="cf-rf-btn danger ${f.status === 'absent' ? 'on' : ''}" data-rep-st="absent">${t('Не были')} (${st.absentCount})</button>
+              </div>
+            </div>
+
+            ${allStudents.length > 4 ? `
+              <div class="cf-rep-search">
+                ${svg('search')}
+                <input class="inp sm" id="cfRepSearch" value="${esc(f.q)}" placeholder="${t('Поиск по имени или группе…')}" autocomplete="off">
+              </div>
+            ` : ''}
+
+            <div class="cf-rep-card" id="cfRepList">
+              ${filtered.length ? filtered.map(s => {
+                const isAbs = s.status === 'absent';
+                const acts = [];
+                if (s.hadMic) acts.push(`<span class="cf-act-tag" title="${t('Включал(а) микрофон')}">${svg('mic')}</span>`);
+                if (s.hadCam) acts.push(`<span class="cf-act-tag" title="${t('Включал(а) камеру')}">${svg('video')}</span>`);
+                if (s.hadScreen) acts.push(`<span class="cf-act-tag" title="${t('Показывал(а) экран')}">${svg('screen')}</span>`);
+                if (s.handsRaised > 0) acts.push(`<span class="cf-act-tag hand" title="${t('Поднимал(а) руку')}">✋ ${s.handsRaised}</span>`);
+                if (s.chatCount > 0) acts.push(`<span class="cf-act-tag" title="${t('Сообщения в чате')}">${svg('chat')} ${s.chatCount}</span>`);
+                const stayLine = isAbs
+                  ? `<span class="muted">${t('Не подключался к встрече')}</span>`
+                  : `<span>${esc(fmtDurHuman(s.totalMs))} (${s.stayPct}%)</span> · <span class="muted">${esc(timeOf(s.firstJoinedAt))}–${esc(timeOf(s.lastLeftAt))}</span>${s.joinCount > 1 ? ` · <span class="muted">${s.joinCount} ${t('подкл.')}</span>` : ''}`;
+                return `
+                  <div class="cf-rep-row st-${s.status}">
+                    <span class="ava sm" style="--h:${hue(s.userId)}">${initials(s.fio)}</span>
+                    <div class="cf-rep-u">
+                      <div class="cf-rep-u1">
+                        <b>${esc(s.fio)}</b>
+                        ${s.group ? `<span class="cf-rep-grp">${esc(s.group)}</span>` : ''}
+                      </div>
+                      <div class="cf-rep-u2">${stayLine}</div>
+                      ${!isAbs ? `<div class="cf-rep-u-bar"><i style="width:${Math.max(4, Math.min(100, s.stayPct || 0))}%"></i></div>` : ''}
+                    </div>
+                    <div class="cf-rep-r">
+                      <span class="cf-st-pill ${s.status}">${esc(statusLabel(s.status))}</span>
+                      ${acts.length ? `<div class="cf-rep-acts">${acts.join('')}</div>` : ''}
+                    </div>
+                  </div>
+                `;
+              }).join('') : `<div class="empty-s">${t(allStudents.length ? 'По выбранному фильтру студентов нет.' : 'В закреплённых группах пока нет студентов.')}</div>`}
+            </div>
+          </div>
+
+          ${msgs.length ? `
+            <div class="cf-rep-sec">
+              <button type="button" class="cf-rep-chat-tog" id="cfRepChatTog" aria-expanded="${f.showChat}">
+                <span>${svg('chat')} <b>${t('Чат конференции')}</b> (${msgs.length})</span>
+                <span class="cf-rep-chev ${f.showChat ? 'open' : ''}">${svg('chev')}</span>
+              </button>
+              ${f.showChat ? `
+                <div class="cf-rep-card cf-rep-chat-box">
+                  ${msgs.map(m => `
+                    <div class="cf-rep-cmsg">
+                      <div class="cf-rep-cmsg-h"><b>${esc(m.fio)}</b><small>${esc(timeOf(m.at))}</small></div>
+                      <div class="cf-rep-cmsg-t">${md(m.text)}</div>
+                    </div>
+                  `).join('')}
+                </div>
+              ` : ''}
+            </div>
+          ` : ''}
+        </div>
+      </div>
+    </div>`;
+
+    const copyBtn = main.querySelector('#cfRepCopyBtn');
+    if (copyBtn) copyBtn.onclick = async () => {
+      const txt = buildReportPlainText(report);
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(txt);
+          toast(t('Список присутствия скопирован'));
+          return;
+        }
+      } catch {}
+      toast(t('Не удалось скопировать — используйте экспорт CSV'), true);
+    };
+    const csvBtn = main.querySelector('#cfRepCsvBtn');
+    if (csvBtn) csvBtn.onclick = () => {
+      try {
+        const csv = buildReportCsv(report);
+        const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `attendance-${isoOf(report.createdAt || Date.now())}.csv`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 2000);
+      } catch {
+        toast(t('Не удалось скачать файл'), true);
+      }
+    };
+    main.querySelectorAll('[data-rep-grp]').forEach(b => {
+      b.onclick = () => { C.reportFilter.group = b.dataset.repGrp; renderConfReport(report); };
+    });
+    main.querySelectorAll('[data-rep-st]').forEach(b => {
+      b.onclick = () => { C.reportFilter.status = b.dataset.repSt; renderConfReport(report); };
+    });
+    const searchEl = main.querySelector('#cfRepSearch');
+    if (searchEl) {
+      searchEl.oninput = () => {
+        const pos = searchEl.selectionStart;
+        C.reportFilter.q = searchEl.value;
+        renderConfReport(report);
+        const nextInp = document.getElementById('cfRepSearch');
+        if (nextInp) {
+          nextInp.focus();
+          try { if (typeof pos === 'number') nextInp.setSelectionRange(pos, pos); } catch {}
+        }
+      };
+    }
+    const chatTog = main.querySelector('#cfRepChatTog');
+    if (chatTog) chatTog.onclick = () => { C.reportFilter.showChat = !C.reportFilter.showChat; renderConfReport(report); };
   }
 
   function renderPreJoin(room) {
@@ -978,10 +1290,22 @@
         C.ending = true;
         try {
           if (C.sseAbort) { try { C.sseAbort.abort(); } catch {} C.sseAbort = null; }
-          await api('/message/conf/end', { method: 'POST', body: { confId: id } });
+          const endRes = await api('/message/conf/end', { method: 'POST', body: { confId: id } });
+          const summary = endRes && endRes.summary ? endRes.summary : null;
+          if (summary) C.reportCache.set(id, summary);
           C.list.active = (C.list.active || []).filter(r => r.id !== id);
-          toast(t('Конференция завершена'));
-          await leaveConference(false, true);
+          toast(t(summary ? 'Конференция завершена — отчёт о посещаемости готов' : 'Конференция завершена'));
+          if (summary) {
+            await leaveConference(true, true);
+            C.viewedId = id;
+            await refreshConfs();
+            if (typeof refreshList === 'function') refreshList();
+            renderConfReport(summary);
+            const km = document.getElementById('km');
+            if (km) km.classList.add('open');
+          } else {
+            await leaveConference(false, true);
+          }
         } catch (e) {
           toast(e.message, true);
         } finally {

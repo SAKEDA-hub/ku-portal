@@ -190,7 +190,7 @@ function createMessages(ctx) {
   const pubTask = (t) => ({ id: t.id, title: t.title, text: t.text, due: t.due, file: t.file || null, at: t.at, edited: t.edited || null });
 
   /* ------------------------------ Ответы ------------------------------ */
-  const conferences = createConferences({ ok, bad, access, spacesOf, notifySubject, subjName, teacherFio, getDB, notifyUsers, markDirty });
+  const conferences = createConferences({ ok, bad, access, spacesOf, notifySubject, subjName, teacherFio, getDB, saveDB, notifyUsers, markDirty });
 
   function listView(db, u) {
     const today = ymd(new Date());

@@ -60,6 +60,15 @@ function scrubUsers(db, idList, { keepTeaching = true } = {}) {
   scrubClubs(db, ids);
   if (db.dorm && Array.isArray(db.dorm.requests)) db.dorm.requests = db.dorm.requests.filter(r => !ids.has(r.by));
   if (Array.isArray(db.help)) db.help = db.help.filter(r => !ids.has(r.by)); // обращения преподавателя (server/help.js)
+  if (Array.isArray(db.confHistory)) {
+    db.confHistory = db.confHistory
+      .filter(h => keepTeaching || (!ids.has(h.teacherId) && !removedSubjects.has(h.subjectId)))
+      .map(h => ({
+        ...h,
+        students: Array.isArray(h.students) ? h.students.filter(s => !ids.has(s.userId)) : [],
+        messages: Array.isArray(h.messages) ? h.messages.filter(m => !ids.has(m.from)) : []
+      }));
+  }
   const files = Array.isArray(db.files) ? db.files.filter(f => ids.has(f.owner)).map(f => f.id) : [];
   if (Array.isArray(db.files)) db.files = db.files.filter(f => !ids.has(f.owner));
   return files;

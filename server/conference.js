@@ -14,7 +14,8 @@ const REACTIONS = new Set(['👍', '👏', '❤️', '🔥', '❓']);
 const MAX_TITLE = 140;
 const MAX_CHAT = 800;
 const MAX_CHAT_HISTORY = 120;
-const MAX_CONF_HISTORY = 40;
+const MAX_CONF_HISTORY = 60;
+const MAX_REPORT_MESSAGES = 40;
 const MAX_SIGNAL_BYTES = 64 * 1024;
 const MAX_PENDING_SIGNALS = 64;
 const PENDING_SIGNAL_TTL_MS = 20_000;
@@ -42,7 +43,7 @@ const ICE_SERVERS = (() => {
 const clip = (s, n) => String(s == null ? '' : s).trim().slice(0, n);
 
 function createConferences(ctx) {
-  const { access, spacesOf, notifySubject, subjName, teacherFio, getDB, notifyUsers, markDirty } = ctx;
+  const { access, spacesOf, notifySubject, subjName, teacherFio, getDB, saveDB, notifyUsers, markDirty } = ctx;
 
   // Конференции живут в оперативной памяти: отвечаем сразу, не блокируя WebRTC-сигналинг очередью записи PostgreSQL
   function writeJsonNow(res, code, obj) {
@@ -82,10 +83,236 @@ function createConferences(ctx) {
 
   // Активные конференции в памяти: id -> room object
   const live = new Map();
-  // Завершённые конференции текущей сессии сервера (история)
-  const history = [];
+  // Запасное хранилище истории (если getDB недоступен)
+  const fallbackHistory = [];
   // SSE-клиенты: Set<{ res, confId, userId, role }>
   const streams = new Set();
+
+  function historyStore() {
+    const db = getDB && getDB();
+    if (!db) return fallbackHistory;
+    if (!Array.isArray(db.confHistory)) db.confHistory = [];
+    return db.confHistory;
+  }
+
+  function persistHistory() {
+    try {
+      if (saveDB) saveDB();
+      else if (markDirty) markDirty();
+    } catch {}
+  }
+
+  function displayNameOf(u) {
+    if (!u) return '';
+    return u.fio || [u.lastName, u.firstName, u.middleName].filter(Boolean).join(' ') || u.login || u.id || '';
+  }
+
+  function ensureAttendanceRec(r, peer) {
+    if (!r || !peer || !peer.userId) return null;
+    if (!r.attendance) r.attendance = new Map();
+    let rec = r.attendance.get(peer.userId);
+    if (!rec) {
+      rec = {
+        userId: peer.userId,
+        fio: peer.fio || peer.userId,
+        role: peer.role || 'student',
+        group: peer.group || '',
+        firstJoinedAt: 0,
+        lastLeftAt: 0,
+        activeSince: 0,
+        totalMs: 0,
+        joinCount: 0,
+        hadMic: false,
+        hadCam: false,
+        hadScreen: false,
+        handsRaised: 0,
+        chatCount: 0,
+        reactionsCount: 0
+      };
+      r.attendance.set(peer.userId, rec);
+    } else {
+      if (peer.fio) rec.fio = peer.fio;
+      if (peer.group) rec.group = peer.group;
+    }
+    return rec;
+  }
+
+  function recordAttendanceJoin(r, peer, now) {
+    const rec = ensureAttendanceRec(r, peer);
+    if (!rec) return;
+    if (!rec.firstJoinedAt) rec.firstJoinedAt = now;
+    if (!rec.activeSince) {
+      rec.activeSince = now;
+      rec.joinCount += 1;
+    }
+    if (peer.micOn) rec.hadMic = true;
+    if (peer.camOn) rec.hadCam = true;
+    if (peer.screenOn) rec.hadScreen = true;
+  }
+
+  function recordAttendanceLeave(r, userId, now) {
+    if (!r || !r.attendance) return;
+    const rec = r.attendance.get(userId);
+    if (!rec) return;
+    if (rec.activeSince) {
+      rec.totalMs += Math.max(0, now - rec.activeSince);
+      rec.activeSince = 0;
+    }
+    rec.lastLeftAt = now;
+  }
+
+  function buildFinishedReport(r, endedAt) {
+    const durationMs = Math.max(0, endedAt - r.createdAt);
+    const db = getDB && getDB();
+    const groupsSet = new Set(r.groups || []);
+    const attendanceMap = r.attendance || new Map();
+
+    // Закрываем активные интервалы для всех, кто оставался в эфире до завершения
+    for (const rec of attendanceMap.values()) {
+      if (rec.activeSince) {
+        rec.totalMs += Math.max(0, endedAt - rec.activeSince);
+        rec.activeSince = 0;
+        rec.lastLeftAt = endedAt;
+      }
+    }
+
+    // Собираем полный список студентов закреплённых групп + любых подключившихся студентов
+    const rosterById = new Map();
+    for (const u of (db && db.users) || []) {
+      if (u.role === 'student' && groupsSet.has(u.group)) {
+        rosterById.set(u.id, { userId: u.id, fio: displayNameOf(u), group: u.group || '' });
+      }
+    }
+    for (const rec of attendanceMap.values()) {
+      if (rec.role === 'student' && !rosterById.has(rec.userId)) {
+        rosterById.set(rec.userId, { userId: rec.userId, fio: rec.fio, group: rec.group || '' });
+      }
+    }
+
+    const students = [];
+    for (const base of rosterById.values()) {
+      const rec = attendanceMap.get(base.userId);
+      const joined = Boolean(rec && rec.joinCount > 0);
+      const totalMs = joined ? Math.min(durationMs || rec.totalMs, rec.totalMs) : 0;
+      const pct = joined
+        ? (durationMs > 0 ? Math.min(100, Math.round((totalMs / durationMs) * 100)) : 100)
+        : 0;
+      // Для реальных занятий (>= 2 мин) присутствие < 40% отмечаем как «Частично»
+      const status = !joined
+        ? 'absent'
+        : (durationMs >= 120_000 && totalMs < durationMs * 0.4 ? 'partial' : 'present');
+      students.push({
+        userId: base.userId,
+        fio: base.fio,
+        group: base.group || '',
+        status,
+        firstJoinedAt: joined ? rec.firstJoinedAt : 0,
+        lastLeftAt: joined ? (rec.lastLeftAt || endedAt) : 0,
+        totalMs,
+        stayPct: pct,
+        joinCount: joined ? rec.joinCount : 0,
+        hadMic: Boolean(rec && rec.hadMic),
+        hadCam: Boolean(rec && rec.hadCam),
+        hadScreen: Boolean(rec && rec.hadScreen),
+        handsRaised: rec ? (rec.handsRaised || 0) : 0,
+        chatCount: rec ? (rec.chatCount || 0) : 0,
+        reactionsCount: rec ? (rec.reactionsCount || 0) : 0
+      });
+    }
+
+    const statusOrder = { present: 0, partial: 1, absent: 2 };
+    students.sort((a, b) => {
+      const sd = statusOrder[a.status] - statusOrder[b.status];
+      if (sd !== 0) return sd;
+      const gd = String(a.group || '').localeCompare(String(b.group || ''), 'ru');
+      if (gd !== 0) return gd;
+      return String(a.fio || '').localeCompare(String(b.fio || ''), 'ru');
+    });
+
+    const invitedCount = students.length;
+    const presentCount = students.filter(s => s.status === 'present').length;
+    const partialCount = students.filter(s => s.status === 'partial').length;
+    const absentCount = students.filter(s => s.status === 'absent').length;
+    const attendedCount = presentCount + partialCount;
+    const attendancePct = invitedCount ? Math.round((attendedCount / invitedCount) * 100) : 0;
+    const attendedList = students.filter(s => s.status !== 'absent');
+    const avgStayMs = attendedList.length
+      ? Math.round(attendedList.reduce((acc, s) => acc + s.totalMs, 0) / attendedList.length)
+      : 0;
+    const handsTotal = students.reduce((acc, s) => acc + s.handsRaised, 0);
+
+    const groupNames = [...new Set([...(r.groups || []), ...students.map(s => s.group).filter(Boolean)])];
+    const groupStats = groupNames.map(g => {
+      const inG = students.filter(s => s.group === g);
+      const attG = inG.filter(s => s.status !== 'absent').length;
+      return {
+        group: g,
+        invited: inG.length,
+        attended: attG,
+        absent: inG.length - attG,
+        pct: inG.length ? Math.round((attG / inG.length) * 100) : 0
+      };
+    });
+
+    return {
+      id: r.id,
+      ch: r.ch,
+      subjectId: r.subjectId,
+      subjectTitle: r.subjectTitle,
+      groups: r.groups,
+      teacherId: r.teacherId,
+      teacherFio: r.teacherFio,
+      title: r.title,
+      mode: r.mode,
+      status: 'ended',
+      createdAt: r.createdAt,
+      endedAt,
+      durationMs,
+      peakParticipants: r.peakParticipants || 0,
+      stats: {
+        durationMs,
+        invitedCount,
+        attendedCount,
+        presentCount,
+        partialCount,
+        absentCount,
+        attendancePct,
+        avgStayMs,
+        peakParticipants: r.peakParticipants || 0,
+        chatCount: r.chatCount || r.messages.length,
+        reactionsCount: r.reactionsCount || 0,
+        handsTotal,
+        groupStats
+      },
+      students,
+      messages: r.messages.slice(-MAX_REPORT_MESSAGES)
+    };
+  }
+
+  function historyListItem(h, viewer) {
+    const canViewReport = Boolean(viewer && viewer.role === 'teacher' && viewer.id === h.teacherId);
+    const base = {
+      id: h.id,
+      ch: h.ch,
+      subjectId: h.subjectId,
+      subjectTitle: h.subjectTitle,
+      groups: h.groups || [],
+      teacherId: h.teacherId,
+      teacherFio: h.teacherFio,
+      title: h.title,
+      mode: h.mode,
+      status: 'ended',
+      createdAt: h.createdAt,
+      endedAt: h.endedAt,
+      durationMs: h.durationMs || Math.max(0, (h.endedAt || 0) - (h.createdAt || 0)),
+      peakParticipants: h.peakParticipants || 0,
+      hasReport: canViewReport
+    };
+    if (canViewReport && h.stats) {
+      base.stats = h.stats;
+    }
+    return base;
+  }
 
   function sendSse(res, event, data) {
     try {
@@ -171,6 +398,7 @@ function createConferences(ctx) {
 
   function removePeer(r, userId, reason = 'left') {
     if (!r || !r.peers.has(userId)) return false;
+    recordAttendanceLeave(r, userId, Date.now());
     r.peers.delete(userId);
     if (r.pendingSignals) r.pendingSignals.delete(userId);
     for (const c of streams) {
@@ -188,21 +416,7 @@ function createConferences(ctx) {
     if (!r || r.status !== 'live') return r;
     r.status = 'ended';
     r.endedAt = Date.now();
-    const summary = {
-      id: r.id,
-      ch: r.ch,
-      subjectId: r.subjectId,
-      subjectTitle: r.subjectTitle,
-      groups: r.groups,
-      teacherId: r.teacherId,
-      teacherFio: r.teacherFio,
-      title: r.title,
-      mode: r.mode,
-      status: 'ended',
-      createdAt: r.createdAt,
-      endedAt: r.endedAt,
-      peakParticipants: r.peakParticipants || 0
-    };
+    const summary = buildFinishedReport(r, r.endedAt);
     broadcast(r.id, 'conf_ended', { confId: r.id, endedAt: r.endedAt, reason });
     if (notifyUsers) notifyUsers(audienceIds(r), 'conf_ended', { confId: r.id, endedAt: r.endedAt, reason });
     for (const c of [...streams]) {
@@ -214,8 +428,10 @@ function createConferences(ctx) {
     r.peers.clear();
     if (r.pendingSignals) r.pendingSignals.clear();
     live.delete(r.id);
-    history.unshift(summary);
-    if (history.length > MAX_CONF_HISTORY) history.length = MAX_CONF_HISTORY;
+    const list = historyStore();
+    list.unshift(summary);
+    if (list.length > MAX_CONF_HISTORY) list.length = MAX_CONF_HISTORY;
+    persistHistory();
     return summary;
   }
 
@@ -255,10 +471,22 @@ function createConferences(ctx) {
         .filter(r => r.teacherId === u.id || allowedCh.has(r.ch))
         .sort((a, b) => b.createdAt - a.createdAt)
         .map(r => roomSummary(r, u));
-      const historyList = history
+      const historyList = historyStore()
         .filter(r => r.teacherId === u.id || allowedCh.has(r.ch))
-        .slice(0, 20);
+        .slice(0, 30)
+        .map(h => historyListItem(h, u));
       return ok(res, { active: activeList, history: historyList });
+    }
+
+    // --- Подробный отчёт посещаемости завершённой конференции (только преподаватель-организатор) ---
+    if (p === '/api/message/conf/report' && req.method === 'GET') {
+      if (u.role !== 'teacher') return bad(res, 403, 'Отчёт о посещаемости доступен только преподавателю');
+      const confId = String(url.searchParams.get('id') || '').trim();
+      if (!confId) return bad(res, 400, 'Укажите конференцию');
+      const found = historyStore().find(h => h.id === confId);
+      if (!found) return bad(res, 404, 'Отчёт по этой конференции не найден');
+      if (found.teacherId !== u.id) return bad(res, 403, 'Нет доступа к отчёту чужой конференции');
+      return ok(res, { report: found });
     }
 
     // --- Создание конференции (только преподаватель своего предмета) ---
@@ -296,8 +524,11 @@ function createConferences(ctx) {
         endedAt: 0,
         peakParticipants: 0,
         peers: new Map(),
+        attendance: new Map(),
         pendingSignals: new Map(),
-        messages: []
+        messages: [],
+        chatCount: 0,
+        reactionsCount: 0
       };
       live.set(id, room);
       try {
@@ -343,6 +574,7 @@ function createConferences(ctx) {
         lastSeen: now
       };
       r.peers.set(u.id, peer);
+      recordAttendanceJoin(r, peer, now);
       if (r.peers.size > r.peakParticipants) r.peakParticipants = r.peers.size;
 
       broadcast(r.id, existing ? 'peer_state' : 'peer_joined', {
@@ -371,13 +603,21 @@ function createConferences(ctx) {
       const peer = r.peers.get(u.id);
       if (!peer) return bad(res, 403, 'Вы не подключены к конференции');
 
-      if (typeof body.micOn === 'boolean') peer.micOn = body.micOn;
-      if (typeof body.camOn === 'boolean') peer.camOn = body.camOn;
+      const att = ensureAttendanceRec(r, peer);
+      if (typeof body.micOn === 'boolean') {
+        peer.micOn = body.micOn;
+        if (body.micOn && att) att.hadMic = true;
+      }
+      if (typeof body.camOn === 'boolean') {
+        peer.camOn = body.camOn;
+        if (body.camOn && att) att.hadCam = true;
+      }
       if (typeof body.handRaised === 'boolean') {
         const wasRaised = Boolean(peer.handRaised);
         peer.handRaised = body.handRaised;
         if (body.handRaised) {
           if (!wasRaised || !peer.handRaisedAt) peer.handRaisedAt = Date.now();
+          if (!wasRaised && att) att.handsRaised += 1;
         } else {
           peer.handRaisedAt = 0;
         }
@@ -395,6 +635,7 @@ function createConferences(ctx) {
               broadcast(r.id, 'peer_state', { confId: r.id, peer: peerPublic(other) });
             }
           }
+          if (att) att.hadScreen = true;
         }
         peer.screenOn = body.screenOn;
       }
@@ -508,6 +749,9 @@ function createConferences(ctx) {
         at: Date.now()
       };
       r.messages.push(msg);
+      r.chatCount = (r.chatCount || 0) + 1;
+      const chatAtt = r.attendance && r.attendance.get(u.id);
+      if (chatAtt) chatAtt.chatCount += 1;
       if (r.messages.length > MAX_CHAT_HISTORY) r.messages.splice(0, r.messages.length - MAX_CHAT_HISTORY);
       broadcast(r.id, 'conf_chat', { confId: r.id, message: msg });
       return ok(res, { message: msg });
@@ -523,6 +767,9 @@ function createConferences(ctx) {
       if (!REACTIONS.has(emoji)) return bad(res, 400, 'Недопустимая реакция');
       const peer = r.peers.get(u.id);
       if (peer) peer.lastSeen = Date.now();
+      r.reactionsCount = (r.reactionsCount || 0) + 1;
+      const reactAtt = r.attendance && r.attendance.get(u.id);
+      if (reactAtt) reactAtt.reactionsCount += 1;
       broadcast(r.id, 'conf_reaction', { confId: r.id, userId: u.id, fio: u.fio, emoji, at: Date.now() });
       return ok(res, { ok: true });
     }

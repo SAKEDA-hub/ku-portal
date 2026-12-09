@@ -1479,3 +1479,149 @@ test('active speaker switches dynamically to whoever is talking right now, dedup
   assert.equal(page2Visible.length, 3, 'page 2 should show remaining 3 tiles');
   assert.equal(page2Visible[2].classList.contains('cf-tile-span-last'), true, '3rd visible tile on page 2 must get cf-tile-span-last for centered 2+1 layout');
 });
+
+test('teacher gets persistent attendance and analytics report upon ending a conference and can inspect it from history while students cannot access others attendance', async (t) => {
+  const vm = require('node:vm');
+  const app = installation(t, true);
+  await app.start();
+  const baseMatch = /KU Portal: (http:\/\/127\.0\.0\.1:\d+)/.exec(app.output());
+  assert.ok(baseMatch);
+  const baseUrl = baseMatch[1];
+
+  const creds = demoCredentials(app);
+  const teacher = await loginPortal(app, 'teacher@demo.kz', creds['teacher@demo.kz']);
+  const student = await loginPortal(app, 'student@demo.kz', creds['student@demo.kz']);
+  const tList = await app.request('/api/message/list', { token: teacher.token });
+  const space = tList.value.spaces[0];
+
+  const created = await app.request('/api/message/conf/create', {
+    token: teacher.token,
+    body: { ch: space.id, mode: 'video', title: 'Лекция с учётом посещаемости' }
+  });
+  assert.equal(created.status, 200);
+  const confId = created.value.room.id;
+
+  await app.request('/api/message/conf/join', { token: teacher.token, body: { confId, micOn: true, camOn: true } });
+  await app.request('/api/message/conf/join', { token: student.token, body: { confId, micOn: false, camOn: false } });
+  await app.request('/api/message/conf/state', { token: student.token, body: { confId, micOn: true, camOn: true, handRaised: true } });
+  await app.request('/api/message/conf/chat', { token: student.token, body: { confId, text: 'Присутствую на занятии!' } });
+  await app.request('/api/message/conf/react', { token: student.token, body: { confId, emoji: '👍' } });
+
+  // Завершаем конференцию и проверяем отчёт сразу в ответе /end
+  const ended = await app.request('/api/message/conf/end', { token: teacher.token, body: { confId } });
+  assert.equal(ended.status, 200);
+  const summary = ended.value.summary;
+  assert.equal(summary.id, confId);
+  assert.ok(summary.stats, 'summary must include stats');
+  assert.ok(summary.stats.attendedCount >= 1);
+  assert.equal(summary.stats.chatCount, 1);
+  assert.equal(summary.stats.handsTotal, 1);
+  assert.equal(summary.stats.reactionsCount, 1);
+  assert.ok(Array.isArray(summary.students) && summary.students.length >= 1);
+  const stuRow = summary.students.find(s => s.userId === student.user.id);
+  assert.ok(stuRow, 'attended student must appear in report roster');
+  assert.equal(stuRow.status, 'present');
+  assert.equal(stuRow.hadMic, true);
+  assert.equal(stuRow.hadCam, true);
+  assert.equal(stuRow.handsRaised, 1);
+  assert.equal(stuRow.chatCount, 1);
+  assert.equal(stuRow.joinCount, 1);
+  assert.ok(stuRow.firstJoinedAt > 0);
+  assert.equal(summary.messages.length, 1);
+  assert.equal(summary.messages[0].text, 'Присутствую на занятии!');
+
+  // Студенту отчёт посещаемости закрыт (403), а в /list у него нет hasReport/students
+  const stuRep = await app.request('/api/message/conf/report?id=' + encodeURIComponent(confId), { token: student.token });
+  assert.equal(stuRep.status, 403);
+  const stuList = await app.request('/api/message/conf/list', { token: student.token });
+  const stuHist = stuList.value.history.find(h => h.id === confId);
+  assert.ok(stuHist);
+  assert.equal(stuHist.hasReport, false);
+  assert.equal(stuHist.students, undefined);
+
+  // Преподавателю история отдаёт hasReport: true и полный отчёт через /report
+  const tchList = await app.request('/api/message/conf/list', { token: teacher.token });
+  const tchHist = tchList.value.history.find(h => h.id === confId);
+  assert.ok(tchHist);
+  assert.equal(tchHist.hasReport, true);
+  assert.ok(tchHist.stats && tchHist.stats.attendedCount >= 1);
+
+  const tchRep = await app.request('/api/message/conf/report?id=' + encodeURIComponent(confId), { token: teacher.token });
+  assert.equal(tchRep.status, 200);
+  assert.equal(tchRep.value.report.id, confId);
+
+  // Клиент: кликабельная история в списке и открытие отчёта по #/conf/<id>
+  const elements = new Map();
+  const makeEl = (id = '') => {
+    const el = {
+      id, _html: '',
+      get innerHTML() { return this._html; },
+      set innerHTML(val) {
+        this._html = String(val || '');
+        for (const m of this._html.matchAll(/\bid="([^"]+)"/g)) if (!elements.has(m[1])) makeEl(m[1]);
+      },
+      textContent: '', value: '', hidden: false, disabled: false, children: [], dataset: {}, style: {},
+      classList: { _set: new Set(), add(c) { this._set.add(c); }, remove(c) { this._set.delete(c); }, toggle(c, on) { if (on === undefined ? !this._set.has(c) : on) this._set.add(c); else this._set.delete(c); }, contains(c) { return this._set.has(c); } },
+      setAttribute() {}, remove() {}, focus() {}, appendChild(c) { return c; }, addEventListener() {},
+      querySelector(sel) { return sel.startsWith('#') ? (elements.get(sel.slice(1)) || null) : null; },
+      querySelectorAll() { return []; }
+    };
+    if (id) elements.set(id, el);
+    return el;
+  };
+  const mainEl = makeEl('main');
+  makeEl('app'); makeEl('list'); makeEl('km');
+  const sandbox = {
+    console, setTimeout, clearTimeout, setInterval: () => 0, clearInterval: () => {},
+    AbortController, TextDecoder, URL, URLSearchParams,
+    CSS: { escape: (s) => String(s) },
+    fetch: (u, opts) => fetch(String(u).startsWith('http') ? u : baseUrl + u, opts),
+    localStorage: { _m: {}, getItem(k) { return this._m[k] || null; }, setItem(k, v) { this._m[k] = String(v); }, removeItem(k) { delete this._m[k]; } },
+    sessionStorage: { _m: {}, getItem(k) { return this._m[k] || null; }, setItem(k, v) { this._m[k] = String(v); } },
+    navigator: { mediaDevices: null },
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    location: { origin: baseUrl, hostname: '127.0.0.1', pathname: '/ku-message/', href: baseUrl + '/ku-message/', hash: '#/conf/' + confId },
+    history: { replaceState() {} },
+    document: {
+      title: '', visibilityState: 'visible', activeElement: null,
+      documentElement: { dataset: {}, lang: 'ru' },
+      body: makeEl('body'),
+      createElement: () => makeEl(),
+      getElementById: (id) => elements.get(id) || null,
+      querySelector: () => null, querySelectorAll: () => [],
+      addEventListener() {}, removeEventListener() {}
+    },
+    addEventListener() {}, removeEventListener() {}
+  };
+  sandbox.window = sandbox; sandbox.self = sandbox;
+  vm.createContext(sandbox);
+  const root = path.join(__dirname, '..');
+  for (const rel of ['public/i18n.js', 'ku-message/core.js', 'ku-message/conference.js', 'ku-message/views.js']) {
+    vm.runInContext(fs.readFileSync(path.join(root, rel), 'utf8'), sandbox, { filename: rel });
+  }
+  vm.runInContext(`
+    M.token = ${JSON.stringify(teacher.token)};
+    M.user = ${JSON.stringify(teacher.user)};
+    M.list = ${JSON.stringify(tList.value)};
+    M.tab = 'confs';
+  `, sandbox);
+
+  await vm.runInContext('window.KUConf.refreshConfs()', sandbox);
+  const histListHtml = vm.runInContext('window.KUConf.confsListHTML(() => true)', sandbox);
+  assert.match(histListHtml, new RegExp(`#/conf/${confId}`), 'teacher history item must be clickable to open report');
+  assert.match(histListHtml, /cf-hist-att/, 'teacher history item should display attendance count chip');
+
+  await vm.runInContext(`window.KUConf.openConference(${JSON.stringify(confId)})`, sandbox);
+  assert.match(mainEl.innerHTML, /cfReportPane/, 'opening finished conference as teacher renders attendance report');
+  assert.match(mainEl.innerHTML, /Лекция с учётом посещаемости/);
+  assert.match(mainEl.innerHTML, /cfRepCopyBtn/);
+  assert.match(mainEl.innerHTML, /cfRepCsvBtn/);
+  assert.match(mainEl.innerHTML, /Присутствовал/);
+
+  // Проверяем сохранность истории после перезапуска сервера
+  await app.stop();
+  await app.start();
+  const afterRestart = await app.request('/api/message/conf/report?id=' + encodeURIComponent(confId), { token: teacher.token });
+  assert.equal(afterRestart.status, 200, 'conference attendance report must persist across server restart');
+  assert.equal(afterRestart.value.report.id, confId);
+});
