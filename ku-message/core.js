@@ -219,6 +219,8 @@ function fileCard(f) {
   return `<button class="file" type="button" data-file="${esc(f.id)}" data-name="${esc(f.name)}"><span class="file-ic">${esc(ext)}</span><span class="file-t"><b>${esc(f.name)}</b><small>${fmtSize(f.size)}</small></span></button>`;
 }
 /* Фото загружаются с сеансом (Authorization) и кешируются как blob: на время открытой вкладки */
+const VIDEO_EXT = ['mp4', 'webm', 'mov', 'ogg'];
+const isVideoName = (name) => VIDEO_EXT.includes((String(name).split('.').pop() || '').toLowerCase());
 function imageUrl(id) {
   if (!IMG_CACHE.has(id)) {
     IMG_CACHE.set(id, fetch((window.KU_BASE_PATH || '') + '/api/files/' + id + '?inline=1', { headers: { Authorization: 'Bearer ' + M.token } })
@@ -228,16 +230,240 @@ function imageUrl(id) {
   }
   return IMG_CACHE.get(id);
 }
-function showImage(id, name) {
-  imageUrl(id).then((src) => modal(name, `<img class="img-full" src="${esc(src)}" alt="${esc(name)}"><button class="btn wide" id="imgDl">${svg('file')}${t('Скачать')}</button>`, (box) => {
-    box.querySelector('#imgDl').onclick = () => downloadFile(id, name);
-  }), (e) => toast(e.message, true));
+/* Полноэкранный просмотрщик фото/видео в стиле Telegram / WhatsApp:
+   - кнопка скачивания в левом верхнем углу;
+   - листание предыдущих и следующих фото снизу (миниатюры + стрелки), с клавиатуры (←/→/Esc) и свайпом на телефоне. */
+function openMediaLightbox(items, startIdx) {
+  const list = Array.isArray(items) && items.length ? items : [];
+  if (!list.length) return;
+  const prevOv = document.getElementById('kmMediaViewer');
+  if (prevOv) prevOv.remove();
+
+  let cur = Math.max(0, Math.min(list.length - 1, Number(startIdx) || 0));
+  let reqSeq = 0;
+
+  const ov = document.createElement('div');
+  ov.id = 'kmMediaViewer';
+  ov.className = 'mv-ov';
+  ov.setAttribute('role', 'dialog');
+  ov.setAttribute('aria-modal', 'true');
+  ov.setAttribute('aria-label', t('Просмотр медиа'));
+  ov.innerHTML = `
+    <header class="mv-top">
+      <div class="mv-top-l">
+        <button type="button" class="mv-btn mv-dl" id="mvDownloadBtn" title="${t('Скачать')}">
+          ${svg('download')}<span>${t('Скачать')}</span>
+        </button>
+      </div>
+      <div class="mv-meta">
+        <b id="mvTitle"></b>
+        <small id="mvCounter"></small>
+      </div>
+      <div class="mv-top-r">
+        <button type="button" class="mv-btn mv-close" id="mvCloseBtn" aria-label="${t('Закрыть')}">${svg('x')}</button>
+      </div>
+    </header>
+    <div class="mv-stage" id="mvStage">
+      ${list.length > 1 ? `<button type="button" class="mv-side-nav prev" id="mvSidePrev" aria-label="${t('Предыдущее фото')}">${svg('back')}</button>` : ''}
+      <div class="mv-media-box" id="mvMediaBox">
+        <img id="mvImg" class="mv-media" alt="" hidden>
+        <video id="mvVid" class="mv-media" controls playsinline hidden></video>
+        <div id="mvLoad" class="mv-load" hidden>${t('Загрузка…')}</div>
+      </div>
+      ${list.length > 1 ? `<button type="button" class="mv-side-nav next" id="mvSideNext" aria-label="${t('Следующее фото')}">${svg('chev')}</button>` : ''}
+    </div>
+    ${list.length > 1 ? `
+      <footer class="mv-bottom">
+        <button type="button" class="mv-nav-btn" id="mvPrevBtn" aria-label="${t('Предыдущее фото')}" title="${t('Предыдущее фото')}">${svg('back')}</button>
+        <div class="mv-thumbs" id="mvThumbs">
+          ${list.map((it, i) => {
+            const cached = IMG_URLS.get(it.id);
+            const isVid = it.kind === 'video' || isVideoName(it.name);
+            return `<button type="button" class="mv-thumb ${i === cur ? 'on' : ''}" data-mv-idx="${i}" title="${esc(it.name)}">
+              ${isVid
+                ? `<span class="mv-thumb-vid">${svg('play')}</span>`
+                : (cached ? `<img src="${esc(cached)}" alt="">` : `<span class="mv-thumb-ph">${svg('file')}</span>`)}
+            </button>`;
+          }).join('')}
+        </div>
+        <button type="button" class="mv-nav-btn" id="mvNextBtn" aria-label="${t('Следующее фото')}" title="${t('Следующее фото')}">${svg('chev')}</button>
+      </footer>
+    ` : ''}
+  `;
+
+  const imgEl = ov.querySelector('#mvImg');
+  const vidEl = ov.querySelector('#mvVid');
+  const loadEl = ov.querySelector('#mvLoad');
+  const titleEl = ov.querySelector('#mvTitle');
+  const counterEl = ov.querySelector('#mvCounter');
+  const dlBtn = ov.querySelector('#mvDownloadBtn');
+  const closeBtn = ov.querySelector('#mvCloseBtn');
+  const prevBtn = ov.querySelector('#mvPrevBtn');
+  const nextBtn = ov.querySelector('#mvNextBtn');
+  const sidePrev = ov.querySelector('#mvSidePrev');
+  const sideNext = ov.querySelector('#mvSideNext');
+  const thumbsBox = ov.querySelector('#mvThumbs');
+  const stageEl = ov.querySelector('#mvStage');
+
+  const close = () => {
+    try { if (vidEl) { vidEl.pause(); vidEl.src = ''; } } catch {}
+    document.removeEventListener('keydown', onKey);
+    ov.remove();
+  };
+
+  function hydrateThumb(idx) {
+    const it = list[idx];
+    if (!it || it.kind === 'video' || isVideoName(it.name) || !thumbsBox) return;
+    if (IMG_URLS.has(it.id)) return;
+    imageUrl(it.id).then((src) => {
+      if (!ov.isConnected) return;
+      const btn = thumbsBox.querySelector(`[data-mv-idx="${idx}"]`);
+      if (btn && !btn.querySelector('img')) {
+        btn.innerHTML = `<img src="${esc(src)}" alt="">`;
+      }
+    }).catch(() => {});
+  }
+
+  function paintIndex(nextIdx) {
+    cur = Math.max(0, Math.min(list.length - 1, nextIdx));
+    const item = list[cur];
+    const seq = ++reqSeq;
+    const isVid = item.kind === 'video' || isVideoName(item.name);
+
+    if (titleEl) titleEl.textContent = item.name || '';
+    if (counterEl) counterEl.textContent = list.length > 1 ? `${cur + 1} / ${list.length}` : '';
+    if (dlBtn) {
+      dlBtn.onclick = () => {
+        if (item.url) {
+          const a = document.createElement('a');
+          a.href = item.url;
+          a.download = item.name || 'media';
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+        } else {
+          downloadFile(item.id, item.name);
+        }
+      };
+    }
+
+    const atStart = cur <= 0;
+    const atEnd = cur >= list.length - 1;
+    if (prevBtn) prevBtn.disabled = atStart;
+    if (nextBtn) nextBtn.disabled = atEnd;
+    if (sidePrev) sidePrev.disabled = atStart;
+    if (sideNext) sideNext.disabled = atEnd;
+
+    if (thumbsBox) {
+      thumbsBox.querySelectorAll('[data-mv-idx]').forEach((b) => {
+        const on = Number(b.dataset.mvIdx) === cur;
+        b.classList.toggle('on', on);
+        if (on && typeof b.scrollIntoView === 'function') {
+          try { b.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' }); } catch {}
+        }
+      });
+    }
+
+    try { if (vidEl) { vidEl.pause(); vidEl.hidden = true; vidEl.src = ''; } } catch {}
+    if (imgEl) imgEl.hidden = true;
+    if (loadEl) loadEl.hidden = false;
+
+    const srcPromise = item.url ? Promise.resolve(item.url) : imageUrl(item.id);
+    srcPromise.then((src) => {
+      if (seq !== reqSeq || !ov.isConnected) return;
+      if (loadEl) loadEl.hidden = true;
+      if (isVid && vidEl) {
+        vidEl.src = src;
+        vidEl.hidden = false;
+      } else if (imgEl) {
+        imgEl.src = src;
+        imgEl.alt = item.name || '';
+        imgEl.hidden = false;
+      }
+      if (thumbsBox) {
+        const btn = thumbsBox.querySelector(`[data-mv-idx="${cur}"]`);
+        if (btn && !isVid && !btn.querySelector('img')) btn.innerHTML = `<img src="${esc(src)}" alt="">`;
+      }
+    }).catch((e) => {
+      if (seq !== reqSeq || !ov.isConnected) return;
+      if (loadEl) loadEl.textContent = (e && e.message) || t('Файл не найден');
+    });
+
+    // Подгружаем соседние миниатюры и фото заранее для мгновенного перелистывания
+    for (let d = -2; d <= 2; d++) {
+      if (d !== 0 && cur + d >= 0 && cur + d < list.length) hydrateThumb(cur + d);
+    }
+  }
+
+  const step = (delta) => {
+    const next = cur + delta;
+    if (next >= 0 && next < list.length) paintIndex(next);
+  };
+  const onKey = (e) => {
+    if (e.key === 'Escape') { e.preventDefault(); close(); }
+    else if (e.key === 'ArrowLeft') { e.preventDefault(); step(-1); }
+    else if (e.key === 'ArrowRight') { e.preventDefault(); step(1); }
+  };
+
+  if (closeBtn) closeBtn.onclick = close;
+  if (prevBtn) prevBtn.onclick = () => step(-1);
+  if (nextBtn) nextBtn.onclick = () => step(1);
+  if (sidePrev) sidePrev.onclick = () => step(-1);
+  if (sideNext) sideNext.onclick = () => step(1);
+  if (thumbsBox) {
+    thumbsBox.querySelectorAll('[data-mv-idx]').forEach((b) => {
+      b.onclick = () => paintIndex(Number(b.dataset.mvIdx) || 0);
+    });
+  }
+  if (stageEl) {
+    stageEl.addEventListener('click', (e) => {
+      if (e.target === stageEl || e.target.id === 'mvMediaBox') close();
+    });
+    let sx = 0, sy = 0;
+    stageEl.addEventListener('touchstart', (e) => {
+      if (!e.touches || e.touches.length !== 1) return;
+      sx = e.touches[0].clientX;
+      sy = e.touches[0].clientY;
+    }, { passive: true });
+    stageEl.addEventListener('touchend', (e) => {
+      if (!sx || !e.changedTouches || !e.changedTouches.length) return;
+      const dx = e.changedTouches[0].clientX - sx;
+      const dy = e.changedTouches[0].clientY - sy;
+      sx = 0; sy = 0;
+      if (Math.abs(dx) >= 48 && Math.abs(dx) > Math.abs(dy) * 1.25) step(dx < 0 ? 1 : -1);
+    }, { passive: true });
+  }
+
+  document.addEventListener('keydown', onKey);
+  document.body.appendChild(ov);
+  paintIndex(cur);
+  // Подгружаем миниатюры в нижней ленте постепенно
+  if (list.length > 1) {
+    list.forEach((_, i) => { if (i !== cur) hydrateThumb(i); });
+  }
+}
+
+function showImage(id, name, gallery, idx) {
+  if (Array.isArray(gallery) && gallery.length) {
+    openMediaLightbox(gallery, typeof idx === 'number' ? idx : Math.max(0, gallery.findIndex((x) => x.id === id)));
+    return;
+  }
+  openMediaLightbox([{ id, name, kind: isVideoName(name) ? 'video' : 'image' }], 0);
 }
 function bindFiles(root) {
+  if (!root || typeof root.querySelectorAll !== 'function') return;
+  const mediaEls = [...root.querySelectorAll('[data-file][data-img], [data-file][data-vid]')];
+  const gallery = mediaEls.map((el) => ({
+    id: el.dataset.file,
+    name: el.dataset.name,
+    kind: 'vid' in el.dataset ? 'video' : 'image'
+  }));
   root.querySelectorAll('[data-file]').forEach((b) => {
-    if (!('img' in b.dataset)) { b.onclick = () => downloadFile(b.dataset.file, b.dataset.name); return; }
-    b.onclick = () => showImage(b.dataset.file, b.dataset.name);
-    if (IMG_URLS.has(b.dataset.file)) return;
+    const isMedia = ('img' in b.dataset) || ('vid' in b.dataset);
+    if (!isMedia) { b.onclick = () => downloadFile(b.dataset.file, b.dataset.name); return; }
+    const idx = mediaEls.indexOf(b);
+    b.onclick = () => openMediaLightbox(gallery, idx >= 0 ? idx : 0);
+    if (!('img' in b.dataset) || IMG_URLS.has(b.dataset.file)) return;
     imageUrl(b.dataset.file).then((src) => {
       const img = b.querySelector('img'), ph = b.querySelector('.file-img-ph');
       if (img) { img.src = src; img.hidden = false; }

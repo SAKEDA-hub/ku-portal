@@ -1570,6 +1570,9 @@ const I18N = {
   'Запись остановлена — сохраняем в фоне…': ['Recording stopped — saving in the background…', 'Жазба тоқтатылды — фондық режимде сақталуда…'],
   'Загрузка записи прервана': ['Recording upload was aborted', 'Жазбаны жүктеу үзілді'],
   'Запись превышает лимит 500 МБ': ['Recording exceeds the 500 MB limit', 'Жазба 500 МБ шегінен асып кетті'],
+  'Просмотр медиа': ['Media viewer', 'Медианы қарау'],
+  'Предыдущее фото': ['Previous photo', 'Алдыңғы фото'],
+  'Следующее фото': ['Next photo', 'Келесі фото'],
 };
 
 const I18N_MISSING = new Set();

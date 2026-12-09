@@ -220,7 +220,7 @@ function createConferences(ctx) {
       'Accept-Ranges': 'bytes',
       'X-Content-Type-Options': 'nosniff',
       'Cache-Control': 'private, no-store',
-      'Content-Disposition': `${forceDownload ? 'attachment' : 'inline'}; filename*=UTF-8''${encodeURIComponent(fileName)}`
+      'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(fileName)}`
     };
     const rangeHdr = String(req.headers.range || '');
     if (rangeHdr && total > 0) {

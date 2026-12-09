@@ -451,6 +451,7 @@
     const devId = forceDeviceId !== undefined ? forceDeviceId : C.selectedCamId;
     const baseVid = devId ? { deviceId: { exact: devId } } : {};
     const attempts = [
+      { video: Object.assign({ width: { ideal: 1280, max: 1280 }, height: { ideal: 720, max: 720 }, frameRate: { ideal: 24, max: 30 } }, baseVid), audio: false },
       { video: Object.assign({ width: { ideal: 960, max: 1280 }, height: { ideal: 540, max: 720 }, frameRate: { ideal: 24, max: 30 } }, baseVid), audio: false },
       { video: Object.assign({ width: { ideal: 640 }, height: { ideal: 360 }, frameRate: { ideal: 20, max: 24 } }, devId ? { deviceId: { ideal: devId } } : {}), audio: false },
       { video: true, audio: false }
@@ -756,11 +757,12 @@
       // студент предмета — только запись и своё личное время присутствия
       if (M && M.user && (M.user.role === 'teacher' || M.user.role === 'student')) {
         let cached = C.reportCache.get(confId) || null;
+        if (cached && cached.userId && cached.userId !== M.user.id) cached = null;
         if (!cached) {
           try {
             const res = await api('/message/conf/report?id=' + encodeURIComponent(confId));
             if (res && res.report) {
-              cached = { role: res.role || M.user.role, report: res.report };
+              cached = { userId: M.user.id, role: res.role || M.user.role, report: res.report };
               C.reportCache.set(confId, cached);
             }
           } catch {}
@@ -1656,7 +1658,7 @@
             body: { confId: id, recordingPending: hasPendingBlob }
           });
           const summary = endRes && endRes.summary ? endRes.summary : null;
-          if (summary) C.reportCache.set(id, { role: 'teacher', report: summary });
+          if (summary) C.reportCache.set(id, { userId: M && M.user ? M.user.id : '', role: 'teacher', report: summary });
           C.list.active = (C.list.active || []).filter(r => r.id !== id);
           if (hasPendingBlob) {
             uploadRecordingInBackground(id, captured.blob, captured.durationMs, captured.baseMime, confTitle);
@@ -2722,16 +2724,18 @@
     }
   }
 
-  /* ============================== Запись конференции (Full HD 1080p Canvas + WebAudio + фоновая загрузка) ============================== */
+  /* ============================== Запись конференции (Full HD 1080p Canvas + аппаратный H.264/MP4 + WebAudio + фоновая загрузка) ============================== */
   function pickRecordingMime() {
     if (typeof MediaRecorder !== 'function') return '';
+    // Аппаратный H.264 (MP4/WebM) и быстрый VP8 идут ПЕРЕД программным VP9, чтобы ноутбук не душил картинку в зернистые блоки
     const list = [
-      'video/webm;codecs=vp9,opus',
+      'video/mp4;codecs=avc1.4d002a,mp4a.40.2',
+      'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
+      'video/mp4',
       'video/webm;codecs=h264,opus',
       'video/webm;codecs=vp8,opus',
-      'video/webm',
-      'video/mp4;codecs=avc1,mp4a.40.2',
-      'video/mp4'
+      'video/webm;codecs=vp9,opus',
+      'video/webm'
     ];
     for (const m of list) {
       try {
@@ -2974,7 +2978,7 @@
       drawRecFrame();
       syncRecAudioSources();
 
-      const canvasStream = canvas.captureStream(24);
+      const canvasStream = canvas.captureStream(30);
       const tracks = [...canvasStream.getVideoTracks()];
       if (mixDest && mixDest.stream) {
         for (const atr of mixDest.stream.getAudioTracks()) tracks.push(atr);
@@ -2983,7 +2987,7 @@
       C.rec.stream = combined;
 
       let recorder;
-      const bitrates = [4_500_000, 2_800_000];
+      const bitrates = [6_000_000, 4_500_000, 3_000_000];
       for (const bps of bitrates) {
         try {
           recorder = new MediaRecorder(combined, { mimeType: mime, videoBitsPerSecond: bps, audioBitsPerSecond: 128_000 });
@@ -2998,8 +3002,8 @@
       recorder.ondataavailable = (e) => {
         if (e && e.data && e.data.size > 0) C.rec.chunks.push(e.data);
       };
-      recorder.start(1500);
-      C.rec.drawTimer = setInterval(drawRecFrame, 42);
+      recorder.start(1000);
+      C.rec.drawTimer = setInterval(drawRecFrame, 33);
 
       C.room.recordingActive = true;
       C.room.recordingStartedAt = C.rec.startedAt;
@@ -3258,7 +3262,7 @@
       try {
         const res = await api('/message/conf/report?id=' + encodeURIComponent(confId));
         if (res && res.report && C.viewedId === confId) {
-          C.reportCache.set(confId, { role: res.role || (M && M.user ? M.user.role : 'student'), report: res.report });
+          C.reportCache.set(confId, { userId: M && M.user ? M.user.id : '', role: res.role || (M && M.user ? M.user.role : 'student'), report: res.report });
           rerenderViewedReportIfOpen(confId);
         }
       } catch {}

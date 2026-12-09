@@ -2144,14 +2144,24 @@ test('conference recording: pre-start opt-out blocks recording, valid WebM uploa
   assert.doesNotMatch(mainEl.innerHTML, /cfRepList/, 'student view must never render other students attendance roster');
   assert.doesNotMatch(mainEl.innerHTML, /cfRepDelRecBtn/, 'student view must never render delete recording button');
 
-  // Проверяем Full HD качество записи (1920x1080, 24fps, 4.5 Mbps) в клиентском коде
+  // Проверяем Full HD качество записи (1920x1080, 30fps, 6 Mbps, аппаратный H.264/MP4 приоритетнее VP9) и строгое скачивание (attachment)
   const clientConfSrc = fs.readFileSync(path.join(root, 'ku-message/conference.js'), 'utf8');
   assert.match(clientConfSrc, /canvas\.width\s*=\s*1920;/);
   assert.match(clientConfSrc, /canvas\.height\s*=\s*1080;/);
-  assert.match(clientConfSrc, /4_500_000/);
+  assert.match(clientConfSrc, /6_000_000/);
+  assert.match(clientConfSrc, /captureStream\(30\)/);
+  assert.ok(clientConfSrc.indexOf('video/mp4;codecs=avc1') < clientConfSrc.indexOf('video/webm;codecs=vp9'), 'hardware H.264/MP4 must be preferred before software VP9');
+  assert.match(rangeRes.headers.get('content-disposition') || '', /^attachment;/, 'recording endpoint must force download attachment by default so teachers download instead of inline playback');
+
+  // Преподавательский отчёт также НЕ встраивает видеоплеер — только кнопка скачивания
+  vm.runInContext(`M.token = ${JSON.stringify(teacher.token)}; M.user = ${JSON.stringify(teacher.user)};`, sandbox);
+  await vm.runInContext(`window.KUConf.openConference(${JSON.stringify(recConfId)})`, sandbox);
+  assert.match(mainEl.innerHTML, /cfReportPane/);
+  assert.match(mainEl.innerHTML, /cfRecDownloadBtn/);
+  assert.doesNotMatch(mainEl.innerHTML, /<video\b/i, 'teacher attendance report must NOT render inline video playback');
 
   // Диалог создания преподавателя содержит переключатели записи перед началом
-  vm.runInContext(`M.user = ${JSON.stringify(teacher.user)}; window.KUConf.openCreateConfDlg();`, sandbox);
+  vm.runInContext(`window.KUConf.openCreateConfDlg();`, sandbox);
   assert.match(lastModalHtml, /id="cfAllowRecording"/, 'create dialog must include toggle to disable recording before start');
   assert.match(lastModalHtml, /id="cfAutoRecord"/, 'create dialog must include auto-record checkbox');
 
@@ -2219,4 +2229,123 @@ test('clubs: empty PostgreSQL clubs array restores all 5 clubs, enrolls every st
     'starter posts and chat messages must never duplicate'
   );
   assert.equal(db.clubs.some((c) => c.members.includes('std_1')), false, 'student who voluntarily left a club is not force-rejoined');
+});
+
+test('laptop webcam grid uses bounded cfgrid container sizing without overlap and chat photo lightbox supports fullscreen bottom filmstrip navigation and top-left download', async () => {
+  const vm = require('node:vm');
+  const root = path.join(__dirname, '..');
+  const css = fs.readFileSync(path.join(root, 'ku-message/style.css'), 'utf8');
+  assert.match(css, /\.cf-grid-wrap\s*\{[^}]*container-type:\s*size;\s*container-name:\s*cfgrid;/, 'webcam grid wrapper must use container-type: size so rows adapt to laptop height without overlapping');
+  assert.match(css, /\.cf-grid\.n4\s*\{[^}]*100cqh/, '2x2 laptop grid must bound row height by 100cqh');
+  assert.match(css, /\.cf-grid\.filmstrip\s*\{[^}]*flex-direction:\s*column;/, 'side filmstrip must stack cleanly without CSS grid aspect-ratio overlap');
+  assert.match(css, /\.mv-ov\s*\{[^}]*position:\s*fixed;\s*inset:\s*0;/, 'chat media lightbox must render fullscreen');
+  assert.match(css, /\.mv-top-l\s*\{[^}]*justify-content:\s*flex-start;/, 'download button must stay aligned to top-left corner');
+
+  // Запускаем core.js в VM и проверяем работу полноэкранного просмотрщика фото в чате
+  const elements = new Map();
+  const makeEl = (tag = 'div', id = '') => {
+    const listeners = new Map();
+    let thumbBtns = [];
+    const el = {
+      tagName: String(tag).toUpperCase(),
+      _id: id,
+      get id() { return this._id; },
+      set id(v) { this._id = String(v || ''); if (this._id) elements.set(this._id, el); },
+      _html: '',
+      get innerHTML() { return this._html; },
+      set innerHTML(val) {
+        this._html = String(val || '');
+        for (const m of this._html.matchAll(/\bid="([^"]+)"/g)) {
+          if (!elements.has(m[1])) makeEl(m[1].includes('Img') ? 'img' : m[1].includes('Vid') ? 'video' : 'div', m[1]);
+        }
+        thumbBtns = [];
+        for (const m of this._html.matchAll(/data-mv-idx="(\d+)"/g)) {
+          const tb = makeEl('button');
+          tb.dataset.mvIdx = m[1];
+          thumbBtns.push(tb);
+        }
+      },
+      className: '', textContent: '', src: '', alt: '', href: '', download: '',
+      hidden: false, disabled: false, isConnected: true, dataset: {}, style: {}, children: [],
+      classList: { _set: new Set(), add(c) { this._set.add(c); }, remove(c) { this._set.delete(c); }, toggle(c, on) { if (on === undefined ? !this._set.has(c) : on) this._set.add(c); else this._set.delete(c); }, contains(c) { return this._set.has(c); } },
+      setAttribute() {}, focus() {}, pause() {}, click() {},
+      remove() { el.isConnected = false; if (el._id) elements.delete(el._id); },
+      appendChild(c) { if (c) { this.children.push(c); if (c._id) elements.set(c._id, c); } return c; },
+      addEventListener(ev, fn) { if (!listeners.has(ev)) listeners.set(ev, []); listeners.get(ev).push(fn); },
+      querySelector(sel) {
+        if (sel.startsWith('#')) return elements.get(sel.slice(1)) || null;
+        const m = /^\[data-mv-idx="(\d+)"\]$/.exec(sel);
+        if (m) return thumbBtns.find((b) => b.dataset.mvIdx === m[1]) || null;
+        return null;
+      },
+      querySelectorAll(sel) {
+        if (sel === '[data-mv-idx]') return thumbBtns;
+        return [];
+      }
+    };
+    if (id) elements.set(id, el);
+    return el;
+  };
+  const bodyEl = makeEl('body', 'body');
+  makeEl('div', 'app');
+  let downloaded = [];
+  const sandbox = {
+    console, setTimeout, clearTimeout,
+    URL: { createObjectURL: () => 'blob:test-media-url', revokeObjectURL() {} },
+    fetch: async (u) => {
+      const m = /\/api\/files\/([^?]+)/.exec(String(u));
+      if (!String(u).includes('inline=1') && m) downloaded.push(m[1]);
+      return { ok: true, blob: async () => ({ size: 12 }) };
+    },
+    localStorage: { _m: {}, getItem(k) { return this._m[k] || null; }, setItem(k, v) { this._m[k] = String(v); }, removeItem(k) { delete this._m[k]; } },
+    sessionStorage: { _m: {}, getItem(k) { return this._m[k] || null; }, setItem(k, v) { this._m[k] = String(v); } },
+    navigator: {},
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    location: { origin: 'http://127.0.0.1:3000', hostname: '127.0.0.1', pathname: '/ku-message/', href: 'http://127.0.0.1:3000/ku-message/', hash: '#/' },
+    document: {
+      title: '', documentElement: { dataset: {}, lang: 'ru' }, body: bodyEl,
+      createElement: (tag) => makeEl(tag),
+      getElementById: (id) => elements.get(id) || null,
+      querySelector: () => null, querySelectorAll: () => [],
+      addEventListener() {}, removeEventListener() {}
+    },
+    addEventListener() {}, removeEventListener() {}
+  };
+  sandbox.window = sandbox; sandbox.self = sandbox;
+  vm.createContext(sandbox);
+  for (const rel of ['public/i18n.js', 'ku-message/core.js']) {
+    vm.runInContext(fs.readFileSync(path.join(root, rel), 'utf8'), sandbox, { filename: rel });
+  }
+  vm.runInContext(`M.token = 'tok';`, sandbox);
+
+  // Открываем галерею из 3 фото в чате, начиная со 2-го фото
+  vm.runInContext(`openMediaLightbox([
+    { id: 'f1', name: 'lecture-1.png', kind: 'image' },
+    { id: 'f2', name: 'lecture-2.jpg', kind: 'image' },
+    { id: 'f3', name: 'clip-3.mp4', kind: 'video' }
+  ], 1);`, sandbox);
+  await new Promise((r) => setTimeout(r, 20));
+
+  const viewer = elements.get('kmMediaViewer');
+  assert.ok(viewer, 'fullscreen media lightbox must mount as #kmMediaViewer');
+  assert.match(viewer.innerHTML, /class="mv-top-l"[\s\S]*?id="mvDownloadBtn"/, 'download button must be placed in top-left corner');
+  assert.match(viewer.innerHTML, /id="mvThumbs"/, 'bottom thumbnail filmstrip must render when chat has multiple media items');
+  assert.equal(elements.get('mvTitle').textContent, 'lecture-2.jpg');
+  assert.equal(elements.get('mvCounter').textContent, '2 / 3');
+
+  // Листание вперёд на видео и скачивание из левого верхнего угла
+  elements.get('mvNextBtn').onclick();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(elements.get('mvTitle').textContent, 'clip-3.mp4');
+  assert.equal(elements.get('mvCounter').textContent, '3 / 3');
+  assert.equal(elements.get('mvVid').hidden, false, 'video item should display in fullscreen video element');
+  elements.get('mvDownloadBtn').onclick();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(downloaded, ['f3'], 'clicking top-left download button must download currently viewed photo/video');
+
+  // Листание назад на предыдущее фото
+  elements.get('mvPrevBtn').onclick();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(elements.get('mvTitle').textContent, 'lecture-2.jpg');
+  assert.equal(elements.get('mvCounter').textContent, '2 / 3');
 });
