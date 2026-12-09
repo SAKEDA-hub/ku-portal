@@ -486,7 +486,8 @@ test('conference client routes screen vs camera tracks strictly by midKinds/stre
       addEventListener() {},
       querySelector(sel) {
         if (sel.startsWith('#')) return elements.get(sel.slice(1)) || null;
-        if (sel.startsWith('[data-cf-tile=')) return this.children.find(c => sel.includes(c.dataset?.cfTile || '__none__')) || null;
+        const tm = /^\[data-cf-tile="([^"]+)"\]$/.exec(sel);
+        if (tm) return this.children.find(c => c.dataset?.cfTile === tm[1]) || null;
         if (sel.startsWith('audio[data-cf-aud=')) return this.children.find(c => c.tagName === 'AUDIO' && sel.includes(c.dataset?.cfAud || '__none__')) || null;
         if (sel === '.cf-tile-vid') return this._vid || (this._vid = makeEl('video'));
         if (sel === '.cf-tile-ava') return this._ava || (this._ava = makeEl('div'));
@@ -735,7 +736,8 @@ test('teacher receives student camera, screen, and audio even when ontrack fires
       addEventListener() {},
       querySelector(sel) {
         if (sel.startsWith('#')) return elements.get(sel.slice(1)) || null;
-        if (sel.startsWith('[data-cf-tile=')) return this.children.find(c => sel.includes(c.dataset?.cfTile || '__none__')) || null;
+        const tm = /^\[data-cf-tile="([^"]+)"\]$/.exec(sel);
+        if (tm) return this.children.find(c => c.dataset?.cfTile === tm[1]) || null;
         if (sel.startsWith('audio[data-cf-aud=')) return this.children.find(c => c.tagName === 'AUDIO' && sel.includes(c.dataset?.cfAud || '__none__')) || null;
         if (sel === '.cf-tile-vid') return this._vid || (this._vid = makeEl('video'));
         if (sel === '.cf-tile-ava') return this._ava || (this._ava = makeEl('div'));
@@ -939,7 +941,8 @@ test('Zoom-style raise-hand queue, lower_all_hands moderation, low-latency WebRT
       addEventListener() {},
       querySelector(sel) {
         if (sel.startsWith('#')) return elements.get(sel.slice(1)) || null;
-        if (sel.startsWith('[data-cf-tile=')) return this.children.find(c => sel.includes(c.dataset?.cfTile || '__none__')) || null;
+        const tm = /^\[data-cf-tile="([^"]+)"\]$/.exec(sel);
+        if (tm) return this.children.find(c => c.dataset?.cfTile === tm[1]) || null;
         if (sel === '.cf-tile-vid') return this._vid || (this._vid = makeEl('video'));
         if (sel === '.cf-tile-ava') return this._ava || (this._ava = makeEl('div'));
         if (sel === '.cf-pin-btn') return this._pinBtn || (this._pinBtn = makeEl('button'));
@@ -1343,7 +1346,8 @@ test('active speaker switches dynamically to whoever is talking right now, dedup
       addEventListener() {},
       querySelector(sel) {
         if (sel.startsWith('#')) return elements.get(sel.slice(1)) || null;
-        if (sel.startsWith('[data-cf-tile=')) return this.children.find(c => sel.includes(c.dataset?.cfTile || '__none__')) || null;
+        const tm = /^\[data-cf-tile="([^"]+)"\]$/.exec(sel);
+        if (tm) return this.children.find(c => c.dataset?.cfTile === tm[1]) || null;
         if (sel === '.cf-tile-vid') return this._vid || (this._vid = makeEl('video'));
         if (sel === '.cf-tile-ava') return this._ava || (this._ava = makeEl('div'));
         if (sel === '.cf-pin-btn') return this._pinBtn || (this._pinBtn = makeEl('button'));
@@ -1700,7 +1704,8 @@ test('conference prevents black video boxes, rebinds fresh MediaStreams on track
       },
       querySelector(sel) {
         if (sel.startsWith('#')) return elements.get(sel.slice(1)) || null;
-        if (sel.startsWith('[data-cf-tile=')) return this.children.find(c => sel.includes(c.dataset?.cfTile || '__none__')) || null;
+        const tm = /^\[data-cf-tile="([^"]+)"\]$/.exec(sel);
+        if (tm) return this.children.find(c => c.dataset?.cfTile === tm[1]) || null;
         if (sel.startsWith('video[data-cf-vid=')) return this._vid || (this._vid = makeEl('video'));
         if (sel === '.cf-tile-vid') return this._vid || (this._vid = makeEl('video'));
         if (sel === '.cf-tile-ava') return this._ava || (this._ava = makeEl('div'));
@@ -1788,8 +1793,9 @@ test('conference prevents black video boxes, rebinds fresh MediaStreams on track
       createElement: (tag) => makeEl(tag),
       getElementById: (id) => elements.get(id) || null,
       querySelector: (sel) => {
-        if (sel.startsWith('[data-cf-tile=')) {
-          return (elements.get('cfGrid')?.children || []).find(c => sel.includes(c.dataset?.cfTile || '__none__')) || null;
+        const tm = /^\[data-cf-tile="([^"]+)"\]$/.exec(sel);
+        if (tm) {
+          return (elements.get('cfGrid')?.children || []).find(c => c.dataset?.cfTile === tm[1]) || null;
         }
         return null;
       },
@@ -2144,13 +2150,14 @@ test('conference recording: pre-start opt-out blocks recording, valid WebM uploa
   assert.doesNotMatch(mainEl.innerHTML, /cfRepList/, 'student view must never render other students attendance roster');
   assert.doesNotMatch(mainEl.innerHTML, /cfRepDelRecBtn/, 'student view must never render delete recording button');
 
-  // Проверяем Full HD качество записи (1920x1080, 30fps, 6 Mbps, аппаратный H.264/MP4 приоритетнее VP9) и строгое скачивание (attachment)
+  // Проверяем оптимизированный размер записи (по умолчанию Стандарт: 1280×720, 15 fps, 800 кбит/с + моно-аудио 48 кбит/с + пресеты Эконом/Высокое) и строгое скачивание (attachment)
   const clientConfSrc = fs.readFileSync(path.join(root, 'ku-message/conference.js'), 'utf8');
-  assert.match(clientConfSrc, /canvas\.width\s*=\s*1920;/);
-  assert.match(clientConfSrc, /canvas\.height\s*=\s*1080;/);
-  assert.match(clientConfSrc, /6_000_000/);
-  assert.match(clientConfSrc, /captureStream\(30\)/);
-  assert.ok(clientConfSrc.indexOf('video/mp4;codecs=avc1') < clientConfSrc.indexOf('video/webm;codecs=vp9'), 'hardware H.264/MP4 must be preferred before software VP9');
+  assert.match(clientConfSrc, /REC_QUALITY_PRESETS\s*=\s*\{/);
+  assert.match(clientConfSrc, /compact:\s*\{[^}]*width:\s*1280,\s*height:\s*720,\s*fps:\s*10,\s*videoBitrate:\s*450_000/);
+  assert.match(clientConfSrc, /standard:\s*\{[^}]*width:\s*1280,\s*height:\s*720,\s*fps:\s*15,\s*videoBitrate:\s*800_000/);
+  assert.match(clientConfSrc, /mixDest\.channelCount\s*=\s*1;/);
+  assert.match(clientConfSrc, /recorder\.start\(5000\)/);
+  assert.ok(clientConfSrc.indexOf('video/mp4;codecs=avc1') < clientConfSrc.indexOf('video/webm;codecs=vp8'), 'H.264/MP4 must be preferred before legacy VP8');
   assert.match(rangeRes.headers.get('content-disposition') || '', /^attachment;/, 'recording endpoint must force download attachment by default so teachers download instead of inline playback');
 
   // Преподавательский отчёт также НЕ встраивает видеоплеер — только кнопка скачивания
@@ -2348,4 +2355,270 @@ test('laptop webcam grid uses bounded cfgrid container sizing without overlap an
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(elements.get('mvTitle').textContent, 'lecture-2.jpg');
   assert.equal(elements.get('mvCounter').textContent, '2 / 3');
+});
+
+test('Zoom/Discord conference layout: 3 full-size 16:9 side cameras with neat overflow, equal-sized screen share in Grid mode, and resilient WebRTC camera recovery', async () => {
+  const vm = require('node:vm');
+  const root = path.join(__dirname, '..');
+  const elements = new Map();
+  const makeEl = (tag = 'div', id = '') => {
+    const el = {
+      tagName: String(tag).toUpperCase(),
+      _id: id,
+      get id() { return this._id; },
+      set id(v) { this._id = String(v || ''); if (this._id) elements.set(this._id, el); },
+      _html: '',
+      get innerHTML() { return this._html; },
+      set innerHTML(val) {
+        this._html = String(val || '');
+        for (const m of this._html.matchAll(/\bid="([^"]+)"/g)) {
+          if (!elements.has(m[1])) makeEl(m[1].includes('Video') ? 'video' : 'div', m[1]);
+        }
+      },
+      className: '', textContent: '', value: '', hidden: false, disabled: false,
+      muted: false, autoplay: false, playsInline: false, paused: false, srcObject: null,
+      children: [], dataset: {},
+      style: { _vars: {}, setProperty(k, v) { this._vars[k] = v; }, removeProperty(k) { delete this._vars[k]; } },
+      classList: {
+        _set: new Set(),
+        add(...cs) { cs.forEach(c => this._set.add(c)); },
+        remove(...cs) { cs.forEach(c => this._set.delete(c)); },
+        toggle(c, on) { if (on === undefined ? !this._set.has(c) : on) this._set.add(c); else this._set.delete(c); },
+        contains(c) { return this._set.has(c); }
+      },
+      setAttribute() {},
+      remove() {
+        if (this.parentNode) {
+          const i = this.parentNode.children.indexOf(this);
+          if (i >= 0) this.parentNode.children.splice(i, 1);
+          this.parentNode = null;
+        }
+      },
+      focus() {}, play: async () => { el.paused = false; }, pause() { el.paused = true; },
+      appendChild(ch) { if (ch) { this.children.push(ch); ch.parentNode = this; if (ch.id) elements.set(ch.id, ch); } return ch; },
+      insertBefore(ch, ref) {
+        if (!ch) return ch;
+        const cur = this.children.indexOf(ch);
+        if (cur >= 0) this.children.splice(cur, 1);
+        const rIdx = ref ? this.children.indexOf(ref) : -1;
+        if (rIdx >= 0) this.children.splice(rIdx, 0, ch);
+        else this.children.push(ch);
+        ch.parentNode = this;
+        return ch;
+      },
+      addEventListener() {},
+      querySelector(sel) {
+        if (sel.startsWith('#')) return elements.get(sel.slice(1)) || null;
+        const tm = /^\[data-cf-tile="([^"]+)"\]$/.exec(sel);
+        if (tm) return this.children.find(c => c.dataset?.cfTile === tm[1]) || null;
+        if (sel.startsWith('video[data-cf-scr-vid=')) return this._scrVid || (this._scrVid = makeEl('video'));
+        if (sel.startsWith('video[data-cf-vid=')) return this._vid || (this._vid = makeEl('video'));
+        if (sel === '.cf-tile-scr-vid') return this._scrVid || (this._scrVid = makeEl('video'));
+        if (sel === '.cf-tile-vid') return this._vid || (this._vid = makeEl('video'));
+        if (sel === '.cf-tile-ava') return this._ava || (this._ava = makeEl('div'));
+        if (sel === '.cf-pin-btn') return this._pinBtn || (this._pinBtn = makeEl('button'));
+        if (sel === '.cf-scr-focus-btn') return this._scrFocusBtn || (this._scrFocusBtn = makeEl('button'));
+        if (sel === '.cf-hand-pill') return this._handPill || (this._handPill = makeEl('button'));
+        if (sel === '.cf-hand-num') return this._handNum || (this._handNum = makeEl('b'));
+        if (sel === '.cf-mic-ic') return this._micIc || (this._micIc = makeEl('span'));
+        return null;
+      },
+      querySelectorAll(sel) {
+        if (sel === '[data-cf-tile]') return (elements.get('cfGrid')?.children || []).filter(c => c.dataset?.cfTile);
+        return [];
+      }
+    };
+    if (id) elements.set(id, el);
+    return el;
+  };
+
+  class FakeMediaStream {
+    constructor(tracks = []) { this._tracks = [...tracks]; }
+    getTracks() { return [...this._tracks]; }
+    getVideoTracks() { return this._tracks.filter(x => x.kind === 'video'); }
+    getAudioTracks() { return this._tracks.filter(x => x.kind === 'audio'); }
+  }
+
+  let addedIce = [];
+  let offersSent = 0;
+  let lastPc = null;
+  class ResilientPC {
+    constructor() {
+      this.signalingState = 'stable';
+      this.connectionState = 'connected';
+      this.iceConnectionState = 'connected';
+      this.remoteDescription = { type: 'offer', sdp: 'v=0' };
+      this._transceivers = [];
+      this._senders = [];
+      lastPc = this;
+    }
+    addTrack(track) {
+      const sender = {
+        track,
+        replaceTrack: async (next) => { sender.track = next; },
+        getParameters: () => ({ encodings: [{}] }),
+        setParameters: async () => {}
+      };
+      this._senders.push(sender);
+      this._transceivers.push({ mid: String(this._transceivers.length), direction: 'sendrecv', currentDirection: 'sendrecv', sender, receiver: { track: null } });
+      return sender;
+    }
+    getSenders() { return this._senders; }
+    getTransceivers() { return this._transceivers; }
+    createDataChannel() { return { readyState: 'open', send() {}, close() {} }; }
+    async setLocalDescription() { this.localDescription = { type: 'offer', sdp: 'v=0' }; }
+    async setRemoteDescription(d) { this.remoteDescription = d; }
+    async addIceCandidate(c) {
+      if (c && c.bad) throw new Error('stale ufrag');
+      addedIce.push(c);
+    }
+    close() { this.signalingState = 'closed'; }
+  }
+
+  const bodyEl = makeEl('body', 'body');
+  makeEl('div', 'main'); makeEl('div', 'app'); makeEl('div', 'list'); makeEl('div', 'km');
+  const sandbox = {
+    console, setTimeout, clearTimeout, setInterval: () => 0, clearInterval: () => {},
+    AbortController, TextDecoder, URL, URLSearchParams,
+    CSS: { escape: (s) => String(s) },
+    MediaStream: FakeMediaStream,
+    RTCPeerConnection: ResilientPC,
+    fetch: async (u, opts) => {
+      if (String(u).includes('/message/conf/signal') && opts && opts.body) {
+        const p = JSON.parse(opts.body);
+        if (p.type === 'offer') offersSent += 1;
+      }
+      return { ok: true, json: async () => ({ ok: true }) };
+    },
+    localStorage: { _m: {}, getItem(k) { return this._m[k] || null; }, setItem(k, v) { this._m[k] = String(v); }, removeItem(k) { delete this._m[k]; } },
+    sessionStorage: { _m: {}, getItem(k) { return this._m[k] || null; }, setItem(k, v) { this._m[k] = String(v); } },
+    navigator: { mediaDevices: null },
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    location: { origin: 'http://127.0.0.1:3000', hostname: '127.0.0.1', pathname: '/ku-message/', href: 'http://127.0.0.1:3000/ku-message/', hash: '#/conf/c4' },
+    history: { replaceState() {} },
+    document: {
+      title: '', visibilityState: 'visible', activeElement: null,
+      documentElement: { dataset: {}, lang: 'ru' },
+      body: bodyEl,
+      createElement: (tag) => makeEl(tag),
+      getElementById: (id) => elements.get(id) || null,
+      querySelector: (sel) => {
+        const tm = /^\[data-cf-tile="([^"]+)"\]$/.exec(sel);
+        if (tm) {
+          return (elements.get('cfGrid')?.children || []).find(c => c.dataset?.cfTile === tm[1]) || null;
+        }
+        return null;
+      },
+      querySelectorAll: (sel) => sel === '[data-cf-tile]' ? (elements.get('cfGrid')?.children || []).filter(c => c.dataset?.cfTile) : [],
+      addEventListener() {}, removeEventListener() {}
+    },
+    addEventListener() {}, removeEventListener() {}
+  };
+  sandbox.window = sandbox; sandbox.self = sandbox;
+  vm.createContext(sandbox);
+  for (const rel of ['public/i18n.js', 'ku-message/core.js']) {
+    vm.runInContext(fs.readFileSync(path.join(root, rel), 'utf8'), sandbox, { filename: rel });
+  }
+  const confCode = fs.readFileSync(path.join(root, 'ku-message/conference.js'), 'utf8')
+    .replace('window.KUConf = {', 'window.__cf4 = { C, ensurePeer, syncPeerTracks, handleSignal, mountActiveShell, patchActiveRoom, syncMediaElements };\n  window.KUConf = {');
+  vm.runInContext(confCode, sandbox, { filename: 'ku-message/conference.js' });
+
+  vm.runInContext(`
+    M.token = 'tok';
+    M.user = { id: 'tch_1', fio: 'Мусина Айгүл', role: 'teacher' };
+    window.__cf4.C.joined = true;
+    window.__cf4.C.activeId = 'c4';
+    window.__cf4.C.viewedId = 'c4';
+    window.__cf4.C.camOn = true;
+    window.__cf4.C.camStream = new MediaStream([{ id: 'cam-tch', kind: 'video', readyState: 'live', muted: false }]);
+    window.__cf4.C.screenOn = true;
+    window.__cf4.C.screenStream = new MediaStream([{ id: 'scr-tch', kind: 'video', readyState: 'live', muted: false }]);
+    window.__cf4.C.room = {
+      id: 'c4', title: 'Английский язык', subjectTitle: 'Английский', teacherId: 'tch_1',
+      mode: 'video', status: 'live', createdAt: Date.now() - 5000, participantCount: 4,
+      participants: [
+        { userId: 'tch_1', fio: 'Мусина Айгүл', role: 'teacher', micOn: true, camOn: true, screenOn: true, handRaised: false, joinedAt: 1 },
+        { userId: 'stu_1', fio: 'Жүнісов Әлихан', role: 'student', group: 'ИСУ2026-1', micOn: true, camOn: true, screenOn: false, handRaised: false, joinedAt: 2 },
+        { userId: 'stu_2', fio: 'Омарова Дана', role: 'student', group: 'ИСУ2026-1', micOn: true, camOn: true, screenOn: false, handRaised: false, joinedAt: 3 },
+        { userId: 'stu_3', fio: 'Қасымов Нұрдәулет', role: 'student', group: 'ИСУ2026-1', micOn: false, camOn: true, screenOn: false, handRaised: false, joinedAt: 4 }
+      ]
+    };
+    window.__cf4.mountActiveShell();
+    window.__cf4.patchActiveRoom();
+  `, sandbox);
+
+  // 1. В режиме демонстрации экрана: слева сцена с демкой, справа РОВНО 3 участника, 4-й аккуратно скрыт в #cfFilmOverflow (+1 ещё)
+  const grid = elements.get('cfGrid');
+  const overflow = elements.get('cfFilmOverflow');
+  assert.equal(elements.get('cfStage').hidden, false);
+  assert.equal(elements.get('cfStageVideo').dataset.stageTarget, 'screen:tch_1');
+  assert.equal(grid.children.filter(c => !c.hidden).length, 3, 'stage sidebar must display at most 3 full-size cameras');
+  assert.equal(grid.children.filter(c => c.hidden).length, 1, '4th participant must be neatly hidden in stage sidebar');
+  assert.equal(overflow.hidden, false, 'overflow bar must appear when >3 participants are in stage sidebar');
+  assert.match(overflow.innerHTML, /\+1 ещё/);
+  assert.match(grid.className, /\bfilmstrip\b.*\bfs-3\b/);
+
+  // Листание боковой колонки показывает 4-го участника
+  elements.get('cfFilmNext').onclick();
+  assert.equal(grid.children.filter(c => !c.hidden).length, 1, 'page 2 of sidebar shows the 4th participant');
+  assert.equal(grid.children.filter(c => !c.hidden)[0].dataset.cfTile, 'stu_3');
+
+  // 2. Переход в «Сетку» во время демки: сцена скрывается, демка становится отдельной плиткой того же размера в сетке (n5 = демка + 4 вебки)
+  elements.get('cfFilmToGrid').onclick();
+  assert.equal(elements.get('cfStage').hidden, true, 'stage must hide when screen share is opened in Grid mode');
+  assert.equal(overflow.hidden, true, 'sidebar overflow must hide in Grid mode');
+  const visibleInGrid = grid.children.filter(c => !c.hidden);
+  assert.equal(visibleInGrid.length, 5, 'Grid mode with 4 people + screen share renders 5 equal-sized tiles');
+  assert.equal(visibleInGrid[0].dataset.cfTile, 'screen:tch_1', 'screen share tile mounts first in Grid mode');
+  assert.match(grid.className, /\bn5\b/, '5 tiles (screen + 4 webcams) use balanced n5 grid');
+  const scrVid = visibleInGrid[0].querySelector('.cf-tile-scr-vid');
+  assert.equal(scrVid.srcObject, vm.runInContext('window.__cf4.C.screenStream', sandbox), 'Grid screen tile receives live screen stream');
+
+  // Клик по плитке демонстрации в сетке возвращает экран на главную сцену
+  visibleInGrid[0].onclick({ target: visibleInGrid[0] });
+  assert.equal(elements.get('cfStage').hidden, false, 'clicking screen tile in Grid mode focuses it back to Stage');
+  assert.equal(grid.children.filter(c => !c.hidden).length, 3);
+
+  // 3. WebRTC: неактивный transceiver (direction='inactive') при повторном включении камеры переводится в sendonly и инициирует пересогласование!
+  const entry = vm.runInContext(`window.__cf4.ensurePeer('stu_1')`, sandbox);
+  await new Promise(r => setTimeout(r, 20));
+  const offersBefore = offersSent;
+  const camTx = lastPc._transceivers.find(tx => tx.sender === entry.camSender);
+  assert.ok(camTx, 'camera transceiver must exist');
+  camTx.direction = 'inactive';
+  camTx.currentDirection = 'inactive';
+  vm.runInContext(`
+    window.__cf4.C.camStream = new MediaStream([{ id: 'cam-tch-2', kind: 'video', readyState: 'live', muted: false }]);
+    window.__cf4.syncPeerTracks(window.__cf4.C.peers.get('stu_1'), 'stu_1');
+  `, sandbox);
+  await new Promise(r => setTimeout(r, 25));
+  assert.equal(camTx.direction, 'sendonly', 'inactive camera transceiver must switch back to sendonly when camera turns on');
+  assert.ok(offersSent > offersBefore, 're-enabling camera on an inactive transceiver must trigger SDP renegotiation');
+
+  // 4. WebRTC: битый ICE-кандидат в начале ice_batch НЕ должен отбрасывать остальные валидные кандидаты пакета
+  await vm.runInContext(`window.__cf4.handleSignal({
+    from: 'stu_1',
+    type: 'ice_batch',
+    data: { candidates: [{ bad: true }, { candidate: 'candidate:ok1' }, { candidate: 'candidate:ok2' }] }
+  })`, sandbox);
+  assert.equal(addedIce.length, 2, 'valid ICE candidates after a stale one in ice_batch must still be applied');
+
+  // 5. WebRTC: при переподключении собеседника с новым pcId (обновление вкладки / watchdog)
+  //    старый RTCPeerConnection синхронно пересоздаётся, исключая ошибку несовпадения m-lines!
+  const prevPcInstance = lastPc;
+  await vm.runInContext(`window.__cf4.handleSignal({
+    from: 'stu_1',
+    type: 'offer',
+    data: { type: 'offer', sdp: 'v=0\\r\\nfirst' },
+    meta: { pcId: 'remote-pc-1', midKinds: { '1': 'cam' } }
+  })`, sandbox);
+  const afterFirstOfferPc = lastPc;
+  await vm.runInContext(`window.__cf4.handleSignal({
+    from: 'stu_1',
+    type: 'offer',
+    data: { type: 'offer', sdp: 'v=0\\r\\nrejoined' },
+    meta: { pcId: 'remote-pc-2', midKinds: { '0': 'cam' } }
+  })`, sandbox);
+  assert.notEqual(lastPc, afterFirstOfferPc, 'incoming offer with a new pcId must recreate RTCPeerConnection cleanly');
+  assert.equal(afterFirstOfferPc.signalingState, 'closed', 'stale RTCPeerConnection must be closed on pcId rotation');
 });

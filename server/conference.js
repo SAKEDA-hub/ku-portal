@@ -20,8 +20,8 @@ const MAX_CHAT_HISTORY = 120;
 const MAX_CONF_HISTORY = 60;
 const MAX_REPORT_MESSAGES = 40;
 const MAX_SIGNAL_BYTES = 64 * 1024;
-const MAX_PENDING_SIGNALS = 64;
-const PENDING_SIGNAL_TTL_MS = 20_000;
+const MAX_PENDING_SIGNALS = 128;
+const PENDING_SIGNAL_TTL_MS = 30_000;
 const STALE_PEER_MS = 45_000;
 const MAX_RECORDING_BYTES = 500 * 1024 * 1024;
 const MAX_TOTAL_RECORDINGS_BYTES = 4096 * 1024 * 1024;
@@ -57,7 +57,7 @@ const ICE_SERVERS = (() => {
   if (process.env.KU_ICE_SERVERS) {
     try {
       const parsed = JSON.parse(process.env.KU_ICE_SERVERS);
-      if (Array.isArray(parsed) && parsed.length) return parsed;
+      if (Array.isArray(parsed)) return parsed;
     } catch {}
   }
   // Не более 2 STUN-серверов по умолчанию: большее число замедляет ICE-сбор и вызывает предупреждения браузера.
@@ -631,16 +631,22 @@ function createConferences(ctx) {
   }
 
   function sendSse(res, event, data) {
+    if (!res || res.destroyed || res.writableEnded) return false;
     try {
       res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
-    } catch {}
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   function broadcast(confId, event, data, filterFn = null) {
-    for (const c of streams) {
+    for (const c of [...streams]) {
       if (c.confId !== confId) continue;
       if (filterFn && !filterFn(c)) continue;
-      sendSse(c.res, event, data);
+      if (!sendSse(c.res, event, data)) {
+        streams.delete(c);
+      }
     }
   }
 
@@ -655,7 +661,8 @@ function createConferences(ctx) {
       screenOn: Boolean(p.screenOn),
       handRaised: Boolean(p.handRaised),
       handRaisedAt: p.handRaised ? (p.handRaisedAt || 0) : 0,
-      joinedAt: p.joinedAt
+      joinedAt: p.joinedAt,
+      sessionGen: p.sessionGen || 1
     };
   }
 
@@ -997,6 +1004,7 @@ function createConferences(ctx) {
         handRaised: Boolean(existing && existing.handRaised),
         handRaisedAt: existing && existing.handRaised ? (existing.handRaisedAt || now) : 0,
         joinedAt: existing ? existing.joinedAt : now,
+        sessionGen: existing ? ((existing.sessionGen || 1) + 1) : 1,
         lastSeen: now
       };
       r.peers.set(u.id, peer);
@@ -1243,19 +1251,29 @@ function createConferences(ctx) {
         ...(meta ? { meta } : {})
       };
       let delivered = false;
-      for (const c of streams) {
+      for (const c of [...streams]) {
         if (c.confId === r.id && c.userId === to) {
-          sendSse(c.res, 'signal', payload);
-          delivered = true;
+          if (sendSse(c.res, 'signal', payload)) {
+            delivered = true;
+          } else {
+            streams.delete(c);
+          }
         }
       }
-      // Если SSE-поток собеседника ещё открывается после /join — буферизуем сигнал, чтобы не терять ранний offer/ICE
+      // Если SSE-поток собеседника ещё открывается после /join или оборвался — буферизуем сигнал, чтобы не терять offer/answer/ICE
       if (!delivered) {
         if (!r.pendingSignals) r.pendingSignals = new Map();
         const now = Date.now();
         const q = (r.pendingSignals.get(to) || []).filter(item => now - item.at < PENDING_SIGNAL_TTL_MS);
         q.push({ at: now, payload });
-        if (q.length > MAX_PENDING_SIGNALS) q.splice(0, q.length - MAX_PENDING_SIGNALS);
+        if (q.length > MAX_PENDING_SIGNALS) {
+          // При переполнении сначала отбрасываем старые ICE-кандидаты, сохраняя offer/answer/meta
+          while (q.length > MAX_PENDING_SIGNALS) {
+            const iceIdx = q.findIndex(item => item.payload && (item.payload.type === 'ice' || item.payload.type === 'ice_batch'));
+            if (iceIdx >= 0) q.splice(iceIdx, 1);
+            else q.shift();
+          }
+        }
         r.pendingSignals.set(to, q);
       }
       return ok(res, { ok: true, queued: !delivered });

@@ -21,9 +21,15 @@
     high: { label: 'Высокое (1080p, 30 fps)', maxWidth: 1920, maxHeight: 1080, idealWidth: 1920, idealHeight: 1080, idealFps: 24, maxFps: 30, bitrate: 2_800_000, totalBudget: 4_200_000, minPeerBitrate: 500_000 },
     balanced: { label: 'Эконом (720p, 24 fps)', maxWidth: 1280, maxHeight: 720, idealWidth: 1280, idealHeight: 720, idealFps: 15, maxFps: 20, bitrate: 1_500_000, totalBudget: 2_400_000, minPeerBitrate: 350_000 }
   };
+  const REC_QUALITY_PRESETS = {
+    compact: { label: 'Эконом (720p, 10 fps · ~3 МБ/мин)', width: 1280, height: 720, fps: 10, videoBitrate: 450_000, fallbackBitrates: [350_000], audioBitrate: 32_000 },
+    standard: { label: 'Стандарт (720p, 15 fps · ~6 МБ/мин)', width: 1280, height: 720, fps: 15, videoBitrate: 800_000, fallbackBitrates: [600_000, 450_000], audioBitrate: 48_000 },
+    high: { label: 'Высокое (1080p, 15 fps · ~10 МБ/мин)', width: 1920, height: 1080, fps: 15, videoBitrate: 1_350_000, fallbackBitrates: [1_000_000, 800_000], audioBitrate: 64_000 }
+  };
   const DEFAULT_PREFS = {
     viewMode: 'gallery',    // 'gallery' | 'speaker'
     screenQuality: 'high',  // 'max' | 'high' | 'balanced'
+    recQuality: 'standard', // 'compact' | 'standard' | 'high'
     noiseSuppression: true,
     echoCancellation: true
   };
@@ -90,6 +96,8 @@
     expanded: false,
     mobilePage: 0,
     mobileGalleryOnScreen: false,
+    screenInGrid: false,
+    filmPage: 0,
     stageClean: false,
     stageZoom: { scale: 1, x: 0, y: 0, targetKey: '' },
     splitRatio: 0,     // 0 — авто; иначе процент сцены при разделении экрана (как в Zoom)
@@ -673,6 +681,13 @@
         </span>
       </label>
 
+      <div class="cf-rec-q-row" id="cfCreateRecQRow">
+        <label class="lbl" for="cfCreateRecQ">${t('Качество записи')}</label>
+        <select class="inp sm" id="cfCreateRecQ">
+          ${Object.entries(REC_QUALITY_PRESETS).map(([k, v]) => `<option value="${k}" ${(C.prefs.recQuality || 'standard') === k ? 'selected' : ''}>${esc(t(v.label))}</option>`).join('')}
+        </select>
+      </div>
+
       <div class="cf-note-box">
         ${svg('info')}
         <span>${t('Камеры студентов необязательны — каждый сам решает, включать ли камеру и микрофон. Студенты предмета сразу получат уведомление.')}</span>
@@ -693,15 +708,24 @@
       const allowRecEl = box.querySelector('#cfAllowRecording');
       const autoRecRow = box.querySelector('#cfAutoRecRow');
       const autoRecEl = box.querySelector('#cfAutoRecord');
+      const createRecQRow = box.querySelector('#cfCreateRecQRow');
+      const createRecQ = box.querySelector('#cfCreateRecQ');
       const syncRecChecks = () => {
         const on = Boolean(allowRecEl && allowRecEl.checked);
         if (autoRecRow) autoRecRow.hidden = !on;
+        if (createRecQRow) createRecQRow.hidden = !on;
         if (autoRecEl) {
           autoRecEl.disabled = !on;
           if (!on) autoRecEl.checked = false;
         }
       };
       if (allowRecEl) allowRecEl.onchange = syncRecChecks;
+      if (createRecQ) createRecQ.onchange = () => {
+        if (REC_QUALITY_PRESETS[createRecQ.value]) {
+          C.prefs.recQuality = createRecQ.value;
+          savePrefs();
+        }
+      };
       syncRecChecks();
       box.querySelector('#cfGoCreate').onclick = async () => {
         const goBtn = box.querySelector('#cfGoCreate');
@@ -1480,6 +1504,8 @@
       C.pinnedId = '';
       C.mobilePage = 0;
       C.mobileGalleryOnScreen = false;
+      C.screenInGrid = false;
+      C.filmPage = 0;
       C.stageClean = false;
       C.stageZoom = { scale: 1, x: 0, y: 0, targetKey: '' };
       C.unreadChat = 0;
@@ -1556,6 +1582,8 @@
     C.pinnedId = '';
     C.mobilePage = 0;
     C.mobileGalleryOnScreen = false;
+    C.screenInGrid = false;
+    C.filmPage = 0;
     C.stageClean = false;
     C.stageZoom = { scale: 1, x: 0, y: 0, targetKey: '' };
     C.splitRatio = 0;
@@ -1712,7 +1740,9 @@
         while ((idx = buf.indexOf('\n\n')) !== -1) {
           const chunk = buf.slice(0, idx);
           buf = buf.slice(idx + 2);
-          parseSseChunk(chunk);
+          try { parseSseChunk(chunk); } catch (err) {
+            if (typeof console !== 'undefined' && console.warn) console.warn('[KUConf] SSE event error:', err && err.message || err);
+          }
         }
       }
       if (C.joined && C.activeId === confId) scheduleSseReconnect(confId);
@@ -1756,14 +1786,30 @@
     if (!C.joined || !C.room) return;
     if (ev === 'connected' && d.room) {
       C.room = d.room;
+      const aliveIds = new Set((C.room.participants || []).map(p => p.userId));
+      for (const uid of [...C.peers.keys()]) {
+        if (!aliveIds.has(uid)) {
+          closePeer(uid);
+          C.remoteAudio.delete(uid);
+          removeRemoteAudioEl(uid);
+          C.remoteCam.delete(uid);
+          C.remoteScreen.delete(uid);
+          removeAnalyser(uid);
+        }
+      }
       for (const p of C.room.participants || []) {
         if (p.userId === M.user.id) continue;
         const existing = C.peers.get(p.userId);
-        if (existing && (existing.pc.signalingState === 'closed' || existing.pc.connectionState === 'failed')) {
+        const genChanged = Boolean(existing && p.sessionGen && existing.peerSessionGen && p.sessionGen > existing.peerSessionGen);
+        if (existing && (genChanged || existing.pc.signalingState === 'closed' || existing.pc.connectionState === 'failed')) {
           closePeer(p.userId);
         }
         const entry = ensurePeer(p.userId);
-        if (entry) routePeerRemoteTracks(p.userId, entry);
+        if (entry) {
+          if (p.sessionGen) entry.peerSessionGen = p.sessionGen;
+          syncPeerTracks(entry, p.userId);
+          routePeerRemoteTracks(p.userId, entry);
+        }
       }
       patchActiveRoom();
       updateMiniBar();
@@ -1809,6 +1855,8 @@
       }
       if (justStartedScreen) {
         C.mobileGalleryOnScreen = false;
+        C.screenInGrid = false;
+        C.filmPage = 0;
         C.pinnedId = '';
       }
       if (d.peer.micOn === false) {
@@ -1817,8 +1865,13 @@
         C.voiceLevels.set(d.peer.userId, 0);
       }
       if (d.peer.userId !== M.user.id) {
+        const prevEntry = C.peers.get(d.peer.userId);
+        if (prevEntry && d.peer.sessionGen && prevEntry.peerSessionGen && d.peer.sessionGen > prevEntry.peerSessionGen) {
+          closePeer(d.peer.userId);
+        }
         const entry = ensurePeer(d.peer.userId);
         if (entry) {
+          if (d.peer.sessionGen) entry.peerSessionGen = d.peer.sessionGen;
           entry.videoStallSince = 0;
           routePeerRemoteTracks(d.peer.userId, entry);
         }
@@ -1905,14 +1958,38 @@
         else if (entry.screenSender && tx.sender === entry.screenSender) midKinds[String(tx.mid)] = 'screen';
       }
     }
-    return { trackKinds, streamKinds, midKinds };
+    return {
+      trackKinds,
+      streamKinds,
+      midKinds,
+      camOn: Boolean(C.camOn),
+      screenOn: Boolean(C.screenOn),
+      pcId: entry && entry.pcId ? entry.pcId : ''
+    };
   }
 
   function sendSignal(to, type, data, meta) {
     if (!C.joined || !C.activeId) return;
     const body = { confId: C.activeId, to, type, data };
     if (meta) body.meta = meta;
-    api('/message/conf/signal', { method: 'POST', body }).catch(() => {});
+    const isCritical = type === 'offer' || type === 'answer' || type === 'meta';
+    const postOnce = () => {
+      if (!C.joined || !C.activeId || body.confId !== C.activeId) return Promise.resolve();
+      return api('/message/conf/signal', { method: 'POST', body }).catch(() => {
+        if (!isCritical || !C.joined || body.confId !== C.activeId) return;
+        return new Promise(r => setTimeout(r, 350)).then(() => {
+          if (!C.joined || body.confId !== C.activeId) return;
+          return api('/message/conf/signal', { method: 'POST', body }).catch(() => {});
+        });
+      });
+    };
+    const entry = C.peers.get(to);
+    if (!entry) {
+      postOnce();
+      return;
+    }
+    // Сериализуем исходящие сигналы к каждому собеседнику, чтобы ICE и повторные offer не обгоняли offer/answer по сети
+    entry.outSigChain = (entry.outSigChain || Promise.resolve()).then(postOnce, postOnce);
   }
 
   function flushIceBatch(peerId, entry) {
@@ -1975,6 +2052,7 @@
         }
       }
       if (pc.localDescription) {
+        entry.lastOfferAt = Date.now();
         sendSignal(peerId, 'offer', { sdp: pc.localDescription.sdp, type: pc.localDescription.type }, buildTrackMeta(entry));
       }
     } catch (err) {
@@ -2008,9 +2086,35 @@
   }
 
   function isSenderStopped(pc, sender) {
+    if (!pc || !sender) return false;
+    if (typeof pc.getSenders === 'function') {
+      const senders = pc.getSenders();
+      if (Array.isArray(senders) && senders.length && !senders.includes(sender)) return true;
+    }
+    if (typeof pc.getTransceivers !== 'function') return false;
+    const txs = pc.getTransceivers() || [];
+    const tx = txs.find(t => t && t.sender === sender);
+    if (!tx && txs.length > 0) return true;
+    return Boolean(tx && (tx.direction === 'stopped' || tx.currentDirection === 'stopped'));
+  }
+
+  // Проверяем, разрешает ли transceiver реальную отправку RTP (после replaceTrack(null) + renegotiation direction мог стать inactive/recvonly!)
+  function ensureSenderTransmitting(pc, sender) {
     if (!pc || !sender || typeof pc.getTransceivers !== 'function') return false;
     const tx = (pc.getTransceivers() || []).find(t => t && t.sender === sender);
-    return Boolean(tx && (tx.direction === 'stopped' || tx.currentDirection === 'stopped'));
+    if (!tx) return false;
+    let needsNeg = false;
+    if (tx.direction === 'inactive') {
+      try { tx.direction = 'sendonly'; needsNeg = true; } catch {}
+    } else if (tx.direction === 'recvonly') {
+      try { tx.direction = 'sendrecv'; needsNeg = true; } catch {}
+    }
+    if (tx.mid == null) {
+      needsNeg = true;
+    } else if (pc.signalingState === 'stable' && tx.currentDirection && tx.currentDirection !== 'sendonly' && tx.currentDirection !== 'sendrecv') {
+      needsNeg = true;
+    }
+    return needsNeg;
   }
 
   function syncPeerTracks(entry, peerId) {
@@ -2036,6 +2140,7 @@
             if (C.joined && C.peers.get(peerId) === entry) syncPeerTracks(entry, peerId);
           });
         }
+        if (ensureSenderTransmitting(pc, entry.audioSender)) structureChanged = true;
       } else if (!entry.audioSender) {
         entry.audioSender = pc.addTrack(wantAudio, C.audioStream);
         structureChanged = true;
@@ -2060,6 +2165,7 @@
           });
           metaChanged = true;
         }
+        if (ensureSenderTransmitting(pc, entry.camSender)) structureChanged = true;
       } else if (!entry.camSender) {
         entry.camSender = pc.addTrack(wantCam, C.camStream);
         structureChanged = true;
@@ -2088,6 +2194,7 @@
           });
           metaChanged = true;
         }
+        if (ensureSenderTransmitting(pc, entry.screenSender)) structureChanged = true;
       } else if (!entry.screenSender) {
         entry.screenSender = pc.addTrack(wantScreen, C.screenStream);
         structureChanged = true;
@@ -2300,14 +2407,25 @@
     if (typeof RTCPeerConnection !== 'function') return null;
 
     const polite = String(M.user.id) < String(peerId);
-    const pc = new RTCPeerConnection({
-      iceServers: (C.room && C.room.iceServers) || [],
-      bundlePolicy: 'max-bundle',
-      rtcpMuxPolicy: 'require',
-      iceCandidatePoolSize: 2
-    });
+    const rawIce = (C.room && Array.isArray(C.room.iceServers)) ? C.room.iceServers : [];
+    const safeIce = rawIce.filter(s => s && (typeof s.urls === 'string' ? s.urls.trim() : Array.isArray(s.urls) && s.urls.length > 0));
+    let pc;
+    try {
+      pc = new RTCPeerConnection({
+        iceServers: safeIce,
+        bundlePolicy: 'max-bundle',
+        rtcpMuxPolicy: 'require',
+        iceCandidatePoolSize: 2
+      });
+    } catch {
+      pc = new RTCPeerConnection({ iceServers: safeIce });
+    }
+    const peerObj = C.room && (C.room.participants || []).find(p => p.userId === peerId);
     const entry = {
       pc,
+      pcId: Math.random().toString(36).slice(2, 10) + Date.now().toString(36),
+      remotePcId: '',
+      peerSessionGen: peerObj && peerObj.sessionGen ? peerObj.sessionGen : 1,
       polite,
       makingOffer: false,
       ignoreOffer: false,
@@ -2317,6 +2435,13 @@
       trackVersion: 0,
       negotiatedVersion: 0,
       sigChain: Promise.resolve(),
+      outSigChain: Promise.resolve(),
+      createdAt: Date.now(),
+      lastOfferAt: 0,
+      lastOfferRetryAt: 0,
+      stuckOfferCount: 0,
+      iceRestartCount: 0,
+      lastRecreateAt: 0,
       disconnectTimer: null,
       lastIceRestartAt: 0,
       videoStallSince: 0,
@@ -2479,6 +2604,20 @@
 
   async function processSignal(sig, entry) {
     if (!C.joined || C.peers.get(sig.from) !== entry) return;
+    // Если собеседник пересоздал свой RTCPeerConnection (перезагрузка вкладки, переподключение, watchdog) —
+    // синхронно сбрасываем и наш старый PC до setRemoteDescription, чтобы не ловить ошибку несовпадения m-lines!
+    const incomingPcId = sig.meta && typeof sig.meta.pcId === 'string' ? sig.meta.pcId : '';
+    if (sig.type === 'offer' && incomingPcId && entry.remotePcId && incomingPcId !== entry.remotePcId && !sig._retriedReset) {
+      closePeer(sig.from);
+      const fresh = ensurePeer(sig.from);
+      if (!fresh) return;
+      if (fresh.negTimer) { clearTimeout(fresh.negTimer); fresh.negTimer = null; }
+      fresh.remotePcId = incomingPcId;
+      sig._retriedReset = true;
+      return processSignal(sig, fresh);
+    }
+    if (incomingPcId && !entry.remotePcId) entry.remotePcId = incomingPcId;
+
     const { pc, polite } = entry;
     if (!pc || pc.signalingState === 'closed') return;
 
@@ -2492,6 +2631,21 @@
       if (sig.meta.midKinds && typeof sig.meta.midKinds === 'object') {
         // Объединяем midKinds вместо затирания: пустой midKinds из раннего ответа не сбросит уже известные mid камеры/экрана!
         Object.assign(entry.remoteMidKinds, sig.meta.midKinds);
+      }
+      // Синхронизируем camOn/screenOn из метаданных, если SSE peer_state задержался или потерялся при переподключении
+      const peerInfo = C.room && (C.room.participants || []).find(p => p.userId === sig.from);
+      if (peerInfo) {
+        let stateFixed = false;
+        if (typeof sig.meta.camOn === 'boolean' && sig.meta.camOn && !peerInfo.camOn) {
+          peerInfo.camOn = true;
+          stateFixed = true;
+        }
+        if (typeof sig.meta.screenOn === 'boolean' && sig.meta.screenOn && !peerInfo.screenOn) {
+          peerInfo.screenOn = true;
+          C.room.screenSharerId = sig.from;
+          stateFixed = true;
+        }
+        if (stateFixed) patchStageAndGrid();
       }
     }
 
@@ -2511,9 +2665,41 @@
         // Если вежливый пир откатил свой offer (glare) — после ответа обязательно пересогласуем свои треки!
         if (polite && offerCollision) entry.pendingNegotiation = true;
 
-        await pc.setRemoteDescription(desc);
+        try {
+          await pc.setRemoteDescription(desc);
+        } catch (srdErr) {
+          if (polite && desc.type === 'offer' && pc.signalingState === 'have-local-offer') {
+            try {
+              await pc.setRemoteDescription({ type: 'rollback' });
+              await pc.setRemoteDescription(desc);
+            } catch (rbErr) {
+              if (!sig._retriedReset) {
+                closePeer(sig.from);
+                const fresh = ensurePeer(sig.from);
+                if (fresh) {
+                  if (incomingPcId) fresh.remotePcId = incomingPcId;
+                  sig._retriedReset = true;
+                  return processSignal(sig, fresh);
+                }
+              }
+              throw rbErr;
+            }
+          } else if (desc.type === 'offer' && !sig._retriedReset) {
+            // Защита от несовпадения порядка m-lines при рассинхронизации пиров — пересоздаём PC и сразу принимаем offer
+            closePeer(sig.from);
+            const fresh = ensurePeer(sig.from);
+            if (fresh) {
+              if (incomingPcId) fresh.remotePcId = incomingPcId;
+              sig._retriedReset = true;
+              return processSignal(sig, fresh);
+            }
+            throw srdErr;
+          } else {
+            throw srdErr;
+          }
+        }
         if (desc.type === 'offer') {
-          syncPeerTracks(entry);
+          syncPeerTracks(entry, sig.from);
           try {
             await pc.setLocalDescription();
           } catch {
@@ -2540,14 +2726,15 @@
         if (!pc.remoteDescription) {
           entry.iceQueue.push(sig.data);
         } else {
-          try { await pc.addIceCandidate(sig.data); } catch (e) { if (!entry.ignoreOffer) throw e; }
+          try { await pc.addIceCandidate(sig.data); } catch {}
         }
       } else if (sig.type === 'ice_batch' && Array.isArray(sig.data && sig.data.candidates)) {
+        // Обрабатываем каждый ICE-кандидат независимо: один устаревший ufrag после rollback не должен отбрасывать весь пакет!
         for (const cand of sig.data.candidates) {
           if (!pc.remoteDescription) {
             entry.iceQueue.push(cand);
           } else {
-            try { await pc.addIceCandidate(cand); } catch (e) { if (!entry.ignoreOffer) throw e; }
+            try { await pc.addIceCandidate(cand); } catch {}
           }
         }
       }
@@ -2695,6 +2882,9 @@
       if (!vTrack) { stopStream(stream); return; }
       C.screenStream = stream;
       C.screenOn = true;
+      C.screenInGrid = false;
+      C.filmPage = 0;
+      C.pinnedId = '';
       vTrack.onended = () => {
         if (C.screenOn) stopScreenShare(false);
       };
@@ -2724,19 +2914,33 @@
     }
   }
 
-  /* ============================== Запись конференции (Full HD 1080p Canvas + аппаратный H.264/MP4 + WebAudio + фоновая загрузка) ============================== */
-  function pickRecordingMime() {
+  /* ============================== Запись конференции (оптимизированный размер: 720p/15fps + моно-звук + адаптивный FPS) ============================== */
+  function getRecPreset() {
+    return REC_QUALITY_PRESETS[C.prefs.recQuality] || REC_QUALITY_PRESETS.standard;
+  }
+
+  function pickRecordingMime(presetKey) {
     if (typeof MediaRecorder !== 'function') return '';
-    // Аппаратный H.264 (MP4/WebM) и быстрый VP8 идут ПЕРЕД программным VP9, чтобы ноутбук не душил картинку в зернистые блоки
-    const list = [
-      'video/mp4;codecs=avc1.4d002a,mp4a.40.2',
-      'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
-      'video/mp4',
-      'video/webm;codecs=h264,opus',
-      'video/webm;codecs=vp8,opus',
-      'video/webm;codecs=vp9,opus',
-      'video/webm'
-    ];
+    // Для режима «Эконом» максимальное сжатие даёт VP9+Opus; для «Стандарт»/«Высокое» приоритетен универсальный аппаратный H.264/MP4, а затем VP9 (на 35–45% компактнее VP8 при 720p/15fps)
+    const list = presetKey === 'compact'
+      ? [
+          'video/webm;codecs=vp9,opus',
+          'video/mp4;codecs=avc1.4d002a,mp4a.40.2',
+          'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
+          'video/mp4',
+          'video/webm;codecs=h264,opus',
+          'video/webm;codecs=vp8,opus',
+          'video/webm'
+        ]
+      : [
+          'video/mp4;codecs=avc1.4d002a,mp4a.40.2',
+          'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
+          'video/mp4',
+          'video/webm;codecs=vp9,opus',
+          'video/webm;codecs=h264,opus',
+          'video/webm;codecs=vp8,opus',
+          'video/webm'
+        ];
     for (const m of list) {
       try {
         if (typeof MediaRecorder.isTypeSupported !== 'function' || MediaRecorder.isTypeSupported(m)) return m;
@@ -2794,11 +2998,12 @@
   }
 
   function drawRecCard(ctx, x, y, w, h, p, vidEl, fitMode) {
+    const k = Math.max(0.6, Math.min(1.2, (ctx.canvas ? ctx.canvas.width : 1280) / 1920));
     ctx.save();
     ctx.imageSmoothingEnabled = true;
     if ('imageSmoothingQuality' in ctx) ctx.imageSmoothingQuality = 'high';
     ctx.beginPath();
-    if (typeof ctx.roundRect === 'function') ctx.roundRect(x, y, w, h, 18);
+    if (typeof ctx.roundRect === 'function') ctx.roundRect(x, y, w, h, Math.round(16 * k));
     else ctx.rect(x, y, w, h);
     ctx.clip();
     ctx.fillStyle = '#18202a';
@@ -2816,8 +3021,8 @@
       try { ctx.drawImage(vidEl, dx, dy, dw, dh); } catch {}
     } else if (p) {
       const cx = x + w / 2;
-      const cy = y + h / 2 - 16;
-      const r = Math.max(34, Math.min(w, h) * 0.16);
+      const cy = y + h / 2 - Math.round(14 * k);
+      const r = Math.max(24, Math.min(w, h) * 0.16);
       ctx.fillStyle = `hsl(${hue(p.userId)}, 52%, 42%)`;
       ctx.beginPath();
       ctx.arc(cx, cy, r, 0, Math.PI * 2);
@@ -2828,38 +3033,61 @@
       ctx.textBaseline = 'middle';
       const words = String(p.fio || '?').trim().split(/\s+/);
       const ini = (((words[1] || '')[0] || '') + ((words[0] || '?')[0])).toUpperCase();
-      ctx.fillText(ini, cx, cy + 2);
-      ctx.font = `600 ${Math.max(18, Math.round(r * 0.32))}px system-ui, -apple-system, sans-serif`;
+      ctx.fillText(ini, cx, cy + 1);
+      ctx.font = `600 ${Math.max(13, Math.round(r * 0.32))}px system-ui, -apple-system, sans-serif`;
       ctx.fillStyle = 'rgba(255,255,255,.92)';
-      ctx.fillText(String(p.fio || '').slice(0, 34), cx, cy + r + 32);
+      ctx.fillText(String(p.fio || '').slice(0, 34), cx, cy + r + Math.round(28 * k));
     }
 
     if (p) {
       const speaking = C.speaking.has(p.userId);
       ctx.strokeStyle = speaking ? '#22c55e' : 'rgba(255,255,255,.12)';
-      ctx.lineWidth = speaking ? 5 : 2;
+      ctx.lineWidth = speaking ? Math.max(3, Math.round(5 * k)) : 2;
       ctx.strokeRect(x + 1, y + 1, w - 2, h - 2);
       if (hasFrame) {
         const label = String(p.fio || '').slice(0, 30);
-        ctx.font = '600 20px system-ui, -apple-system, sans-serif';
-        const tw = Math.min(w - 36, ctx.measureText(label).width + 28);
+        const fontPx = Math.max(13, Math.round(20 * k));
+        const boxH = Math.round(34 * k);
+        const padX = Math.round(14 * k);
+        ctx.font = `600 ${fontPx}px system-ui, -apple-system, sans-serif`;
+        const tw = Math.min(w - padX * 2, ctx.measureText(label).width + Math.round(24 * k));
         ctx.fillStyle = 'rgba(15,20,25,.78)';
-        ctx.fillRect(x + 14, y + h - 48, tw, 34);
+        ctx.fillRect(x + padX, y + h - boxH - padX, tw, boxH);
         ctx.fillStyle = '#ffffff';
         ctx.textAlign = 'left';
         ctx.textBaseline = 'middle';
-        ctx.fillText(label, x + 28, y + h - 31);
+        ctx.fillText(label, x + padX + Math.round(12 * k), y + h - padX - boxH / 2);
       }
     }
     ctx.restore();
   }
 
-  function drawRecFrame() {
+  function hasLiveVideoForRec() {
+    const stageVid = document.getElementById('cfStageVideo');
+    if (stageVid && !stageVid.hidden && stageVid.videoWidth > 0) return true;
+    const shell = document.getElementById('cfShell');
+    if (shell && typeof shell.querySelectorAll === 'function') {
+      for (const v of shell.querySelectorAll('video')) {
+        if (v && !v.hidden && v.videoWidth > 0) return true;
+      }
+    }
+    return false;
+  }
+
+  function drawRecFrame(force) {
     const rec = C.rec;
     if (!rec || !rec.active || !rec.ctx2d || !rec.canvas || !C.room) return;
+    const now = Date.now();
+    // Адаптивный FPS: когда нет живых камер и демки (только статика/аватары), рисуем 2 кадра/с вместо 15 —
+    // кодек сжимает статику в разы сильнее и снижает нагрузку на ноутбук!
+    const liveVid = hasLiveVideoForRec();
+    if (!force && !liveVid && rec.lastDrawAt && now - rec.lastDrawAt < 500) return;
+    rec.lastDrawAt = now;
+
     const ctx = rec.ctx2d;
     const W = rec.canvas.width;
     const H = rec.canvas.height;
+    const k = W / 1920;
     ctx.imageSmoothingEnabled = true;
     if ('imageSmoothingQuality' in ctx) ctx.imageSmoothingQuality = 'high';
     ctx.fillStyle = '#0f1419';
@@ -2870,29 +3098,38 @@
     const stageVid = document.getElementById('cfStageVideo');
     const stageTarget = stageVid && stageVid.dataset ? (stageVid.dataset.stageTarget || '') : '';
     const stageHasFrame = Boolean(stageVid && !stageVid.hidden && stageVid.videoWidth > 0);
+    const gridScrVid = sharer ? document.querySelector(`video[data-cf-scr-vid="${CSS.escape(sharer.userId)}"]`) : null;
+    const activeScrVid = (sharer && stageTarget.startsWith('screen:') && stageHasFrame)
+      ? stageVid
+      : (gridScrVid && !gridScrVid.hidden && gridScrVid.videoWidth > 0 ? gridScrVid : null);
 
-    if (sharer && stageTarget.startsWith('screen:') && stageHasFrame) {
-      drawRecCard(ctx, 0, 0, W, H, null, stageVid, 'contain');
-      // Аккуратный PiP камеры докладчика/демонстрирующего в правом нижнем углу (Full HD масштаб)
+    if (sharer && activeScrVid) {
+      drawRecCard(ctx, 0, 0, W, H, null, activeScrVid, 'contain');
+      // Аккуратный PiP камеры докладчика/демонстрирующего в правом нижнем углу (пропорционально разрешению записи)
       const spk = people.find(p => p.userId === C.activeSpeakerId && p.camOn) || (sharer.camOn ? sharer : null);
       if (spk) {
         const pipVid = document.querySelector(`video[data-cf-vid="${CSS.escape(spk.userId)}"]`);
         if (pipVid && !pipVid.hidden && pipVid.videoWidth > 0) {
-          drawRecCard(ctx, W - 368, H - 224, 340, 196, spk, pipVid, 'cover');
+          const pw = Math.round(320 * k);
+          const ph = Math.round(180 * k);
+          const pm = Math.round(24 * k);
+          drawRecCard(ctx, W - pw - pm, H - ph - pm, pw, ph, spk, pipVid, 'cover');
         }
       }
     } else if (stageTarget.startsWith('cam:')) {
       const uid = stageTarget.slice(4);
       const sp = people.find(p => p.userId === uid) || people[0];
-      drawRecCard(ctx, 24, 78, W - 48, H - 102, sp, stageHasFrame ? stageVid : null, 'cover');
+      const pad = Math.round(22 * k);
+      const topPad = Math.round(70 * k);
+      drawRecCard(ctx, pad, topPad, W - pad * 2, H - topPad - pad, sp, stageHasFrame ? stageVid : null, 'cover');
     } else {
       const shown = people.slice(0, 9);
       const n = Math.max(1, shown.length);
       const cols = n === 1 ? 1 : n <= 4 ? 2 : 3;
       const rows = Math.ceil(n / cols);
-      const pad = 24;
-      const topPad = 78;
-      const gap = 16;
+      const pad = Math.round(22 * k);
+      const topPad = Math.round(70 * k);
+      const gap = Math.round(14 * k);
       const cellW = (W - pad * 2 - gap * (cols - 1)) / cols;
       const cellH = (H - topPad - pad - gap * (rows - 1)) / rows;
       shown.forEach((p, idx) => {
@@ -2905,23 +3142,27 @@
       });
     }
 
-    // Ненавязчивый заголовок и таймер записи в левом верхнем углу
+    // Статичный заголовок без тикающих секунд: не перерисовывает макроблоки каждую секунду на статичных слайдах,
+    // благодаря чему VBR-кодек экономит десятки мегабайт на длинных лекциях!
     const title = String(C.room.title || '').slice(0, 56);
-    const clock = fmtDur(Date.now() - (rec.startedAt || Date.now()));
-    const barText = `● REC  ${clock}${title ? '  ·  ' + title : ''}`;
-    ctx.font = '600 22px system-ui, -apple-system, sans-serif';
-    const bw = Math.min(W - 56, ctx.measureText(barText).width + 40);
-    ctx.fillStyle = 'rgba(15,20,25,.78)';
+    const barText = `● REC${title ? '  ·  ' + title : ''}`;
+    const fontPx = Math.max(14, Math.round(21 * k));
+    const bh = Math.round(40 * k);
+    const bx = Math.round(22 * k);
+    const by = Math.round(16 * k);
+    ctx.font = `600 ${fontPx}px system-ui, -apple-system, sans-serif`;
+    const bw = Math.min(W - bx * 2, ctx.measureText(barText).width + Math.round(36 * k));
+    ctx.fillStyle = 'rgba(15,20,25,.76)';
     ctx.beginPath();
-    if (typeof ctx.roundRect === 'function') ctx.roundRect(24, 20, bw, 44, 22);
-    else ctx.rect(24, 20, bw, 44);
+    if (typeof ctx.roundRect === 'function') ctx.roundRect(bx, by, bw, bh, Math.round(bh / 2));
+    else ctx.rect(bx, by, bw, bh);
     ctx.fill();
     ctx.fillStyle = '#f87171';
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
-    ctx.fillText('●', 42, 42);
+    ctx.fillText('●', bx + Math.round(16 * k), by + bh / 2);
     ctx.fillStyle = '#ffffff';
-    ctx.fillText(`REC  ${clock}${title ? '  ·  ' + title : ''}`, 66, 42);
+    ctx.fillText(`REC${title ? '  ·  ' + title : ''}`, bx + Math.round(38 * k), by + bh / 2);
   }
 
   async function startConfRecording(opts) {
@@ -2931,15 +3172,18 @@
       if (!auto) toast(t('Запись для этой конференции отключена'), true);
       return false;
     }
-    const mime = pickRecordingMime();
+    const presetKey = REC_QUALITY_PRESETS[C.prefs.recQuality] ? C.prefs.recQuality : 'standard';
+    const preset = getRecPreset();
+    const mime = pickRecordingMime(presetKey);
     const canvas = document.createElement('canvas');
     if (!mime || !canvas || typeof canvas.captureStream !== 'function') {
       if (!auto) toast(t('Запись конференции не поддерживается в этом браузере'), true);
       return false;
     }
-    // Full HD 1920×1080 @ 24 fps и высокий битрейт 4.5 Мбит/с — чёткий текст на демке и камеры без зернистости
-    canvas.width = 1920;
-    canvas.height = 1080;
+    // Оптимизированный размер записи: по умолчанию 1280×720 @ 15 fps (~800 кбит/с + моно-речь 48 кбит/с) —
+    // в 6–10× легче прежних 6 Мбит/с при сохранении чёткого текста слайдов и полной 90-минутной лекции в рамках лимита 500 МБ!
+    canvas.width = preset.width;
+    canvas.height = preset.height;
     const ctx2d = canvas.getContext && canvas.getContext('2d', { alpha: false });
     if (!ctx2d) {
       if (!auto) toast(t('Не удалось запустить запись'), true);
@@ -2954,6 +3198,11 @@
         mixCtx = new AC();
         if (mixCtx.state === 'suspended') mixCtx.resume().catch(() => {});
         mixDest = mixCtx.createMediaStreamDestination();
+        // Моно-канал для речи экономит до 60% веса аудио без потери разборчивости голоса
+        try {
+          mixDest.channelCount = 1;
+          mixDest.channelCountMode = 'explicit';
+        } catch {}
         // Тихий осциллятор держит аудиотрек живым даже когда все микрофоны выключены
         const osc = mixCtx.createOscillator();
         const gain = mixCtx.createGain();
@@ -2973,12 +3222,13 @@
       C.rec.chunks = [];
       C.rec.mime = mime;
       C.rec.startedAt = Date.now();
+      C.rec.lastDrawAt = 0;
       C.rec.active = true;
 
-      drawRecFrame();
+      drawRecFrame(true);
       syncRecAudioSources();
 
-      const canvasStream = canvas.captureStream(30);
+      const canvasStream = canvas.captureStream(preset.fps);
       const tracks = [...canvasStream.getVideoTracks()];
       if (mixDest && mixDest.stream) {
         for (const atr of mixDest.stream.getAudioTracks()) tracks.push(atr);
@@ -2987,10 +3237,10 @@
       C.rec.stream = combined;
 
       let recorder;
-      const bitrates = [6_000_000, 4_500_000, 3_000_000];
+      const bitrates = [preset.videoBitrate, ...(preset.fallbackBitrates || [])];
       for (const bps of bitrates) {
         try {
-          recorder = new MediaRecorder(combined, { mimeType: mime, videoBitsPerSecond: bps, audioBitsPerSecond: 128_000 });
+          recorder = new MediaRecorder(combined, { mimeType: mime, videoBitsPerSecond: bps, audioBitsPerSecond: preset.audioBitrate });
           break;
         } catch {}
       }
@@ -3002,8 +3252,9 @@
       recorder.ondataavailable = (e) => {
         if (e && e.data && e.data.size > 0) C.rec.chunks.push(e.data);
       };
-      recorder.start(1000);
-      C.rec.drawTimer = setInterval(drawRecFrame, 33);
+      // Чанки по 5 сек уменьшают накладные расходы заголовков контейнера WebM/MP4
+      recorder.start(5000);
+      C.rec.drawTimer = setInterval(() => drawRecFrame(false), Math.max(40, Math.round(1000 / preset.fps)));
 
       C.room.recordingActive = true;
       C.room.recordingStartedAt = C.rec.startedAt;
@@ -3501,7 +3752,9 @@
     return Math.max(dcLvl, stLvl, rtp, ana);
   }
 
-  // Самовосстановление видео: ловит паузу <video> после перестроения DOM, баг чёрного декодера Safari/iOS и пропущенное пересогласование!
+  // Самовосстановление видео и WebRTC-соединений:
+  // 1) выводит зависших в new/connecting/have-local-offer пиров из ступора (ICE restart -> пересоздание PC);
+  // 2) ловит паузу <video>, баг чёрного декодера Safari/iOS и пропущенное пересогласование камеры/экрана!
   function checkStalledMedia(now) {
     if (!C.joined || !C.room) return;
     const shell = document.getElementById('cfShell');
@@ -3514,13 +3767,77 @@
     }
     const myId = M && M.user ? M.user.id : '';
     for (const p of C.room.participants || []) {
-      if (!p || p.userId === myId || (!p.camOn && !p.screenOn)) continue;
-      const entry = C.peers.get(p.userId);
+      if (!p || p.userId === myId) continue;
+      const entry = C.peers.get(p.userId) || ensurePeer(p.userId);
       if (!entry || !entry.pc) continue;
-      const connected = entry.pc.connectionState === 'connected'
-        || entry.pc.iceConnectionState === 'connected'
-        || entry.pc.iceConnectionState === 'completed';
-      if (!connected) continue;
+      const pc = entry.pc;
+      const connected = pc.connectionState === 'connected'
+        || pc.iceConnectionState === 'connected'
+        || pc.iceConnectionState === 'completed';
+
+      // Восстановление застрявшего соединения (потерянный ранний offer, зависший ICE или glare)
+      if (!connected) {
+        const ageMs = now - (entry.createdAt || now);
+        const retryThreshold = entry.polite ? 9000 : 6000;
+        if (ageMs >= retryThreshold && now - (entry.lastIceRestartAt || 0) >= 8500) {
+          if (pc.signalingState === 'have-local-offer' && now - (entry.lastOfferAt || entry.createdAt || 0) >= 7000) {
+            entry.lastIceRestartAt = now;
+            entry.iceRestartCount = (entry.iceRestartCount || 0) + 1;
+            if (pc.localDescription && entry.iceRestartCount <= 1) {
+              entry.lastOfferAt = now;
+              sendSignal(p.userId, 'offer', { sdp: pc.localDescription.sdp, type: pc.localDescription.type }, buildTrackMeta(entry));
+            } else {
+              try {
+                if (typeof pc.setRemoteDescription === 'function') {
+                  pc.setRemoteDescription({ type: 'rollback' }).then(() => scheduleNegotiation(p.userId, entry, true)).catch(() => {
+                    if (now - (entry.lastRecreateAt || 0) >= 20000) {
+                      closePeer(p.userId);
+                      const fresh = ensurePeer(p.userId);
+                      if (fresh) fresh.lastRecreateAt = now;
+                    }
+                  });
+                }
+              } catch {}
+            }
+          } else if (pc.signalingState === 'stable') {
+            if ((entry.iceRestartCount || 0) >= 2 && ageMs >= 20000 && now - (entry.lastRecreateAt || 0) >= 20000) {
+              closePeer(p.userId);
+              const fresh = ensurePeer(p.userId);
+              if (fresh) fresh.lastRecreateAt = now;
+            } else {
+              entry.lastIceRestartAt = now;
+              entry.iceRestartCount = (entry.iceRestartCount || 0) + 1;
+              try { if (typeof pc.restartIce === 'function') pc.restartIce(); } catch {}
+              scheduleNegotiation(p.userId, entry, true);
+            }
+          }
+        }
+        continue;
+      }
+
+      entry.iceRestartCount = 0;
+
+      // Даже на уже установленном соединении пир может зависнуть в have-local-offer (потерянный answer при включении экрана/камеры)
+      if (pc.signalingState === 'have-local-offer' && now - (entry.lastOfferAt || entry.createdAt || 0) >= 6000 && now - (entry.lastOfferRetryAt || 0) >= 6000) {
+        entry.lastOfferRetryAt = now;
+        entry.stuckOfferCount = (entry.stuckOfferCount || 0) + 1;
+        if (pc.localDescription && entry.stuckOfferCount <= 1) {
+          entry.lastOfferAt = now;
+          sendSignal(p.userId, 'offer', { sdp: pc.localDescription.sdp, type: pc.localDescription.type }, buildTrackMeta(entry));
+        } else if (typeof pc.setRemoteDescription === 'function') {
+          entry.stuckOfferCount = 0;
+          pc.setRemoteDescription({ type: 'rollback' }).then(() => {
+            if (C.joined && C.peers.get(p.userId) === entry) scheduleNegotiation(p.userId, entry, false);
+          }).catch(() => {});
+        }
+      } else if (pc.signalingState === 'stable') {
+        entry.stuckOfferCount = 0;
+      }
+
+      if (!p.camOn && !p.screenOn) {
+        entry.videoStallSince = 0;
+        continue;
+      }
 
       const camStream = p.camOn ? C.remoteCam.get(p.userId) : null;
       const scrStream = p.screenOn ? C.remoteScreen.get(p.userId) : null;
@@ -3529,7 +3846,7 @@
       const missingCam = Boolean(p.camOn && (!camTr || camTr.muted));
       const missingScr = Boolean(p.screenOn && (!scrTr || scrTr.muted));
 
-      // Проверяем случай Safari/iOS, когда трек unmuted, но <video> застрял с videoWidth === 0
+      // Проверяем случай Safari/iOS/Chromium, когда трек unmuted, но <video> застрял с videoWidth === 0
       let decodeStalledVid = null;
       if (shell && !missingCam && camStream && p.camOn) {
         const tile = document.querySelector(`[data-cf-tile="${CSS.escape(p.userId)}"]`);
@@ -3538,17 +3855,25 @@
           decodeStalledVid = vid;
         }
       }
+      if (!decodeStalledVid && shell && !missingScr && scrStream && p.screenOn) {
+        const stVid = document.getElementById('cfStageVideo');
+        const gScrVid = document.querySelector(`video[data-cf-scr-vid="${CSS.escape(p.userId)}"]`);
+        const checkV = (stVid && !stVid.hidden && stVid.srcObject === scrStream) ? stVid : ((gScrVid && !gScrVid.hidden && gScrVid.srcObject === scrStream) ? gScrVid : null);
+        if (checkV && typeof checkV.videoWidth === 'number' && checkV.videoWidth === 0) {
+          decodeStalledVid = checkV;
+        }
+      }
 
       if (missingCam || missingScr || decodeStalledVid) {
         if (!entry.videoStallSince) entry.videoStallSince = now;
-        if (decodeStalledVid && now - entry.videoStallSince >= 4500 && now - (entry.lastRebindAt || 0) >= 8000) {
+        if (decodeStalledVid && now - entry.videoStallSince >= 3500 && now - (entry.lastRebindAt || 0) >= 7000) {
           entry.lastRebindAt = now;
           const st = decodeStalledVid.srcObject;
           decodeStalledVid.srcObject = null;
           decodeStalledVid.srcObject = st;
           if (typeof decodeStalledVid.play === 'function') decodeStalledVid.play().catch(() => {});
         }
-        if ((missingCam || missingScr) && now - entry.videoStallSince >= 4500 && now - (entry.lastResyncAt || 0) >= 9000) {
+        if ((missingCam || missingScr) && now - entry.videoStallSince >= 3500 && now - (entry.lastResyncAt || 0) >= 8000) {
           entry.lastResyncAt = now;
           routePeerRemoteTracks(p.userId, entry);
           if (entry.dc && entry.dc.readyState === 'open' && typeof entry.dc.send === 'function') {
@@ -3650,7 +3975,8 @@
 
     if (changed || speakerChanged) {
       document.querySelectorAll('[data-cf-tile]').forEach(el => {
-        el.classList.toggle('speaking', C.speaking.has(el.dataset.cfTile));
+        const tid = String(el.dataset.cfTile || '');
+        el.classList.toggle('speaking', !tid.startsWith('screen:') && C.speaking.has(tid));
       });
       const stage = document.getElementById('cfStage');
       const stageVid = document.getElementById('cfStageVideo');
@@ -3735,6 +4061,7 @@
   }
 
   const MOBILE_PAGE_SIZE = 4;
+  const STAGE_SIDE_MAX = 3;
   function isMobileViewport() {
     return typeof matchMedia === 'function' && matchMedia('(max-width: 720px)').matches;
   }
@@ -4018,6 +4345,7 @@
       C.pinnedId = '';
       if (st.sharer) {
         C.mobileGalleryOnScreen = false;
+        C.screenInGrid = false;
       } else {
         C.prefs.viewMode = 'speaker';
         savePrefs();
@@ -4027,6 +4355,7 @@
       C.mobilePage = next - 1;
       if (st.sharer) {
         C.mobileGalleryOnScreen = true;
+        C.screenInGrid = true;
       } else {
         C.prefs.viewMode = 'gallery';
         savePrefs();
@@ -4087,6 +4416,7 @@
                 <span class="cf-stage-badge" id="cfStageBadge"></span>
                 <div class="cf-stage-acts">
                   <button type="button" class="cf-stage-hand-btn" id="cfStageHandBtn" title="${t('Поднятая рука')}" hidden>✋</button>
+                  <button type="button" class="cf-stage-chip cf-stage-grid-btn" id="cfStageToGridBtn" title="${t('Показать экран и все камеры сеткой')}" hidden>${svg('grid')}<span>${t('Сетка')}</span></button>
                   <button type="button" class="cf-stage-chip" id="cfStageToScreenBtn" hidden>${svg('screen')}<span>${t('К экрану')}</span></button>
                   <button type="button" class="cf-glass-ib" id="cfStageUnpinBtn" title="${t('Открепить')}" hidden>${svg('x')}</button>
                   <button type="button" class="cf-glass-ib" id="cfStageFsBtn" title="${t('На весь экран')}">${svg('expand')}</button>
@@ -4099,6 +4429,7 @@
             <div class="cf-splitter" id="cfSplitter" role="separator" tabindex="0" title="${t('Изменить разделение экрана')}" hidden><i></i></div>
             <div class="cf-grid-wrap" id="cfGridWrap">
               <div class="cf-grid" id="cfGrid"></div>
+              <div class="cf-film-overflow" id="cfFilmOverflow" hidden></div>
             </div>
           </div>
           <div class="cf-pager" id="cfPager" hidden></div>
@@ -4124,13 +4455,17 @@
         else if (st.requestFullscreen) st.requestFullscreen().catch(() => {});
       };
     }
+    const toGridBtn = document.getElementById('cfStageToGridBtn');
+    if (toGridBtn) {
+      toGridBtn.onclick = () => { C.pinnedId = ''; C.screenInGrid = true; C.mobileGalleryOnScreen = true; resetStageZoom(); updatePref({ viewMode: 'gallery' }); };
+    }
     const unpinBtn = document.getElementById('cfStageUnpinBtn');
     if (unpinBtn) {
       unpinBtn.onclick = () => { C.pinnedId = ''; resetStageZoom(); patchHeaderAndDock(); patchStageAndGrid(); syncMediaElements(); };
     }
     const toScreenBtn = document.getElementById('cfStageToScreenBtn');
     if (toScreenBtn) {
-      toScreenBtn.onclick = () => { C.pinnedId = ''; C.mobileGalleryOnScreen = false; resetStageZoom(); patchHeaderAndDock(); patchStageAndGrid(); syncMediaElements(); };
+      toScreenBtn.onclick = () => { C.pinnedId = ''; C.screenInGrid = false; C.mobileGalleryOnScreen = false; C.filmPage = 0; resetStageZoom(); patchHeaderAndDock(); patchStageAndGrid(); syncMediaElements(); };
     }
     const zoomResetBtn = document.getElementById('cfStageZoomReset');
     if (zoomResetBtn) {
@@ -4193,9 +4528,9 @@
     const people = r.participants || [];
     const handsCount = people.filter(p => p.handRaised).length;
     const hasSharer = people.some(p => p.screenOn);
-    const isSpeaker = (isMobileViewport() && hasSharer)
-      ? !C.mobileGalleryOnScreen
-      : (C.prefs.viewMode === 'speaker');
+    const isSpeaker = hasSharer
+      ? (!C.screenInGrid && !(isMobileViewport() && C.mobileGalleryOnScreen)) || Boolean(C.pinnedId)
+      : (C.prefs.viewMode === 'speaker' || Boolean(C.pinnedId));
     const qPreset = SCREEN_QUALITY_PRESETS[C.prefs.screenQuality] || SCREEN_QUALITY_PRESETS.high;
 
     // Верхняя панель в едином стиле KU Message + понятные кнопки вида и полного экрана
@@ -4230,11 +4565,11 @@
             </button>
           ` : ''}
           <div class="cf-view-sw" role="group" aria-label="${t('Вид конференции')}">
-            <button type="button" class="cf-vs-btn ${!isSpeaker ? 'on' : ''}" id="cfViewGallery" title="${t('Все участники сеткой')}">
+            <button type="button" class="cf-vs-btn ${!isSpeaker ? 'on' : ''}" id="cfViewGallery" title="${t(hasSharer ? 'Показать экран и все камеры сеткой' : 'Все участники сеткой')}">
               ${svg('grid')}<span>${t('Сетка')}</span>
             </button>
-            <button type="button" class="cf-vs-btn ${isSpeaker ? 'on' : ''}" id="cfViewSpeaker" title="${t('Крупно активный докладчик')}">
-              ${svg('user')}<span>${t('Докладчик')}</span>
+            <button type="button" class="cf-vs-btn ${isSpeaker ? 'on' : ''}" id="cfViewSpeaker" title="${t(hasSharer ? 'Развернуть экран' : 'Крупно активный докладчик')}">
+              ${svg(hasSharer ? 'screen' : 'user')}<span>${t(hasSharer ? 'Экран' : 'Докладчик')}</span>
             </button>
           </div>
           <button type="button" class="cf-tb-btn ${C.expanded ? 'on' : ''}" id="cfBtnExpand" title="${t(C.expanded ? 'Вернуть обычный размер (F)' : 'Развернуть на весь экран (F)')}">
@@ -4246,13 +4581,18 @@
       if (topHands) topHands.onclick = () => { C.drawer = 'people'; patchHeaderAndDock(); patchDrawer(); };
       topbar.querySelector('#cfViewGallery').onclick = () => {
         C.pinnedId = '';
-        if (isMobileViewport() && people.some(p => p.screenOn)) C.mobileGalleryOnScreen = true;
+        if (people.some(p => p.screenOn)) {
+          C.screenInGrid = true;
+          C.mobileGalleryOnScreen = true;
+        }
         resetStageZoom();
         updatePref({ viewMode: 'gallery' });
       };
       topbar.querySelector('#cfViewSpeaker').onclick = () => {
         C.pinnedId = '';
+        C.screenInGrid = false;
         C.mobileGalleryOnScreen = false;
+        C.filmPage = 0;
         resetStageZoom();
         updatePref({ viewMode: 'speaker' });
       };
@@ -4472,8 +4812,11 @@
 
     const sharer = allPeople.find(p => p.screenOn) || null;
     const pinnedPeer = C.pinnedId ? allPeople.find(p => p.userId === C.pinnedId) : null;
-    if (!sharer) C.mobileGalleryOnScreen = false;
-    const mobileGalleryInsteadOfScreen = Boolean(isMob && sharer && !pinnedPeer && C.mobileGalleryOnScreen);
+    if (!sharer) {
+      C.mobileGalleryOnScreen = false;
+      C.screenInGrid = false;
+    }
+    const gridInsteadOfScreen = Boolean(sharer && !pinnedPeer && (C.screenInGrid || (isMob && C.mobileGalleryOnScreen)));
 
     // В режиме «Докладчик» (как в Zoom Speaker View) на сцене всегда тот, кто говорит прямо сейчас (или последний докладчик / поднявший руку / преподаватель)
     let speakerPeer = null;
@@ -4490,9 +4833,10 @@
 
     // Определяем, что на главной сцене:
     // 1) явно увеличенная нажатием камера (pinnedPeer)
-    // 2) демонстрация экрана (sharer, если на телефоне не перелистнули на слайд камер)
+    // 2) демонстрация экрана (sharer, если пользователь не переключил экран в общую сетку с вебками)
     // 3) активный докладчик (Speaker View)
-    const showScreenOnStage = Boolean(sharer && !pinnedPeer && !mobileGalleryInsteadOfScreen);
+    const showScreenOnStage = Boolean(sharer && !pinnedPeer && !gridInsteadOfScreen);
+    const showScreenInGrid = Boolean(sharer && !pinnedPeer && gridInsteadOfScreen);
     const stagePeer = showScreenOnStage ? null : (pinnedPeer || speakerPeer);
     const hasStage = Boolean(showScreenOnStage || stagePeer);
     const hideStagePeerTile = Boolean(!showScreenOnStage && stagePeer && allPeople.length > 1);
@@ -4509,6 +4853,7 @@
     applySplitStyle();
 
     const badge = document.getElementById('cfStageBadge');
+    const toGridBtn = document.getElementById('cfStageToGridBtn');
     const unpinBtn = document.getElementById('cfStageUnpinBtn');
     const toScreenBtn = document.getElementById('cfStageToScreenBtn');
     const stageHandBtn = document.getElementById('cfStageHandBtn');
@@ -4521,6 +4866,7 @@
         nextTargetKey = 'screen:' + sharer.userId;
         const qTag = sharer.userId === myId ? ` · ${C.prefs.screenQuality === 'max' ? '4K' : C.prefs.screenQuality === 'balanced' ? '720p' : '1080p'}` : '';
         if (badge) badge.innerHTML = `${svg('screen')} <span class="cf-sb-name"><b>${esc(sharer.fio)}</b> · ${t('Демонстрация экрана')}${qTag}</span>`;
+        if (toGridBtn) toGridBtn.hidden = false;
         if (unpinBtn) unpinBtn.hidden = true;
         if (toScreenBtn) toScreenBtn.hidden = true;
         if (stageHandBtn) stageHandBtn.hidden = true;
@@ -4539,6 +4885,7 @@
         const isLiveSpk = C.speaking.has(stagePeer.userId);
         const spkTag = isLiveSpk ? `<i class="cf-speak-dot" aria-hidden="true"></i>` : '';
         if (badge) badge.innerHTML = `${spkTag}${svg(pinnedPeer ? 'pin' : 'mic')} <span class="cf-sb-name"><b>${esc(stagePeer.fio)}</b>${isLiveSpk ? ` · ${t('Говорит')}` : (stagePeer.group ? ` (${esc(stagePeer.group)})` : '')}</span>`;
+        if (toGridBtn) toGridBtn.hidden = true;
         if (unpinBtn) unpinBtn.hidden = !pinnedPeer;
         if (toScreenBtn) toScreenBtn.hidden = !(pinnedPeer && sharer);
         if (stageHandBtn) {
@@ -4571,6 +4918,7 @@
       stageVid.classList.remove('is-ready');
       if (stageVid.srcObject) stageVid.srcObject = null;
       if (stagePh) stagePh.hidden = true;
+      if (toGridBtn) toGridBtn.hidden = true;
       if (toScreenBtn) toScreenBtn.hidden = true;
       if (stageHandBtn) stageHandBtn.hidden = true;
     }
@@ -4580,37 +4928,84 @@
       resetStageZoom();
     }
 
-    // Zoom-логика для телефонов: в режиме сетки без сцены — по 4 камеры на экран с перелистыванием свайпом/точками
+    // Режим сцены (справа от демонстрации/докладчика): показываем ровно до 3 полноценных камер,
+    // а остальных участников аккуратно прячем в компактную плашку (+N ещё / ‹ › / Сетка).
+    // Режим сетки: на ПК показываем ВСЕ камеры (+ демку как равную по размеру плитку!), на телефоне — по 4 на страницу.
     const mobileGal = !hasStage && isMob;
-    const totalPages = isMob ? Math.max(1, Math.ceil(people.length / MOBILE_PAGE_SIZE)) : 1;
+    const screenTileKey = showScreenInGrid && sharer ? ('screen:' + sharer.userId) : '';
+    const totalGridItems = people.length + (showScreenInGrid ? 1 : 0);
+    const totalPages = isMob ? Math.max(1, Math.ceil(totalGridItems / MOBILE_PAGE_SIZE)) : 1;
     if (C.mobilePage >= totalPages) C.mobilePage = totalPages - 1;
     if (C.mobilePage < 0) C.mobilePage = 0;
     const pageStart = mobileGal && totalPages > 1 ? C.mobilePage * MOBILE_PAGE_SIZE : 0;
-    const pageEnd = mobileGal && totalPages > 1 ? pageStart + MOBILE_PAGE_SIZE : people.length;
-    const visiblePeople = people.filter((p, idx) => {
-      if (hideStagePeerTile && stagePeer && p.userId === stagePeer.userId) return false;
-      return idx >= pageStart && idx < pageEnd;
-    });
-    const visibleCount = visiblePeople.length;
-    const spanLastUserId = (!hasStage && visibleCount === 3 && visiblePeople[2]) ? visiblePeople[2].userId : '';
+    const pageEnd = mobileGal && totalPages > 1 ? pageStart + MOBILE_PAGE_SIZE : totalGridItems;
+
+    let visibleIds = new Set();
+    let hiddenSidePeople = [];
+    let totalFilmPages = 1;
+    let visibleCount = 0;
+    let screenTileVisible = false;
+
+    if (hasStage) {
+      const sideEligible = people.filter(p => !(hideStagePeerTile && stagePeer && p.userId === stagePeer.userId));
+      totalFilmPages = Math.max(1, Math.ceil(sideEligible.length / STAGE_SIDE_MAX));
+      if (C.filmPage >= totalFilmPages) C.filmPage = totalFilmPages - 1;
+      if (C.filmPage < 0) C.filmPage = 0;
+      const filmStart = C.filmPage * STAGE_SIDE_MAX;
+      const visibleSide = sideEligible.slice(filmStart, filmStart + STAGE_SIDE_MAX);
+      visibleIds = new Set(visibleSide.map(p => p.userId));
+      hiddenSidePeople = sideEligible.filter(p => !visibleIds.has(p.userId));
+      visibleCount = visibleSide.length;
+    } else {
+      const offset = showScreenInGrid ? 1 : 0;
+      if (showScreenInGrid && 0 >= pageStart && 0 < pageEnd) {
+        screenTileVisible = true;
+        visibleCount += 1;
+      }
+      people.forEach((p, idx) => {
+        const slot = idx + offset;
+        if (slot >= pageStart && slot < pageEnd) {
+          visibleIds.add(p.userId);
+          visibleCount += 1;
+        }
+      });
+    }
+
+    const visiblePeopleList = people.filter(p => visibleIds.has(p.userId));
+    const spanLastUserId = (!hasStage && !showScreenInGrid && visibleCount === 3 && visiblePeopleList[2])
+      ? visiblePeopleList[2].userId
+      : '';
 
     const gridWrap = document.getElementById('cfGridWrap');
-    if (gridWrap) gridWrap.classList.toggle('filmstrip-wrap', hasStage);
+    if (gridWrap) {
+      gridWrap.classList.toggle('filmstrip-wrap', hasStage);
+      gridWrap.classList.toggle('has-overflow', hasStage && hiddenSidePeople.length > 0);
+    }
 
-    // Обновляем классы сетки под количество видимых камер (1, 2, 3, 4, 5–6, 7–9, 10+ / Filmstrip)
+    // Обновляем классы сетки под количество видимых плиток (1, 2, 3, 4, 5, 6, 7–9, 10+ / Filmstrip fs-1..fs-3)
+    const fsCls = visibleCount <= 1 ? ' filmstrip-single fs-1' : visibleCount === 2 ? ' fs-2' : ' fs-3';
     grid.className = 'cf-grid' +
-      (hasStage ? (' filmstrip' + (visibleCount <= 1 ? ' filmstrip-single' : '')) : '') +
+      (hasStage ? (' filmstrip' + fsCls) : '') +
       (!hasStage && visibleCount === 1 ? ' n1'
         : !hasStage && visibleCount === 2 ? ' n2'
         : !hasStage && visibleCount === 3 ? ' n3'
         : !hasStage && visibleCount === 4 ? ' n4'
-        : !hasStage && visibleCount <= 6 ? ' n6'
+        : !hasStage && visibleCount === 5 ? ' n5'
+        : !hasStage && visibleCount === 6 ? ' n6'
         : !hasStage && visibleCount <= 9 ? ' n9' : '');
 
     // Переиспользуем существующие DOM-плитки, чтобы <video> НЕ мигали и НЕ ставились на паузу!
     const wantedIds = new Set(people.map(p => p.userId));
+    if (screenTileKey) wantedIds.add(screenTileKey);
     for (const child of [...grid.children]) {
-      if (!wantedIds.has(child.dataset.cfTile)) child.remove();
+      if (!wantedIds.has(child.dataset.cfTile)) {
+        const oldVid = child.querySelector && child.querySelector('video');
+        if (oldVid && oldVid.srcObject) {
+          try { if (typeof oldVid.pause === 'function') oldVid.pause(); } catch {}
+          oldVid.srcObject = null;
+        }
+        child.remove();
+      }
     }
 
     const canTapEnlarge = people.length >= 2 || Boolean(sharer);
@@ -4619,12 +5014,72 @@
       const curList = C.room.participants || [];
       if (curList.length < 2 && !curList.some(x => x.screenOn)) return;
       C.pinnedId = C.pinnedId === uid ? '' : uid;
+      C.screenInGrid = false;
       C.mobileGalleryOnScreen = false;
+      C.filmPage = 0;
       resetStageZoom();
       patchHeaderAndDock();
       patchStageAndGrid();
       syncMediaElements();
     };
+
+    const focusScreenStage = () => {
+      C.pinnedId = '';
+      C.screenInGrid = false;
+      C.mobileGalleryOnScreen = false;
+      C.filmPage = 0;
+      resetStageZoom();
+      patchHeaderAndDock();
+      patchStageAndGrid();
+      syncMediaElements();
+    };
+
+    // Если демонстрация открыта в сетке (как в Zoom / Discord) — монтируем её отдельной равной по размеру плиткой на 1-м месте
+    const gridOffset = screenTileKey ? 1 : 0;
+    if (screenTileKey && sharer) {
+      let scrTile = grid.querySelector(`[data-cf-tile="${CSS.escape(screenTileKey)}"]`);
+      if (!scrTile) {
+        scrTile = document.createElement('div');
+        scrTile.className = 'cf-tile cf-tile-screen can-focus';
+        scrTile.dataset.cfTile = screenTileKey;
+        scrTile.innerHTML = `
+          <video class="cf-tile-vid cf-tile-scr-vid" data-cf-scr-vid="${esc(sharer.userId)}" autoplay playsinline muted hidden></video>
+          <div class="cf-tile-ava">
+            <div class="cf-ava-ring"><span class="ava xl" style="--h:${hue(sharer.userId)}">${svg('screen')}</span></div>
+            <small class="cf-scr-wait">${t('Подключение демонстрации…')}</small>
+          </div>
+          <div class="cf-tile-top">
+            <span class="cf-scr-pill">${svg('screen')} ${t('Экран')}</span>
+            <span class="grow"></span>
+            <button type="button" class="cf-pin-btn on cf-scr-focus-btn" title="${t('Развернуть экран')}">${svg('expand')}</button>
+          </div>
+          <div class="cf-tile-foot">
+            <span class="cf-tile-name">${esc(sharer.fio)} · ${t('Демонстрация экрана')}</span>
+          </div>
+        `;
+        const focusBtn = scrTile.querySelector('.cf-scr-focus-btn');
+        if (focusBtn) {
+          focusBtn.onclick = (e) => {
+            if (e && e.stopPropagation) e.stopPropagation();
+            focusScreenStage();
+          };
+        }
+        scrTile.onclick = (e) => {
+          if (e && e.target && typeof e.target.closest === 'function' && e.target.closest('button, a')) return;
+          focusScreenStage();
+        };
+        grid.insertBefore(scrTile, grid.children[0] || null);
+      }
+      scrTile.hidden = !screenTileVisible;
+      scrTile.classList.add('cf-tile-screen', 'can-focus');
+      const scrVidEl = scrTile.querySelector('.cf-tile-scr-vid');
+      if (grid.children[0] !== scrTile) {
+        grid.insertBefore(scrTile, grid.children[0] || null);
+        if (scrVidEl && scrVidEl.srcObject && !scrTile.hidden && typeof scrVidEl.play === 'function') {
+          scrVidEl.play().catch(() => {});
+        }
+      }
+    }
 
     people.forEach((p, idx) => {
       const isMe = p.userId === myId;
@@ -4679,8 +5134,7 @@
 
       const vidEl = tile.querySelector('.cf-tile-vid');
       if (vidEl && isMe) vidEl.classList.add('mirror');
-      const dupOnStage = hideStagePeerTile && stagePeer && p.userId === stagePeer.userId;
-      tile.hidden = dupOnStage || idx < pageStart || idx >= pageEnd;
+      tile.hidden = !visibleIds.has(p.userId);
       tile.classList.toggle('can-focus', canTapEnlarge);
       tile.classList.toggle('cf-tile-span-last', p.userId === spanLastUserId);
       tile.classList.toggle('speaking', C.speaking.has(p.userId));
@@ -4710,8 +5164,9 @@
         }
       }
       // Перемещаем узел ТОЛЬКО если порядок реально изменился; после insertBefore сразу возобновляем <video>, т.к. браузер ставит его на паузу!
-      if (grid.children[idx] !== tile) {
-        grid.insertBefore(tile, grid.children[idx] || null);
+      const targetIdx = idx + gridOffset;
+      if (grid.children[targetIdx] !== tile) {
+        grid.insertBefore(tile, grid.children[targetIdx] || null);
         if (vidEl && vidEl.srcObject && !tile.hidden && typeof vidEl.play === 'function') {
           vidEl.play().catch(() => {});
           Promise.resolve().then(() => {
@@ -4720,6 +5175,58 @@
         }
       }
     });
+
+    // Аккуратная плашка скрытых участников под 3 камерами (в стиле Zoom / Discord):
+    // показывает мини-аватары + «+N ещё», стрелки перелистывания и кнопку «Сетка»
+    const overflowEl = document.getElementById('cfFilmOverflow');
+    if (overflowEl) {
+      if (hasStage && hiddenSidePeople.length > 0) {
+        overflowEl.hidden = false;
+        const hiddenAvas = hiddenSidePeople.slice(0, 3)
+          .map(hp => `<span class="ava xs" style="--h:${hue(hp.userId)}" title="${esc(hp.fio)}">${initials(hp.fio)}</span>`)
+          .join('');
+        overflowEl.innerHTML = `
+          <button type="button" class="cf-fo-main" id="cfFilmOverflowGrid" title="${t('Показать экран и все камеры сеткой')}">
+            <span class="cf-fo-avas">${hiddenAvas}</span>
+            <span class="cf-fo-txt"><b>${esc(t('+{n} ещё', { n: hiddenSidePeople.length }))}</b></span>
+          </button>
+          <div class="cf-fo-ctrls">
+            ${totalFilmPages > 1 ? `
+              <button type="button" class="cf-fo-nav" id="cfFilmPrev" ${C.filmPage <= 0 ? 'disabled' : ''} title="${t('Предыдущие участники')}" aria-label="${t('Предыдущие участники')}">${svg('back')}</button>
+              <span class="cf-fo-pg">${C.filmPage + 1}/${totalFilmPages}</span>
+              <button type="button" class="cf-fo-nav" id="cfFilmNext" ${C.filmPage >= totalFilmPages - 1 ? 'disabled' : ''} title="${t('Следующие участники')}" aria-label="${t('Следующие участники')}">${svg('chev')}</button>
+            ` : ''}
+            <button type="button" class="cf-fo-grid-btn" id="cfFilmToGrid" title="${t('Открыть сеткой')}">
+              ${svg('grid')}<span>${t('Сетка')}</span>
+            </button>
+          </div>
+        `;
+        const openGridFromOverflow = () => {
+          C.pinnedId = '';
+          if (sharer) {
+            C.screenInGrid = true;
+            C.mobileGalleryOnScreen = true;
+          }
+          resetStageZoom();
+          updatePref({ viewMode: 'gallery' });
+        };
+        const mainBtn = overflowEl.querySelector('#cfFilmOverflowGrid');
+        if (mainBtn) mainBtn.onclick = openGridFromOverflow;
+        const toGridChip = overflowEl.querySelector('#cfFilmToGrid');
+        if (toGridChip) toGridChip.onclick = openGridFromOverflow;
+        const prevBtn = overflowEl.querySelector('#cfFilmPrev');
+        if (prevBtn) prevBtn.onclick = () => {
+          if (C.filmPage > 0) { C.filmPage -= 1; patchStageAndGrid(); syncMediaElements(); }
+        };
+        const nextBtn = overflowEl.querySelector('#cfFilmNext');
+        if (nextBtn) nextBtn.onclick = () => {
+          if (C.filmPage < totalFilmPages - 1) { C.filmPage += 1; patchStageAndGrid(); syncMediaElements(); }
+        };
+      } else {
+        overflowEl.hidden = true;
+        overflowEl.innerHTML = '';
+      }
+    }
 
     // Zoom-индикатор слайдов на телефоне: Слайд 0 (Экран / Докладчик) + Слайды 1..N (Сетка 2×2)
     const pager = document.getElementById('cfPager');
@@ -4933,6 +5440,16 @@
               </div>
             ` : ''}
 
+            ${host && r.allowRecording !== false ? `
+              <div class="cf-set-sec">
+                <div class="cf-set-h">${t('Запись конференции')}</div>
+                <label class="lbl" for="cfPrefRecQ">${t('Качество записи')}</label>
+                <select class="inp" id="cfPrefRecQ">
+                  ${Object.entries(REC_QUALITY_PRESETS).map(([k, v]) => `<option value="${k}" ${(pr.recQuality || 'standard') === k ? 'selected' : ''}>${esc(t(v.label))}</option>`).join('')}
+                </select>
+              </div>
+            ` : ''}
+
             <div class="cf-shortcuts">
               <div class="cf-sc-h">${t('Быстрые клавиши')}</div>
               <div><kbd>M</kbd><span>${t('Включить / выключить микрофон')}</span></div>
@@ -4947,6 +5464,11 @@
       if (scrQ) scrQ.onchange = () => {
         updatePref({ screenQuality: scrQ.value }, { reapplyMedia: true });
         toast(t('Качество демонстрации обновлено'));
+      };
+      const recQ = hostEl.querySelector('#cfPrefRecQ');
+      if (recQ) recQ.onchange = () => {
+        updatePref({ recQuality: recQ.value });
+        toast(t('Качество записи обновлено (применится к следующей записи)'));
       };
       const reMic = async () => {
         if (C.micOn) { await acquireMic(C.selectedMicId); syncAllPeerTracks(); }
@@ -4971,13 +5493,15 @@
     if (closeBtn) closeBtn.onclick = () => { C.drawer = ''; patchHeaderAndDock(); patchDrawer(); };
   }
 
-  // Показываем <video> поверх аватара ТОЛЬКО когда реально пришли декодированные кадры (убирает чёрные прямоугольники!)
+  // Показываем <video> поверх аватара ТОЛЬКО когда реально пришли декодированные кадры (убирает чёрные прямоугольники!).
+  // Когда кадры уже декодированы (videoWidth > 0, readyState >= 2), кратковременный flicker tr.muted в Chromium не прячет живую камеру под аватар.
   function isVideoReady(vid, tr) {
-    if (!vid || !tr || tr.readyState !== 'live' || tr.muted) return false;
+    if (!vid || !tr || tr.readyState !== 'live') return false;
     if (typeof vid.videoWidth === 'number' && typeof vid.readyState === 'number') {
-      return vid.videoWidth > 0 && vid.readyState >= 2;
+      if (vid.videoWidth > 0 && vid.readyState >= 2) return true;
+      return false;
     }
-    return true;
+    return !tr.muted;
   }
 
   function syncVideoReadyUI(vid) {
@@ -5010,8 +5534,22 @@
     if (vid._kuReadyBound) return;
     vid._kuReadyBound = true;
     if (typeof vid.addEventListener !== 'function') return;
-    for (const ev of ['loadeddata', 'playing', 'canplay', 'resize', 'emptied', 'ended']) {
+    for (const ev of ['loadedmetadata', 'loadeddata', 'playing', 'canplay', 'canplaythrough', 'resize', 'emptied', 'ended']) {
       vid.addEventListener(ev, () => syncVideoReadyUI(vid));
+    }
+  }
+
+  function watchFirstVideoFrame(vid) {
+    if (!vid || typeof vid.requestVideoFrameCallback !== 'function') return;
+    if (vid._kuFrameWatch) return;
+    vid._kuFrameWatch = true;
+    try {
+      vid.requestVideoFrameCallback(() => {
+        vid._kuFrameWatch = false;
+        syncVideoReadyUI(vid);
+      });
+    } catch {
+      vid._kuFrameWatch = false;
     }
   }
 
@@ -5038,13 +5576,49 @@
         const changed = stageVid.srcObject !== stream;
         if (changed) stageVid.srcObject = stream;
         stageVid.hidden = false;
-        if ((changed || stageVid.paused) && typeof stageVid.play === 'function') stageVid.play().catch(() => {});
+        if ((changed || stageVid.paused) && typeof stageVid.play === 'function') {
+          stageVid.play().then(() => syncVideoReadyUI(stageVid)).catch(() => {});
+        }
         syncVideoReadyUI(stageVid);
+        if (!isVideoReady(stageVid, tr)) watchFirstVideoFrame(stageVid);
       } else {
         if (stageVid.srcObject) stageVid.srcObject = null;
         stageVid.hidden = true;
         if (stageVid.classList) stageVid.classList.remove('is-ready');
         if (stagePh) stagePh.hidden = false;
+      }
+    }
+
+    // 1b. Плитка демонстрации экрана в режиме сетки (равная по размеру вебкам, как в Zoom / Discord)
+    const sharer = people.find(p => p.screenOn) || null;
+    if (sharer) {
+      const scrTile = document.querySelector(`[data-cf-tile="${CSS.escape('screen:' + sharer.userId)}"]`);
+      const scrVid = scrTile && scrTile.querySelector(`video[data-cf-scr-vid="${CSS.escape(sharer.userId)}"]`);
+      if (scrVid) {
+        bindVideoReadyEvents(scrVid, scrTile);
+        scrVid.muted = true;
+        const scrStream = sharer.userId === myId ? C.screenStream : C.remoteScreen.get(sharer.userId);
+        const tr = !scrTile.hidden && scrStream ? liveTrack(scrStream, 'video') : null;
+        if (tr) {
+          const changed = scrVid.srcObject !== scrStream;
+          if (changed) scrVid.srcObject = scrStream;
+          scrVid.hidden = false;
+          if ((changed || scrVid.paused) && typeof scrVid.play === 'function') {
+            scrVid.play().then(() => syncVideoReadyUI(scrVid)).catch(() => {});
+          }
+          syncVideoReadyUI(scrVid);
+          if (!isVideoReady(scrVid, tr)) watchFirstVideoFrame(scrVid);
+        } else {
+          if (scrVid.srcObject) {
+            try { if (typeof scrVid.pause === 'function') scrVid.pause(); } catch {}
+            scrVid.srcObject = null;
+          }
+          scrVid.hidden = true;
+          if (scrVid.classList) scrVid.classList.remove('is-ready');
+          scrTile.classList.remove('has-vid');
+          const ava = scrTile.querySelector('.cf-tile-ava');
+          if (ava) ava.hidden = false;
+        }
       }
     }
 
@@ -5058,15 +5632,18 @@
         bindVideoReadyEvents(vid, tile);
         vid.muted = true;
         const stream = isMe ? C.camStream : C.remoteCam.get(p.userId);
-        // Не декодируем и не рендерим скрытые плитки на других страницах мобильной сетки
+        // Не декодируем и не рендерим скрытые плитки (за пределами 3 боковых или других страниц мобильной сетки)
         const tileVisible = !tile.hidden;
         const tr = tileVisible && p.camOn && stream ? liveTrack(stream, 'video') : null;
         if (tr) {
           const changed = vid.srcObject !== stream;
           if (changed) vid.srcObject = stream;
           vid.hidden = false;
-          if ((changed || vid.paused) && typeof vid.play === 'function') vid.play().catch(() => {});
+          if ((changed || vid.paused) && typeof vid.play === 'function') {
+            vid.play().then(() => syncVideoReadyUI(vid)).catch(() => {});
+          }
           syncVideoReadyUI(vid);
+          if (!isVideoReady(vid, tr)) watchFirstVideoFrame(vid);
         } else {
           if (vid.srcObject) {
             try { if (typeof vid.pause === 'function') vid.pause(); } catch {}

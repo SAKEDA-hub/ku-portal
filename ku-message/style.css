@@ -600,6 +600,10 @@ textarea.inp { resize: vertical; line-height: 1.5; }
 .cf-check { display: flex; align-items: flex-start; gap: 10px; padding: 10px 12px; border-radius: 12px; border: 1px solid var(--line); background: var(--panel); cursor: pointer; margin: 10px 0; }
 .cf-check[hidden] { display: none; }
 .cf-check-sub { margin: -4px 0 10px 18px; background: var(--hover); border-style: dashed; }
+.cf-rec-q-row { margin: -2px 0 10px 18px; display: flex; flex-direction: column; gap: 4px; }
+.cf-rec-q-row[hidden] { display: none; }
+.cf-rec-q-row .lbl { margin: 0; font-size: 12px; color: var(--muted); }
+.cf-rec-q-row .inp.sm { padding: 7px 10px; font-size: 12.5px; }
 .cf-check input { width: 18px; height: 18px; margin-top: 2px; accent-color: var(--accent); flex-shrink: 0; }
 .cf-check b { display: block; font-size: 13.5px; }
 .cf-check small { display: block; font-size: 12px; color: var(--muted); margin-top: 2px; }
@@ -663,8 +667,6 @@ textarea.inp { resize: vertical; line-height: 1.5; }
 .cf-set-ctl { width: 210px; flex-shrink: 0; }
 
 .cf-room.cf-expanded, .cf-room:fullscreen { position: fixed; inset: 0; z-index: 80; width: 100vw; height: 100dvh; max-width: none; max-height: none; border-radius: 0; }
-.cf-room.cf-expanded .cf-grid.n1 { max-width: 960px; }
-.cf-room.cf-expanded .cf-grid.n2, .cf-room.cf-expanded .cf-grid.n4 { max-width: 1440px; }
 
 /* Модальное подтверждение поверх эфира (работает даже в Fullscreen) */
 .cf-confirm-ov { position: absolute; inset: 0; z-index: 50; background: rgba(12, 16, 23, .55); backdrop-filter: blur(5px); display: flex; align-items: center; justify-content: center; padding: 16px; animation: fade .15s; }
@@ -711,9 +713,9 @@ textarea.inp { resize: vertical; line-height: 1.5; }
 .cf-workspace { flex: 1; min-height: 0; display: flex; overflow: hidden; position: relative; }
 .cf-stage-area { container-type: inline-size; container-name: cfstage; position: relative; flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; padding: 12px; gap: 10px; overflow: hidden; background: var(--cf-canvas); }
 .cf-stage-body { flex: 1 1 0%; min-width: 0; min-height: 0; display: flex; flex-direction: column; gap: 10px; overflow: hidden; }
-/* Zoom Side-by-Side разделение экрана: демонстрация слева, камеры справа + перетаскиваемый разделитель */
+/* Zoom / Discord Side-by-Side разделение экрана: демонстрация/докладчик слева, ровно до 3 полноценных 16:9 камер справа + разделитель */
 .cf-stage-body.with-stage { flex-direction: row; align-items: stretch; gap: 0; }
-.cf-stage-body.with-stage .cf-stage { flex: 0 0 var(--cf-split-h, 72%); min-width: 240px; }
+.cf-stage-body.with-stage .cf-stage { flex: 0 0 var(--cf-split-h, clamp(60%, calc(100% - 320px), 72%)); min-width: 260px; }
 .cf-stage { position: relative; flex: 1 1 0%; min-width: 0; min-height: 0; background: #0b0e14; border-radius: 14px; overflow: hidden; border: 1.5px solid var(--line); box-shadow: var(--shadow); display: flex; align-items: center; justify-content: center; contain: layout style paint; transition: border-color .2s, box-shadow .2s; }
 .cf-stage.is-speaking { border-color: var(--ok); box-shadow: 0 0 0 2px color-mix(in srgb, var(--ok) 28%, transparent); }
 .cf-stage.is-zoomed { cursor: grab; touch-action: none; }
@@ -727,7 +729,9 @@ textarea.inp { resize: vertical; line-height: 1.5; }
 .cf-sb-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cf-speak-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: #34d399; flex-shrink: 0; box-shadow: 0 0 0 3px rgba(52, 211, 153, .28); animation: cfPulse 1.3s infinite; }
 .cf-stage-acts { pointer-events: auto; display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
-.cf-stage-chip { display: inline-flex; align-items: center; gap: 6px; height: 34px; padding: 0 12px; border-radius: 999px; border: 1px solid rgba(255, 255, 255, .22); background: var(--accent); color: var(--accent-ink); font-size: 12px; font-weight: 700; cursor: pointer; white-space: nowrap; transition: opacity .15s, transform .1s; }
+.cf-stage-chip { display: inline-flex; align-items: center; gap: 6px; height: 34px; padding: 0 12px; border-radius: 999px; border: 1px solid rgba(255, 255, 255, .22); background: var(--accent); color: var(--accent-ink); font-size: 12px; font-weight: 700; cursor: pointer; white-space: nowrap; transition: opacity .15s, background .15s, transform .1s; }
+.cf-stage-chip.cf-stage-grid-btn { background: rgba(13, 16, 22, .84); color: #f8fafc; border-color: rgba(255, 255, 255, .22); }
+.cf-stage-chip.cf-stage-grid-btn:hover { background: rgba(255, 255, 255, .18); opacity: 1; }
 .cf-stage-chip:hover { opacity: .92; }
 .cf-stage-chip:active { transform: scale(.96); }
 .cf-stage-chip[hidden] { display: none; }
@@ -771,9 +775,9 @@ textarea.inp { resize: vertical; line-height: 1.5; }
 }
 .cf-splitter:hover i, .cf-splitter.drag i { background: var(--accent); transform: scaleX(1.3); }
 
-/* Обёртка сетки (container-type: size гарантирует точный расчёт под ширину И высоту ноутбука без наложений) */
+/* Обёртка сетки (container-type: size гарантирует точный расчёт под ширину И высоту окна без наложений и сужений) */
 .cf-grid-wrap { container-type: size; container-name: cfgrid; flex: 1 1 0%; min-width: 0; min-height: 0; display: flex; flex-direction: column; gap: 8px; overflow: hidden; }
-.cf-grid-wrap.filmstrip-wrap { flex: 1 1 0%; min-width: 210px; }
+.cf-grid-wrap.filmstrip-wrap { flex: 1 1 0%; min-width: 248px; }
 .cf-pager {
   flex-shrink: 0; display: flex; align-items: center; justify-content: center; gap: 10px; padding: 2px 0;
 }
@@ -794,7 +798,8 @@ textarea.inp { resize: vertical; line-height: 1.5; }
 .cf-pg-lbl { font-size: 11.5px; font-weight: 600; color: var(--muted); white-space: nowrap; }
 @keyframes cfHandPulse { 0%, 100% { box-shadow: 0 0 0 0 rgba(245, 158, 11, .35); } 50% { box-shadow: 0 0 0 5px rgba(245, 158, 11, 0); } }
 
-/* Сетка участников и боковая плёнка (filmstrip): точный адаптив под высоту и ширину ноутбука — плитки НИКОГДА не накладываются! */
+/* Полноценная широкоформатная сетка 16:9 (Zoom / Discord стиль):
+   камеры и демонстрация в сетке занимают максимум полезной площади без сужения и без наложений */
 .cf-grid {
   flex: 1 1 0%;
   min-width: 0;
@@ -802,8 +807,8 @@ textarea.inp { resize: vertical; line-height: 1.5; }
   width: 100%;
   height: 100%;
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(min(100%, 240px), 1fr));
-  grid-auto-rows: 176px;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 280px), 1fr));
+  grid-auto-rows: minmax(168px, auto);
   gap: 10px;
   align-content: start;
   justify-content: center;
@@ -816,87 +821,223 @@ textarea.inp { resize: vertical; line-height: 1.5; }
   height: 100%;
   min-width: 0;
   min-height: 0;
-  aspect-ratio: auto;
+  aspect-ratio: 16 / 9;
 }
 .cf-grid.n1 {
   overflow: hidden;
   align-content: center;
-  grid-template-columns: min(calc(100cqw - 12px), calc((100cqh - 12px) * 1.6), 920px);
-  grid-template-rows: min(calc(100cqh - 12px), calc((100cqw - 12px) / 1.6), 575px);
+  grid-template-columns: min(calc(100cqw - 8px), calc((100cqh - 8px) * 16 / 9));
+  grid-template-rows: min(calc(100cqh - 8px), calc((100cqw - 8px) * 9 / 16));
 }
 .cf-grid.n2 {
   overflow: hidden;
   align-content: center;
-  grid-template-columns: repeat(2, min(calc((100cqw - 22px) / 2), calc((100cqh - 12px) * 1.55), 580px));
-  grid-template-rows: min(calc(100cqh - 12px), calc((100cqw - 22px) / 2 / 1.55), 375px);
+  grid-template-columns: repeat(2, min(calc((100cqw - 18px) / 2), calc((100cqh - 8px) * 16 / 9)));
+  grid-template-rows: min(calc(100cqh - 8px), calc((100cqw - 18px) / 2 * 9 / 16));
 }
 .cf-grid.n3, .cf-grid.n4 {
   overflow: hidden;
   align-content: center;
-  grid-template-columns: repeat(2, min(calc((100cqw - 22px) / 2), calc((100cqh - 22px) / 2 * 1.55), 560px));
-  grid-template-rows: repeat(2, min(calc((100cqh - 22px) / 2), calc((100cqw - 22px) / 2 / 1.55), 360px));
+  grid-template-columns: repeat(2, min(calc((100cqw - 18px) / 2), calc((100cqh - 18px) / 2 * 16 / 9)));
+  grid-template-rows: repeat(2, min(calc((100cqh - 18px) / 2), calc((100cqw - 18px) / 2 * 9 / 16)));
 }
 .cf-grid.n3 .cf-tile-span-last {
   grid-column: 1 / -1;
-  width: min(calc((100cqw - 22px) / 2), calc((100cqh - 22px) / 2 * 1.55), 560px);
+  width: min(calc((100cqw - 18px) / 2), calc((100cqh - 18px) / 2 * 16 / 9));
   justify-self: center;
 }
-.cf-grid.n6 {
-  overflow: hidden;
+/* 5–6 плиток (например, 4 участника + 1 демонстрация экрана в сетке): 3 сверху + 2/3 по центру, все строго одного размера 16:9 */
+.cf-grid.n5, .cf-grid.n6 {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
   align-content: center;
-  grid-template-columns: repeat(3, min(calc((100cqw - 32px) / 3), calc((100cqh - 22px) / 2 * 1.55), 440px));
-  grid-template-rows: repeat(2, min(calc((100cqh - 22px) / 2), calc((100cqw - 32px) / 3 / 1.55), 284px));
+  overflow: hidden;
+  gap: 10px;
+  --cf-tw: min(calc((100cqw - 28px) / 3), calc((100cqh - 18px) / 2 * 16 / 9));
+  --cf-th: min(calc((100cqh - 18px) / 2), calc((100cqw - 28px) / 3 * 9 / 16));
+}
+.cf-grid.n5 .cf-tile, .cf-grid.n6 .cf-tile {
+  flex: 0 0 var(--cf-tw);
+  width: var(--cf-tw);
+  height: var(--cf-th);
+  aspect-ratio: auto;
 }
 .cf-grid.n9 {
-  overflow: hidden;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
   align-content: center;
+  overflow: hidden;
   gap: 8px;
-  grid-template-columns: repeat(3, min(calc((100cqw - 28px) / 3), calc((100cqh - 28px) / 3 * 1.55), 420px));
-  grid-template-rows: repeat(3, min(calc((100cqh - 28px) / 3), calc((100cqw - 28px) / 3 / 1.55), 270px));
+  --cf-tw: min(calc((100cqw - 24px) / 3), calc((100cqh - 24px) / 3 * 16 / 9));
+  --cf-th: min(calc((100cqh - 24px) / 3), calc((100cqw - 24px) / 3 * 9 / 16));
 }
-/* Если на ноутбуке открыли шторку чата/участников и ширина сетки сузилась — аккуратно перестраиваем колонки */
-@container cfgrid (max-width: 620px) {
-  .cf-grid.n6 {
-    grid-template-columns: repeat(2, min(calc((100cqw - 22px) / 2), calc((100cqh - 32px) / 3 * 1.55), 340px));
-    grid-template-rows: repeat(3, min(calc((100cqh - 32px) / 3), calc((100cqw - 22px) / 2 / 1.55), 220px));
+.cf-grid.n9 .cf-tile {
+  flex: 0 0 var(--cf-tw);
+  width: var(--cf-tw);
+  height: var(--cf-th);
+  aspect-ratio: auto;
+}
+/* Если открыли шторку чата/участников и ширина сетки сузилась — переходим на 2 колонки 16:9, чтобы плитки оставались крупными */
+@container cfgrid (max-width: 680px) {
+  .cf-grid.n5, .cf-grid.n6 {
+    --cf-tw: min(calc((100cqw - 18px) / 2), calc((100cqh - 28px) / 3 * 16 / 9));
+    --cf-th: min(calc((100cqh - 28px) / 3), calc((100cqw - 18px) / 2 * 9 / 16));
   }
   .cf-grid.n9 {
+    display: grid;
     overflow-y: auto;
     align-content: start;
     grid-template-columns: repeat(2, minmax(0, 1fr));
     grid-template-rows: none;
-    grid-auto-rows: 150px;
+    grid-auto-rows: auto;
   }
+  .cf-grid.n9 .cf-tile { width: 100%; height: auto; aspect-ratio: 16 / 9; }
 }
 @container cfgrid (max-width: 460px) {
   .cf-grid.n2 {
-    grid-template-columns: min(calc(100cqw - 12px), calc((100cqh - 22px) / 2 * 1.55));
-    grid-template-rows: repeat(2, min(calc((100cqh - 22px) / 2), calc((100cqw - 12px) / 1.55)));
+    grid-template-columns: min(calc(100cqw - 10px), calc((100cqh - 18px) / 2 * 16 / 9));
+    grid-template-rows: repeat(2, min(calc((100cqh - 18px) / 2), calc((100cqw - 10px) * 9 / 16)));
   }
 }
-/* Боковая лента камер рядом с демонстрацией экрана / докладчиком: чёткий вертикальный стек с фиксированной высотой карточек без перекрытий */
+
+/* Боковая колонка справа от демонстрации / докладчика: ровно до 3 полноценных широкоформатных 16:9 камер без сужения */
 .cf-grid.filmstrip {
+  container-type: size;
+  container-name: cffilm;
   display: flex;
   flex-direction: column;
   flex-wrap: nowrap;
-  align-items: stretch;
-  justify-content: flex-start;
+  align-items: center;
+  justify-content: center;
   width: 100%;
   height: 100%;
   max-height: 100%;
   gap: 10px;
-  overflow-y: auto;
-  overflow-x: hidden;
-  padding: 2px 4px 2px 2px;
+  overflow: hidden;
+  padding: 2px;
 }
 .cf-grid.filmstrip .cf-tile {
   flex: 0 0 auto;
-  width: 100%;
-  height: clamp(128px, 24cqh, 196px);
-  min-height: 122px;
+  width: min(calc(100cqw - 4px), calc((100cqh - 24px) / 3 * 16 / 9));
+  height: min(calc((100cqh - 24px) / 3), calc((100cqw - 4px) * 9 / 16));
+  min-height: 0;
   aspect-ratio: auto;
 }
+.cf-grid.filmstrip.fs-2 .cf-tile {
+  width: min(calc(100cqw - 4px), calc((100cqh - 14px) / 2 * 16 / 9));
+  height: min(calc((100cqh - 14px) / 2), calc((100cqw - 4px) * 9 / 16));
+}
+.cf-grid.filmstrip.fs-1 .cf-tile,
+.cf-grid.filmstrip.filmstrip-single .cf-tile {
+  width: min(calc(100cqw - 4px), calc((100cqh - 4px) * 16 / 9));
+  height: min(calc(100cqh - 4px), calc((100cqw - 4px) * 9 / 16));
+}
 .cf-grid.filmstrip.filmstrip-single { justify-content: center; }
+
+/* Аккуратная нижняя плашка скрытых участников под 3 камерами (+N ещё, перелистывание и открытие в сетке) */
+.cf-film-overflow {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: 12px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow);
+  min-width: 0;
+}
+.cf-film-overflow[hidden] { display: none; }
+.cf-fo-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1;
+  padding: 2px 4px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text);
+  cursor: pointer;
+  text-align: left;
+  transition: background .14s;
+}
+.cf-fo-main:hover { background: var(--hover); }
+.cf-fo-avas { display: inline-flex; align-items: center; flex-shrink: 0; }
+.cf-fo-avas .ava.xs {
+  width: 24px;
+  height: 24px;
+  font-size: 9.5px;
+  font-weight: 700;
+  border: 2px solid var(--panel);
+  margin-left: -7px;
+}
+.cf-fo-avas .ava.xs:first-child { margin-left: 0; }
+.cf-fo-txt {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--text);
+}
+.cf-fo-ctrls { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; }
+.cf-fo-nav {
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--hover);
+  color: var(--text);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background .14s;
+}
+.cf-fo-nav:hover:not(:disabled) { background: var(--line); }
+.cf-fo-nav:disabled { opacity: .35; cursor: default; }
+.cf-fo-nav svg { width: 13px; height: 13px; }
+.cf-fo-pg {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  padding: 0 2px;
+}
+.cf-fo-grid-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 11.5px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background .14s, color .14s;
+}
+.cf-fo-grid-btn:hover { background: var(--accent); color: var(--accent-ink); }
+.cf-fo-grid-btn svg { width: 13px; height: 13px; }
+
+/* Плитка демонстрации экрана в режиме сетки (равного размера с вебками, как в Zoom и Discord) */
+.cf-tile.cf-tile-screen {
+  background: #0b0e14;
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--line));
+}
+.cf-tile.cf-tile-screen .cf-tile-scr-vid { object-fit: contain; background: #0b0e14; }
+.cf-tile.cf-tile-screen .cf-scr-pill { padding: 2px 7px; font-size: 10px; opacity: .9; }
+.cf-tile.cf-tile-screen .cf-tile-ava { gap: 8px; color: #eef2f7; }
+.cf-tile.cf-tile-screen .cf-tile-ava .ava.xl svg { width: 26px; height: 26px; }
+.cf-scr-wait { font-size: 11.5px; color: rgba(238, 242, 247, .75); }
 
 .cf-tile { position: relative; min-width: 0; min-height: 0; width: 100%; height: 100%; background: var(--cf-tile-surface); border: 1.5px solid var(--line); border-radius: 14px; overflow: hidden; display: grid; place-items: center; box-shadow: var(--shadow); transition: border-color .2s, box-shadow .2s, transform .12s; contain: layout style paint; }
 .cf-tile.can-focus { cursor: pointer; }
@@ -1113,25 +1254,29 @@ textarea.inp { resize: vertical; line-height: 1.5; }
 /* Контейнерный адаптив сцены: на узкой панели — разделение по вертикали (сверху экран/докладчик, снизу лента камер) */
 @container cfstage (max-width: 780px) {
   .cf-stage-body.with-stage { flex-direction: column; }
-  .cf-stage-body.with-stage .cf-stage { flex: 0 0 var(--cf-split-v, 68%); min-width: 0; min-height: 170px; }
-  .cf-splitter { flex: 0 0 20px; cursor: row-resize; }
+  .cf-stage-body.with-stage .cf-stage { flex: 0 0 var(--cf-split-v, 66%); min-width: 0; min-height: 170px; }
+  .cf-splitter { flex: 0 0 18px; cursor: row-resize; }
   .cf-splitter i { width: 48px; height: 5px; }
   .cf-splitter:hover i, .cf-splitter.drag i { transform: scaleY(1.3); }
-  .cf-grid-wrap.filmstrip-wrap { flex: 1 1 0%; min-width: 0; min-height: 102px; }
+  .cf-grid-wrap.filmstrip-wrap { flex: 1 1 0%; min-width: 0; min-height: 112px; gap: 6px; }
   .cf-grid.filmstrip {
-    display: flex; flex-direction: row; flex-wrap: nowrap;
+    flex-direction: row; flex-wrap: nowrap;
+    justify-content: center; align-items: center;
     width: 100%; height: 100%; max-height: none;
-    overflow-x: auto; overflow-y: hidden; scroll-snap-type: x mandatory;
-    gap: 8px; padding: 2px 0; scrollbar-width: none;
+    overflow: hidden; gap: 8px; padding: 2px;
   }
-  .cf-grid.filmstrip::-webkit-scrollbar { display: none; }
   .cf-grid.filmstrip .cf-tile {
-    flex: 0 0 clamp(150px, 34%, 240px); width: clamp(150px, 34%, 240px); height: 100%; aspect-ratio: auto;
-    min-height: 94px; scroll-snap-align: start;
+    width: min(calc((100cqw - 20px) / 3), calc((100cqh - 4px) * 16 / 9));
+    height: min(calc(100cqh - 4px), calc((100cqw - 20px) / 3 * 9 / 16));
   }
-  .cf-grid.filmstrip.filmstrip-single { justify-content: center; }
+  .cf-grid.filmstrip.fs-2 .cf-tile {
+    width: min(calc((100cqw - 12px) / 2), calc((100cqh - 4px) * 16 / 9));
+    height: min(calc(100cqh - 4px), calc((100cqw - 12px) / 2 * 9 / 16));
+  }
+  .cf-grid.filmstrip.fs-1 .cf-tile,
   .cf-grid.filmstrip.filmstrip-single .cf-tile {
-    flex: 0 0 min(220px, 60%); width: min(220px, 60%);
+    width: min(calc(100cqw - 4px), calc((100cqh - 4px) * 16 / 9));
+    height: min(calc(100cqh - 4px), calc((100cqw - 4px) * 9 / 16));
   }
 }
 
@@ -1256,24 +1401,28 @@ textarea.inp { resize: vertical; line-height: 1.5; }
   .cf-lobby-card { grid-template-columns: 1fr; max-width: 520px; padding: 14px; gap: 14px; }
   .cf-pre-preview { aspect-ratio: 16 / 10; min-height: 220px; }
   .cf-stage-body.with-stage { flex-direction: column; }
-  .cf-stage-body.with-stage .cf-stage { flex: 0 0 var(--cf-split-v, 68%); min-width: 0; min-height: 170px; }
-  .cf-splitter { flex: 0 0 20px; cursor: row-resize; }
+  .cf-stage-body.with-stage .cf-stage { flex: 0 0 var(--cf-split-v, 66%); min-width: 0; min-height: 170px; }
+  .cf-splitter { flex: 0 0 18px; cursor: row-resize; }
   .cf-splitter i { width: 48px; height: 5px; }
-  .cf-grid-wrap.filmstrip-wrap { flex: 1 1 0%; min-width: 0; min-height: 102px; }
+  .cf-grid-wrap.filmstrip-wrap { flex: 1 1 0%; min-width: 0; min-height: 112px; gap: 6px; }
   .cf-grid.filmstrip {
-    display: flex; flex-direction: row; flex-wrap: nowrap;
+    flex-direction: row; flex-wrap: nowrap;
+    justify-content: center; align-items: center;
     width: 100%; height: 100%; max-height: none;
-    overflow-x: auto; overflow-y: hidden; scroll-snap-type: x mandatory;
-    gap: 8px; padding: 2px 0; scrollbar-width: none;
+    overflow: hidden; gap: 8px; padding: 2px;
   }
-  .cf-grid.filmstrip::-webkit-scrollbar { display: none; }
   .cf-grid.filmstrip .cf-tile {
-    flex: 0 0 clamp(150px, 34%, 240px); width: clamp(150px, 34%, 240px); height: 100%; aspect-ratio: auto;
-    min-height: 94px; scroll-snap-align: start;
+    width: min(calc((100cqw - 20px) / 3), calc((100cqh - 4px) * 16 / 9));
+    height: min(calc(100cqh - 4px), calc((100cqw - 20px) / 3 * 9 / 16));
   }
-  .cf-grid.filmstrip.filmstrip-single { justify-content: center; }
+  .cf-grid.filmstrip.fs-2 .cf-tile {
+    width: min(calc((100cqw - 12px) / 2), calc((100cqh - 4px) * 16 / 9));
+    height: min(calc(100cqh - 4px), calc((100cqw - 12px) / 2 * 9 / 16));
+  }
+  .cf-grid.filmstrip.fs-1 .cf-tile,
   .cf-grid.filmstrip.filmstrip-single .cf-tile {
-    flex: 0 0 min(220px, 60%); width: min(220px, 60%);
+    width: min(calc(100cqw - 4px), calc((100cqh - 4px) * 16 / 9));
+    height: min(calc(100cqh - 4px), calc((100cqw - 4px) * 9 / 16));
   }
   /* Правая шторка на узком экране — аккуратная панель поверх, видео не сплющивается! */
   .cf-drawer-host { position: absolute; top: 0; right: 0; bottom: 0; z-index: 32; width: 0; max-width: 100%; }
@@ -1330,11 +1479,12 @@ textarea.inp { resize: vertical; line-height: 1.5; }
     aspect-ratio: auto;
     border-radius: 14px;
   }
-  .cf-grid.n1 { grid-template-columns: 1fr; grid-template-rows: 1fr; max-width: none; }
-  .cf-grid.n2 { grid-template-columns: 1fr; grid-template-rows: repeat(2, minmax(0, 1fr)); max-width: none; }
-  .cf-grid.n3 { grid-template-columns: repeat(2, minmax(0, 1fr)); grid-template-rows: repeat(2, minmax(0, 1fr)); max-width: none; }
+  .cf-grid.n1 { display: grid; grid-template-columns: 1fr; grid-template-rows: 1fr; max-width: none; }
+  .cf-grid.n2 { display: grid; grid-template-columns: 1fr; grid-template-rows: repeat(2, minmax(0, 1fr)); max-width: none; }
+  .cf-grid.n3 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); grid-template-rows: repeat(2, minmax(0, 1fr)); max-width: none; }
   .cf-grid.n3 .cf-tile-span-last { grid-column: 1 / -1; width: 62%; justify-self: center; }
-  .cf-grid.n4, .cf-grid.n6, .cf-grid.n9 { grid-template-columns: repeat(2, minmax(0, 1fr)); grid-template-rows: repeat(2, minmax(0, 1fr)); max-width: none; }
+  .cf-grid.n4, .cf-grid.n5, .cf-grid.n6, .cf-grid.n9 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); grid-template-rows: repeat(2, minmax(0, 1fr)); max-width: none; }
+  .cf-grid.n5 .cf-tile, .cf-grid.n6 .cf-tile, .cf-grid.n9 .cf-tile { flex: none; width: 100%; height: 100%; }
 
   /* Исключаем наложение аватара, верхней кнопки и нижней плашки имени внутри плиток */
   .cf-tile-ava { padding: 10px 8px 34px; }
@@ -1501,10 +1651,21 @@ textarea.inp { resize: vertical; line-height: 1.5; }
   .cf-stage-body.with-stage .cf-stage { flex: 0 0 var(--cf-split-h, 66%); min-height: 120px; }
   .cf-splitter { flex: 0 0 16px; cursor: col-resize; }
   .cf-splitter i { width: 4px; height: 36px; }
-  .cf-grid-wrap.filmstrip-wrap { min-width: 150px; min-height: 0; }
-  .cf-grid.filmstrip { display: grid; grid-template-columns: 1fr; overflow-y: auto; overflow-x: hidden; height: 100%; }
-  .cf-grid.filmstrip .cf-tile { width: 100%; flex: none; height: auto; aspect-ratio: 16 / 10; min-height: 82px; }
-  .cf-grid.filmstrip.filmstrip-single .cf-tile { width: 100%; flex: none; }
+  .cf-grid-wrap.filmstrip-wrap { min-width: 180px; min-height: 0; }
+  .cf-grid.filmstrip { flex-direction: column; overflow: hidden; height: 100%; }
+  .cf-grid.filmstrip .cf-tile {
+    width: min(calc(100cqw - 4px), calc((100cqh - 20px) / 3 * 16 / 9));
+    height: min(calc((100cqh - 20px) / 3), calc((100cqw - 4px) * 9 / 16));
+  }
+  .cf-grid.filmstrip.fs-2 .cf-tile {
+    width: min(calc(100cqw - 4px), calc((100cqh - 12px) / 2 * 16 / 9));
+    height: min(calc((100cqh - 12px) / 2), calc((100cqw - 4px) * 9 / 16));
+  }
+  .cf-grid.filmstrip.fs-1 .cf-tile,
+  .cf-grid.filmstrip.filmstrip-single .cf-tile {
+    width: min(calc(100cqw - 4px), calc((100cqh - 4px) * 16 / 9));
+    height: min(calc(100cqh - 4px), calc((100cqw - 4px) * 9 / 16));
+  }
   .cf-grid.n2 { grid-template-columns: repeat(2, minmax(0, 1fr)); grid-template-rows: 1fr; }
 }
 
