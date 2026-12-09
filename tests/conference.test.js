@@ -1022,19 +1022,20 @@ test('Zoom-style raise-hand queue, lower_all_hands moderation, low-latency WebRT
     window.__cfZoom.patchActiveRoom();
   `, sandbox);
 
-  // Проверяем Zoom-баннер поднятой руки: первым в очереди должен быть std_1 (handRaisedAt: 100)
-  const handBanner = elements.get('cfHandBanner');
-  assert.equal(handBanner.hidden, false);
-  assert.match(handBanner.innerHTML, /#1 Первый Студент \(ИСУ-26-1\)/);
-  assert.match(handBanner.innerHTML, /cfHbFocusBtn/);
-  assert.match(handBanner.innerHTML, /cfHbLowerBtn/);
-  assert.match(handBanner.innerHTML, /cfHbLowerAllBtn/);
+  // Проверяем новую аккуратную систему поднятых рук:
+  // 1) всплывающий верхний баннер #cfHandBanner полностью удалён
+  assert.equal(elements.has('cfHandBanner'), false, 'intrusive top hand banner #cfHandBanner must be removed');
 
-  // Проверяем, что плитки поднятых рук выведены первыми в сетке и имеют класс hand-raised
+  // 2) плитки поднятых рук аккуратно поднимаются в самое начало списка камер в порядке очереди (std_1, затем std_2),
+  //    значок руки стоит в правом верхнем углу (после .grow) и позволяет преподавателю опустить руку
   const grid = elements.get('cfGrid');
   assert.equal(grid.children[0].dataset.cfTile, 'std_1');
   assert.equal(grid.children[0].classList.contains('hand-raised'), true);
   assert.equal(grid.children[1].dataset.cfTile, 'std_2');
+  assert.match(grid.children[0].innerHTML, /<span class="grow"><\/span>\s*<button[^>]*class="cf-hand-pill"/, 'raised hand badge must be in top-right corner of tile');
+  const firstHandPill = grid.children[0].querySelector('.cf-hand-pill');
+  assert.equal(firstHandPill.hidden, false);
+  assert.equal(firstHandPill.classList.contains('can-lower'), true);
 
   // Проверяем плавную низкую задержку приёмника (не 0 мс, чтобы не было рывков и PLI-штормов!)
   sandbox.__rxVid = { receiver: fakeVideoReceiver };
@@ -1624,4 +1625,289 @@ test('teacher gets persistent attendance and analytics report upon ending a conf
   const afterRestart = await app.request('/api/message/conf/report?id=' + encodeURIComponent(confId), { token: teacher.token });
   assert.equal(afterRestart.status, 200, 'conference attendance report must persist across server restart');
   assert.equal(afterRestart.value.report.id, confId);
+});
+
+test('conference prevents black video boxes, rebinds fresh MediaStreams on track swap, switches speaker via P2P DataChannel, and supports Zoom tap-to-enlarge, 2x stage zoom, and mobile slides', async () => {
+  const vm = require('node:vm');
+  const elements = new Map();
+  const makeEl = (tag = 'div', id = '') => {
+    const listeners = new Map();
+    const el = {
+      tagName: String(tag).toUpperCase(),
+      _id: id,
+      get id() { return this._id; },
+      set id(v) { this._id = String(v || ''); if (this._id) elements.set(this._id, el); },
+      _html: '',
+      get innerHTML() { return this._html; },
+      set innerHTML(val) {
+        this._html = String(val || '');
+        for (const m of this._html.matchAll(/\bid="([^"]+)"/g)) {
+          if (!elements.has(m[1])) makeEl(m[1].includes('Video') ? 'video' : 'div', m[1]);
+        }
+      },
+      className: '', textContent: '', value: '', hidden: false, disabled: false,
+      muted: false, autoplay: false, playsInline: false, paused: false, srcObject: null,
+      videoWidth: tag === 'video' ? 0 : undefined,
+      readyState: tag === 'video' ? 0 : undefined,
+      children: [], dataset: {},
+      style: { _vars: {}, setProperty(k, v) { this._vars[k] = v; }, removeProperty(k) { delete this._vars[k]; } },
+      classList: {
+        _set: new Set(),
+        add(...cs) { cs.forEach(c => this._set.add(c)); },
+        remove(...cs) { cs.forEach(c => this._set.delete(c)); },
+        toggle(c, on) { if (on === undefined ? !this._set.has(c) : on) this._set.add(c); else this._set.delete(c); },
+        contains(c) { return this._set.has(c); }
+      },
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 400, height: 300 }),
+      setAttribute() {},
+      remove() {
+        if (this.parentNode) {
+          const i = this.parentNode.children.indexOf(this);
+          if (i >= 0) this.parentNode.children.splice(i, 1);
+          this.parentNode = null;
+        }
+      },
+      focus() {}, play: async () => { el.paused = false; }, pause() { el.paused = true; },
+      appendChild(ch) { if (ch) { this.children.push(ch); ch.parentNode = this; if (ch.id) elements.set(ch.id, ch); } return ch; },
+      insertBefore(ch, ref) {
+        if (!ch) return ch;
+        const cur = this.children.indexOf(ch);
+        if (cur >= 0) this.children.splice(cur, 1);
+        const rIdx = ref ? this.children.indexOf(ref) : -1;
+        if (rIdx >= 0) this.children.splice(rIdx, 0, ch);
+        else this.children.push(ch);
+        return ch;
+      },
+      addEventListener(ev, fn) {
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev).push(fn);
+      },
+      dispatch(ev, payload) {
+        for (const fn of listeners.get(ev) || []) fn(payload || {});
+      },
+      querySelector(sel) {
+        if (sel.startsWith('#')) return elements.get(sel.slice(1)) || null;
+        if (sel.startsWith('[data-cf-tile=')) return this.children.find(c => sel.includes(c.dataset?.cfTile || '__none__')) || null;
+        if (sel.startsWith('video[data-cf-vid=')) return this._vid || (this._vid = makeEl('video'));
+        if (sel === '.cf-tile-vid') return this._vid || (this._vid = makeEl('video'));
+        if (sel === '.cf-tile-ava') return this._ava || (this._ava = makeEl('div'));
+        if (sel === '.cf-pin-btn') return this._pinBtn || (this._pinBtn = makeEl('button'));
+        if (sel === '.cf-hand-pill') return this._handPill || (this._handPill = makeEl('button'));
+        if (sel === '.cf-hand-num') return this._handNum || (this._handNum = makeEl('b'));
+        if (sel === '.cf-mic-ic') return this._micIc || (this._micIc = makeEl('span'));
+        return null;
+      },
+      querySelectorAll(sel) {
+        if (sel === '[data-cf-tile]') return (elements.get('cfGrid')?.children || []).filter(c => c.dataset?.cfTile);
+        return [];
+      }
+    };
+    if (id) elements.set(id, el);
+    return el;
+  };
+
+  class FakeMediaStream {
+    constructor(tracks = []) { this._tracks = [...tracks]; }
+    getTracks() { return [...this._tracks]; }
+    getVideoTracks() { return this._tracks.filter(x => x.kind === 'video'); }
+    getAudioTracks() { return this._tracks.filter(x => x.kind === 'audio'); }
+  }
+
+  let pcRef = null;
+  let replaceTrackCalls = [];
+  let removeTrackCalls = 0;
+  let sentDcMessages = [];
+  class SmartPC {
+    constructor() {
+      this.signalingState = 'stable';
+      this.connectionState = 'connected';
+      this.iceConnectionState = 'connected';
+      this._transceivers = [];
+      pcRef = this;
+    }
+    addTrack(track) {
+      const sender = {
+        track,
+        replaceTrack: async (next) => { sender.track = next; replaceTrackCalls.push(next); },
+        getParameters: () => ({ encodings: [{}] }),
+        setParameters: async () => {}
+      };
+      this._transceivers.push({ mid: String(this._transceivers.length), currentDirection: 'sendrecv', sender, receiver: { track: null } });
+      return sender;
+    }
+    removeTrack() { removeTrackCalls += 1; }
+    getTransceivers() { return this._transceivers; }
+    getReceivers() { return []; }
+    createDataChannel() {
+      return { readyState: 'open', send: (m) => sentDcMessages.push(JSON.parse(m)), close() {} };
+    }
+    async setLocalDescription() { this.localDescription = { type: 'offer', sdp: 'v=0' }; }
+    async addIceCandidate() {}
+    close() { this.signalingState = 'closed'; }
+  }
+
+  const bodyEl = makeEl('body', 'body');
+  makeEl('div', 'main'); makeEl('div', 'app'); makeEl('div', 'list'); makeEl('div', 'km');
+  let lowerCalls = [];
+
+  const sandbox = {
+    console, setTimeout, clearTimeout, setInterval: () => 0, clearInterval: () => {},
+    AbortController, TextDecoder, URL, URLSearchParams,
+    CSS: { escape: (s) => String(s) },
+    MediaStream: FakeMediaStream,
+    RTCPeerConnection: SmartPC,
+    fetch: async (u, opts) => {
+      if (String(u).includes('/message/conf/moderate') && opts && opts.body) {
+        lowerCalls.push(JSON.parse(opts.body));
+      }
+      return { ok: true, json: async () => ({ ok: true }) };
+    },
+    localStorage: { _m: {}, getItem(k) { return this._m[k] || null; }, setItem(k, v) { this._m[k] = String(v); }, removeItem(k) { delete this._m[k]; } },
+    sessionStorage: { _m: {}, getItem(k) { return this._m[k] || null; }, setItem(k, v) { this._m[k] = String(v); } },
+    navigator: { mediaDevices: null },
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    location: { origin: 'http://127.0.0.1:3000', hostname: '127.0.0.1', pathname: '/ku-message/', href: 'http://127.0.0.1:3000/ku-message/', hash: '#/conf/c1' },
+    history: { replaceState() {} },
+    document: {
+      title: '', visibilityState: 'visible', activeElement: null,
+      documentElement: { dataset: {}, lang: 'ru' },
+      body: bodyEl,
+      createElement: (tag) => makeEl(tag),
+      getElementById: (id) => elements.get(id) || null,
+      querySelector: (sel) => {
+        if (sel.startsWith('[data-cf-tile=')) {
+          return (elements.get('cfGrid')?.children || []).find(c => sel.includes(c.dataset?.cfTile || '__none__')) || null;
+        }
+        return null;
+      },
+      querySelectorAll: (sel) => sel === '[data-cf-tile]' ? (elements.get('cfGrid')?.children || []).filter(c => c.dataset?.cfTile) : [],
+      addEventListener() {}, removeEventListener() {}
+    },
+    addEventListener() {}, removeEventListener() {}
+  };
+  sandbox.window = sandbox; sandbox.self = sandbox;
+  vm.createContext(sandbox);
+  const root = path.join(__dirname, '..');
+  for (const rel of ['public/i18n.js', 'ku-message/core.js']) {
+    vm.runInContext(fs.readFileSync(path.join(root, rel), 'utf8'), sandbox, { filename: rel });
+  }
+  const confCode = fs.readFileSync(path.join(root, 'ku-message/conference.js'), 'utf8')
+    .replace('window.KUConf = {', 'window.__cfFix = { C, ensurePeer, syncPeerTracks, routePeerRemoteTracks, mountActiveShell, patchActiveRoom, syncMediaElements, pollActiveSpeakers, toggleStageDoubleZoom, resetStageZoom, stepMobileSlide };\n  window.KUConf = {');
+  vm.runInContext(confCode, sandbox, { filename: 'ku-message/conference.js' });
+
+  vm.runInContext(`
+    M.token = 'tok';
+    M.user = { id: 'u_z_tch', fio: 'Преподаватель', role: 'teacher' };
+    window.__cfFix.C.joined = true;
+    window.__cfFix.C.activeId = 'c1';
+    window.__cfFix.C.viewedId = 'c1';
+    window.__cfFix.C.prefs.viewMode = 'gallery';
+    window.__cfFix.C.camOn = true;
+    window.__cfFix.C.camStream = new MediaStream([{ id: 'my-cam', kind: 'video', readyState: 'live', muted: false }]);
+    window.__cfFix.C.room = {
+      id: 'c1', title: 'Zoom UX Test', subjectTitle: 'Предмет', teacherId: 'u_z_tch',
+      mode: 'video', status: 'live', createdAt: Date.now() - 5000, participantCount: 6,
+      participants: [
+        { userId: 'u_z_tch', fio: 'Преподаватель', role: 'teacher', micOn: true, camOn: true, screenOn: false, handRaised: false, joinedAt: 1 },
+        { userId: 'u_a_std1', fio: 'Алина', role: 'student', micOn: true, camOn: true, screenOn: false, handRaised: true, handRaisedAt: 100, joinedAt: 2 },
+        { userId: 'u_b_std2', fio: 'Болат', role: 'student', micOn: true, camOn: true, screenOn: false, handRaised: false, joinedAt: 3 },
+        { userId: 'u_c_std3', fio: 'Салтанат', role: 'student', micOn: false, camOn: false, screenOn: false, handRaised: false, joinedAt: 4 },
+        { userId: 'u_d_std4', fio: 'Данияр', role: 'student', micOn: false, camOn: false, screenOn: false, handRaised: false, joinedAt: 5 },
+        { userId: 'u_e_std5', fio: 'Ерлан', role: 'student', micOn: false, camOn: false, screenOn: false, handRaised: false, joinedAt: 6 }
+      ]
+    };
+    window.__cfFix.mountActiveShell();
+    window.__cfFix.patchActiveRoom();
+  `, sandbox);
+
+  // 1. Чёрные экраны: пока remote-трек muted или videoWidth === 0, аватар остаётся видимым (без чёрного прямоугольника!)
+  const entryA = vm.runInContext(`window.__cfFix.ensurePeer('u_a_std1')`, sandbox);
+  const trV1 = { id: 'cam-v1', kind: 'video', readyState: 'live', muted: true };
+  pcRef.ontrack({ track: trV1, transceiver: { mid: '5', receiver: { track: trV1 } }, streams: [] });
+  const tileA = elements.get('cfGrid').children.find(c => c.dataset.cfTile === 'u_a_std1');
+  const vidA = tileA.querySelector('.cf-tile-vid');
+  const avaA = tileA.querySelector('.cf-tile-ava');
+  assert.equal(vidA.classList.contains('is-ready'), false, 'muted video must not mark video ready');
+  assert.equal(tileA.classList.contains('has-vid'), false, 'tile must not switch to black video background before frame decodes');
+  assert.equal(avaA.hidden, false, 'avatar must stay visible instead of black box while waiting for decoded frame');
+
+  // Когда трек размьютился и реально декодировал кадр (videoWidth > 0, readyState >= 2) -> видео плавно показывается!
+  trV1.muted = false;
+  vidA.videoWidth = 640;
+  vidA.readyState = 4;
+  vidA.dispatch('playing');
+  assert.equal(vidA.classList.contains('is-ready'), true, 'decoded video must become ready on playing event');
+  assert.equal(tileA.classList.contains('has-vid'), true);
+  assert.equal(avaA.hidden, true);
+
+  // 2. Смена видео-трека создаёт СВЕЖИЙ MediaStream (а не мутирует старый), гарантируя обновление vid.srcObject
+  const stream1 = vm.runInContext(`window.__cfFix.C.remoteCam.get('u_a_std1')`, sandbox);
+  const trV2 = { id: 'cam-v2', kind: 'video', readyState: 'live', muted: false };
+  pcRef.ontrack({ track: trV2, transceiver: { mid: '5', receiver: { track: trV2 } }, streams: [] });
+  const stream2 = vm.runInContext(`window.__cfFix.C.remoteCam.get('u_a_std1')`, sandbox);
+  assert.notEqual(stream2, stream1, 'swapping remote video track must construct a fresh MediaStream to prevent Safari/Chrome black frame freeze');
+  assert.equal(vidA.srcObject, stream2);
+
+  // 3. Выключение камеры использует replaceTrack(null) вместо removeTrack (без SDP-гонок и чёрных камер)
+  vm.runInContext(`window.__cfFix.C.camOn = false; window.__cfFix.syncPeerTracks(window.__cfFix.C.peers.get('u_a_std1'), 'u_a_std1');`, sandbox);
+  assert.equal(removeTrackCalls, 0, 'turning camera off must use replaceTrack(null), not removeTrack');
+  assert.equal(replaceTrackCalls.includes(null), true, 'replaceTrack(null) should pause camera sender cleanly');
+
+  // 4. Активный докладчик работает через P2P DataChannel даже когда RTP/Analyser возвращают 0!
+  vm.runInContext(`window.__cfFix.C.prefs.viewMode = 'speaker'; window.__cfFix.patchActiveRoom();`, sandbox);
+  assert.ok(entryA.dc && typeof entryA.dc.onmessage === 'function', 'DataChannel voice handler must be attached');
+  entryA.dc.onmessage({ data: JSON.stringify({ t: 'spk', on: true, lvl: 0.42 }) });
+  vm.runInContext(`window.__cfFix.pollActiveSpeakers(Date.now());`, sandbox);
+  assert.equal(elements.get('cfStageVideo').dataset.stageTarget, 'cam:u_a_std1', 'P2P DataChannel voice packet must switch active speaker immediately');
+  assert.match(elements.get('cfStageBadge').innerHTML, /Алина/);
+  assert.match(elements.get('cfStageBadge').innerHTML, /Говорит/);
+
+  // 5. Нажатие на значок поднятой руки в правом верхнем углу плитки опускает руку студента для преподавателя
+  const handPillA = tileA.querySelector('.cf-hand-pill');
+  handPillA.onclick({ stopPropagation() {} });
+  assert.equal(lowerCalls.length, 1);
+  assert.equal(lowerCalls[0].action, 'lower_hand');
+  assert.equal(lowerCalls[0].targetId, 'u_a_std1');
+
+  // 6. Нажатие прямо на плитку камеры увеличивает участника (даже во время демонстрации экрана!) + кнопка «К экрану» возвращает к демке
+  vm.runInContext(`
+    window.__cfFix.C.room.participants[0].screenOn = true;
+    window.__cfFix.C.prefs.viewMode = 'gallery';
+    window.__cfFix.patchActiveRoom();
+  `, sandbox);
+  assert.equal(elements.get('cfStageVideo').dataset.stageTarget, 'screen:u_z_tch');
+  const tileB = elements.get('cfGrid').children.find(c => c.dataset.cfTile === 'u_b_std2');
+  tileB.onclick({ target: tileB });
+  assert.equal(elements.get('cfStageVideo').dataset.stageTarget, 'cam:u_b_std2', 'tapping a camera tile must enlarge that participant onto stage');
+  assert.equal(elements.get('cfStageToScreenBtn').hidden, false, 'To Screen button must appear when camera is enlarged over screen share');
+  elements.get('cfStageToScreenBtn').onclick();
+  assert.equal(elements.get('cfStageVideo').dataset.stageTarget, 'screen:u_z_tch', 'clicking To Screen must return stage to screen share');
+
+  // 7. Двойной тап/клик на сцене включает 2x zoom + кнопка сброса возвращает 1x
+  elements.get('cfStageVideo').hidden = false;
+  vm.runInContext(`window.__cfFix.toggleStageDoubleZoom(250, 180);`, sandbox);
+  assert.equal(elements.get('cfStage').classList.contains('is-zoomed'), true);
+  assert.equal(elements.get('cfStageZoomReset').hidden, false);
+  assert.match(elements.get('cfStageZoomReset').textContent, /2\.0×/);
+  elements.get('cfStageZoomReset').onclick({ stopPropagation() {} });
+  assert.equal(elements.get('cfStage').classList.contains('is-zoomed'), false);
+  assert.equal(elements.get('cfStageZoomReset').hidden, true);
+
+  // 8. Zoom-слайды на телефоне: свайп влево/вправо переключает Слайд 0 (Экран/Докладчик) <-> Слайд 1 (Сетка 1/2) <-> Слайд 2 (Сетка 2/2)
+  sandbox.matchMedia = (q) => ({ matches: q.includes('max-width: 720px'), addEventListener() {} });
+  vm.runInContext(`
+    window.__cfFix.C.room.participants[0].screenOn = false;
+    window.__cfFix.C.pinnedId = '';
+    window.__cfFix.C.prefs.viewMode = 'speaker';
+    window.__cfFix.patchActiveRoom();
+  `, sandbox);
+  assert.equal(elements.get('cfStage').hidden, false, 'mobile Slide 0 shows active speaker stage');
+  assert.equal(elements.get('cfPager').hidden, false, 'mobile slide dots indicator must be visible on Slide 0');
+  vm.runInContext(`window.__cfFix.stepMobileSlide(1);`, sandbox);
+  assert.equal(elements.get('cfStage').hidden, true, 'swiping left from Slide 0 enters Gallery Slide 1');
+  assert.equal(elements.get('cfGrid').children.filter(c => !c.hidden).length, 4, 'Gallery Slide 1 shows 4 tiles');
+  vm.runInContext(`window.__cfFix.stepMobileSlide(1);`, sandbox);
+  assert.equal(elements.get('cfGrid').children.filter(c => !c.hidden).length, 2, 'Gallery Slide 2 shows remaining 2 tiles');
+  vm.runInContext(`window.__cfFix.stepMobileSlide(-2);`, sandbox);
+  assert.equal(elements.get('cfStage').hidden, false, 'swiping right returns cleanly to Speaker Slide 0');
 });
