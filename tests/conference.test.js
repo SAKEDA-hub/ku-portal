@@ -285,7 +285,12 @@ test('KU Message client scripts (core.js + conference.js + views.js) execute cle
         contains(c) { return this._set.has(c); }
       },
       setAttribute() {},
-      remove() {},
+      remove() {
+        if (this._id && elements.get(this._id) === this) elements.delete(this._id);
+        if (this.parentNode && Array.isArray(this.parentNode.children)) {
+          this.parentNode.children = this.parentNode.children.filter(c => c !== this);
+        }
+      },
       focus() {},
       appendChild(child) {
         if (child) {
@@ -2623,7 +2628,7 @@ test('Zoom/Discord conference layout: 3 full-size 16:9 side cameras with neat ov
   assert.equal(afterFirstOfferPc.signalingState, 'closed', 'stale RTCPeerConnection must be closed on pcId rotation');
 });
 
-test('speaker mode robustness: no self-hijack, smooth syllable hold, double-talk switching without rolling lock, ordered DataChannel spk + stats cleanup, multi-report getStats, and stage camera recovery', async () => {
+test('speaker mode robustness: spotlights whoever speaks now (including self), smooth syllable hold, double-talk switching without rolling lock, ordered DataChannel spk + stats cleanup, multi-report getStats, and stage camera recovery', async () => {
   const vm = require('node:vm');
   const root = path.join(__dirname, '..');
   const elements = new Map();
@@ -2859,7 +2864,9 @@ test('speaker mode robustness: no self-hijack, smooth syllable hold, double-talk
     window.__cfSpk2.C.viewedId = 'c_spk';
     window.__cfSpk2.C.prefs.viewMode = 'speaker';
     window.__cfSpk2.C.micOn = true;
-    window.__cfSpk2.C.audioStream = new MediaStream([{ id: 'my-aud', kind: 'audio', readyState: 'live', enabled: true }]);
+    window.__cfSpk2.C.camOn = true;
+    window.__cfSpk2.C.camStream = new MediaStream([{ id: 'cam-t1', kind: 'video', readyState: 'live', muted: false }]);
+    window.__cfSpk2.C.audioStream = new MediaStream([{ id: 'my-aud', kind: 'audio', readyState: 'live', muted: false }]);
     window.__cfSpk2.C.remoteCam.set('std_1', new MediaStream([{ id: 'cam-s1', kind: 'video', readyState: 'live', muted: false }]));
     window.__cfSpk2.C.remoteCam.set('std_2', new MediaStream([{ id: 'cam-s2', kind: 'video', readyState: 'live', muted: false }]));
     window.__cfSpk2.C.peers.set('std_1', window.__p1);
@@ -2879,17 +2886,19 @@ test('speaker mode robustness: no self-hijack, smooth syllable hold, double-talk
     window.__cfSpk2.patchActiveRoom();
   `, sandbox);
 
-  // 1. В режиме «Докладчик» при >1 участнике преподаватель по умолчанию видит собеседника (std_1), а НЕ самого себя
-  assert.equal(elements.get('cfStageVideo').dataset.stageTarget, 'cam:std_1', 'teacher in Speaker mode must see remote participant by default, not self');
+  // 1. В режиме «Докладчик» до начала речи на сцене по умолчанию преподаватель (teacherId)
+  assert.equal(elements.get('cfStageVideo').dataset.stageTarget, 'cam:tch_1', 'default Speaker stage starts on teacher before anyone speaks');
 
-  // 2. Когда говорит сам преподаватель: interrupted AudioContext возобновляется, DataChannel шлёт seq-пакет spk,
-  //    liveTalkerId === tch_1 (для записи), НО главная сцена НЕ подменяется собственной камерой!
+  // 2. Когда говорит сам пользователь (tch_1): interrupted AudioContext возобновляется, DataChannel шлёт seq-пакет spk,
+  //    и сам говорящий выводится на главную сцену (кто говорит прямо сейчас — тот на главном экране!)
   localAmp = 0.25;
   vm.runInContext('window.__cfSpk2.pollActiveSpeakers(1000);', sandbox);
   assert.ok(audioCtxResumes >= 1, 'interrupted AudioContext must be resumed automatically');
   assert.equal(vm.runInContext('window.__cfSpk2.C.analysers.get("tch_1").analyser.fftSize', sandbox), 2048, 'voice analyser should use 2048-sample window (~43ms)');
-  assert.equal(vm.runInContext('window.__cfSpk2.C.liveTalkerId', sandbox), 'tch_1', 'liveTalkerId still tracks local speech for recording PiP');
-  assert.equal(elements.get('cfStageVideo').dataset.stageTarget, 'cam:std_1', 'local speech must never hijack own Speaker stage when remote participants exist');
+  assert.equal(vm.runInContext('window.__cfSpk2.C.liveTalkerId', sandbox), 'tch_1', 'liveTalkerId tracks active speaker');
+  assert.equal(vm.runInContext('window.__cfSpk2.C.activeSpeakerId', sandbox), 'tch_1', 'speaking locally must set activeSpeakerId to self');
+  assert.equal(elements.get('cfStageVideo').dataset.stageTarget, 'cam:tch_1', 'whoever speaks right now (including self) must be shown on main stage');
+  assert.equal(elements.get('cfStageVideo').srcObject, vm.runInContext('window.__cfSpk2.C.camStream', sandbox), 'stage video srcObject must bind local camera when self speaks');
   assert.ok(sentDc.some(x => x.msg && x.msg.t === 'spk' && x.msg.on === true && x.msg.seq >= 1), 'local speech must broadcast sequenced spk packet over DataChannel');
 
   // Проверка dc.onopen: новому пиру сразу отправляется текущий статус речи
@@ -2898,17 +2907,26 @@ test('speaker mode robustness: no self-hijack, smooth syllable hold, double-talk
   vm.runInContext(`window.__cfSpk2.attachDataChannel('std_1', window.__p1, window.__lateDc); window.__lateDc.onopen();`, sandbox);
   assert.equal(lateDcMsgs.length, 1);
   assert.equal(lateDcMsgs[0].on, true);
-  localAmp = 0;
 
-  // 3. Плавное сглаживание: короткая 100 мс пауза между слогами НЕ сбрасывает speaking и speakingSince у говорящего std_1!
-  levels.std_1 = 0.06; levels.std_2 = 0;
-  vm.runInContext('window.__cfSpk2.pollActiveSpeakers(2000);', sandbox);
+  // Преподаватель замолкает -> плавный спад завершает локальную речь
+  localAmp = 0;
+  vm.runInContext('window.__cfSpk2.pollActiveSpeakers(1500); window.__cfSpk2.pollActiveSpeakers(2000);', sandbox);
+  assert.equal(vm.runInContext('window.__cfSpk2.C.speaking.has("tch_1")', sandbox), false, 'stopped local speaker must exit speaking set after decay');
+
+  // 3. Плавное сглаживание: короткая 100 мс пауза между слогами НЕ сбрасывает speaking у std_1,
+  //    а при продолжении речи std_1 сразу выводится на главную сцену!
+  levels.std_1 = 0.08; levels.std_2 = 0;
+  vm.runInContext('window.__cfSpk2.pollActiveSpeakers(2100);', sandbox);
   assert.equal(vm.runInContext('window.__cfSpk2.C.speaking.has("std_1")', sandbox), true);
   levels.std_1 = 0;
-  vm.runInContext('window.__cfSpk2.pollActiveSpeakers(2100);', sandbox);
+  vm.runInContext('window.__cfSpk2.pollActiveSpeakers(2200);', sandbox);
   assert.equal(vm.runInContext('window.__cfSpk2.C.speaking.has("std_1")', sandbox), true, 'brief 100ms syllable pause must not drop speaking state');
+  levels.std_1 = 0.08;
+  vm.runInContext('window.__cfSpk2.pollActiveSpeakers(2300);', sandbox);
+  assert.equal(elements.get('cfStageVideo').dataset.stageTarget, 'cam:std_1', 'speaking remote participant must take main stage');
+  assert.equal(elements.get('cfStageVideo').srcObject, vm.runInContext('window.__cfSpk2.C.remoteCam.get("std_1")', sandbox), 'stage video srcObject must switch to speaking std_1');
 
-  // 4. Двойная речь без бесконечного сдвига speakerHoldUntil: после 1с удержания громкий std_2 перехватывает сцену за 250–300 мс,
+  // 4. Двойная речь без бесконечного сдвига speakerHoldUntil: после короткого удержания громкий std_2 перехватывает сцену за 250–300 мс,
   //    при этом переподключается srcObject и перезапускается watchFirstVideoFrame!
   levels.std_1 = 0.08; levels.std_2 = 0;
   vm.runInContext('window.__cfSpk2.pollActiveSpeakers(3500);', sandbox);
@@ -2952,6 +2970,14 @@ test('speaker mode robustness: no self-hijack, smooth syllable hold, double-talk
   });
   vm.runInContext('window.__cfSpk2.checkStalledMedia(10000); window.__cfSpk2.checkStalledMedia(14000);', sandbox);
   assert.equal(rebindCount, 1, 'checkStalledMedia must detect and rebind stalled active-speaker camera on #cfStageVideo');
+
+  // 7b. Когда std_2 замолкает и снова говорит локальный пользователь (tch_1), главная сцена возвращается на tch_1!
+  levels.std_1 = 0; levels.std_2 = 0; localAmp = 0;
+  vm.runInContext('window.__cfSpk2.pollActiveSpeakers(15000); window.__cfSpk2.pollActiveSpeakers(15600);', sandbox);
+  localAmp = 0.30;
+  vm.runInContext('window.__cfSpk2.pollActiveSpeakers(15800); window.__cfSpk2.pollActiveSpeakers(16000);', sandbox);
+  assert.equal(elements.get('cfStageVideo').dataset.stageTarget, 'cam:tch_1', 'when local user speaks again after remote speaker stops, main stage must switch back to local user');
+  localAmp = 0;
 
   // 8. Кнопка «Экран» (#cfViewSpeaker) во время демонстрации экрана НЕ затирает сохранённый режим «Сетка» (viewMode === 'gallery')
   vm.runInContext(`
@@ -3127,6 +3153,19 @@ test('conference moderation supports kicking and suspending students with rejoin
   assert.equal(stuRoom.isBanned, true, 'suspended student room summary must carry isBanned: true');
   assert.equal(stuRoom.bannedUsers, undefined, 'student must never receive full bannedUsers list');
 
+  // Отстранённому студенту НЕ показываются баннеры/счётчики входа в списках предметов, открытом предмете и обзоре портала
+  const stuMsgList = await app.request('/api/message/list', { token: student.token });
+  const stuSpace = stuMsgList.value.spaces.find(s => s.id === space.id);
+  assert.equal(stuMsgList.value.liveConfCount, 0, 'suspended student must not count banned conference in liveConfCount');
+  assert.equal(stuSpace.liveConf, null, 'suspended student must not see live conference banner on space list');
+  const stuSpaceOpen = await app.request('/api/message/open?ch=' + encodeURIComponent(space.id), { token: student.token });
+  assert.equal(stuSpaceOpen.value.liveConf, null, 'suspended student must not see live conference banner inside subject chat');
+  const stuOverview = await app.request('/api/message/overview', { token: student.token });
+  assert.equal((stuOverview.value.activeConfs || []).some(c => c.id === confId), false, 'suspended student must not see banned conference in portal overview');
+
+  const tchMsgList = await app.request('/api/message/list', { token: teacher.token });
+  assert.equal(tchMsgList.value.spaces.find(s => s.id === space.id).liveConf.id, confId, 'teacher still sees active conference banner');
+
   // Преподаватель снимает отстранение -> студент снова может войти
   const unbanRes = await app.request('/api/message/conf/moderate', {
     token: teacher.token,
@@ -3179,7 +3218,12 @@ test('conference moderation supports kicking and suspending students with rejoin
         contains(c) { return this._set.has(c); }
       },
       setAttribute() {},
-      remove() {},
+      remove() {
+        if (this._id && elements.get(this._id) === this) elements.delete(this._id);
+        if (this.parentNode && Array.isArray(this.parentNode.children)) {
+          this.parentNode.children = this.parentNode.children.filter(c => c !== this);
+        }
+      },
       focus() {}, play: async () => {}, pause() {},
       appendChild(ch) { if (ch) { this.children.push(ch); ch.parentNode = this; if (ch.id) elements.set(ch.id, ch); } return ch; },
       insertBefore(ch) { return this.appendChild(ch); },
@@ -3225,7 +3269,7 @@ test('conference moderation supports kicking and suspending students with rejoin
     vm.runInContext(fs.readFileSync(path.join(root, rel), 'utf8'), sandbox, { filename: rel });
   }
   const confCode = fs.readFileSync(path.join(root, 'ku-message/conference.js'), 'utf8')
-    .replace('window.KUConf = {', 'window.__cfMod = { C, mountActiveShell, patchActiveRoom, patchHeaderAndDock, patchDrawer, renderPreJoin, onSseEvent };\n  window.KUConf = {');
+    .replace('window.KUConf = {', 'window.__cfMod = { C, mountActiveShell, patchActiveRoom, patchHeaderAndDock, patchDrawer, renderPreJoin, onSseEvent, confsListHTML, activeCount, liveForSpace, showRemovedBanner };\n  window.KUConf = {');
   vm.runInContext(confCode, sandbox, { filename: 'ku-message/conference.js' });
 
   vm.runInContext(`
@@ -3273,7 +3317,44 @@ test('conference moderation supports kicking and suspending students with rejoin
   const coreSrc = fs.readFileSync(path.join(root, 'ku-message/core.js'), 'utf8');
   assert.doesNotMatch(coreSrc, /mvSidePrev|mvSideNext/, 'Media viewer must not render duplicate side arrows alongside bottom nav buttons');
 
-  // Лобби для отстранённого студента показывает уведомление вместо кнопки входа
+  // При отстранении студента: мгновенный выброс из эфира + заметная модальная плашка #cfRemovedOv поверх экрана
+  vm.runInContext(`
+    M.user = { id: 'stu_1', fio: 'Алина', role: 'student' };
+    window.__cfMod.C.joined = true;
+    window.__cfMod.C.activeId = 'c_mod';
+    window.__cfMod.C.viewedId = 'c_mod';
+    window.__cfMod.C.room = {
+      id: 'c_mod', ch: 's:math', title: 'Модерация', subjectTitle: 'Предмет', teacherId: 'tch_1', teacherFio: 'Преподаватель',
+      mode: 'video', status: 'live', participantCount: 2, participants: []
+    };
+    window.__cfMod.onSseEvent('force_kicked', { confId: 'c_mod', banned: true, title: 'Модерация', by: 'Преподаватель' });
+  `, sandbox);
+  assert.equal(vm.runInContext('window.__cfMod.C.joined', sandbox), false, 'suspended student must be ejected from conference immediately');
+  assert.equal(vm.runInContext('window.__cfMod.C.activeId', sandbox), null, 'activeId must be cleared on suspension');
+  const remOv = elements.get('cfRemovedOv');
+  assert.ok(remOv, 'suspension must mount prominent #cfRemovedOv modal card');
+  assert.match(remOv.innerHTML, /Вы отстранены от занятия/, 'suspension modal must clearly state student is suspended');
+  assert.match(remOv.innerHTML, /повторный вход закрыт/, 'suspension modal must inform reentry is blocked');
+  elements.get('cfRemovedOk').onclick();
+  assert.equal(elements.get('cfRemovedOv'), undefined, 'clicking Got it must close suspension overlay');
+
+  // В списке конференций отстранённая комната некликабельна и исключена из счётчиков и баннера предмета
+  vm.runInContext(`
+    window.__cfMod.C.list = {
+      active: [{
+        id: 'c_mod', ch: 's:math', title: 'Модерация', subjectTitle: 'Предмет', teacherFio: 'Преподаватель',
+        groups: ['ИСУ2026-1'], mode: 'video', status: 'live', createdAt: Date.now(), participantCount: 2, isBanned: true
+      }],
+      history: []
+    };
+  `, sandbox);
+  assert.equal(vm.runInContext('window.__cfMod.activeCount()', sandbox), 0, 'banned room must not count in activeCount()');
+  assert.equal(vm.runInContext('window.__cfMod.liveForSpace("s:math")', sandbox), null, 'banned room must not appear in liveForSpace()');
+  const bannedListHtml = vm.runInContext('window.__cfMod.confsListHTML(() => true)', sandbox);
+  assert.match(bannedListHtml, /cf-banned-list-row/, 'suspended room in sidebar must render as disabled row');
+  assert.doesNotMatch(bannedListHtml, /href="#\/conf\/c_mod"/, 'suspended room in sidebar must NOT be a clickable conference link');
+
+  // Прямой переход по ссылке на конференцию показывает экран блокировки #cfBannedNotice без превью камеры и кнопки входа
   vm.runInContext(`
     window.__cfMod.C.joined = false;
     M.user = { id: 'stu_2', fio: 'Болат', role: 'student' };
@@ -3282,6 +3363,8 @@ test('conference moderation supports kicking and suspending students with rejoin
       groups: ['ИСУ2026-1'], mode: 'video', participantCount: 2, participants: [], isBanned: true
     });
   `, sandbox);
-  assert.match(mainEl.innerHTML, /cfBannedNotice/, 'suspended student lobby must display suspension banner');
-  assert.doesNotMatch(mainEl.innerHTML, /cfJoinNowBtn/, 'suspended student lobby must hide Join button');
+  assert.match(mainEl.innerHTML, /cfBannedNotice/, 'suspended student direct route must display blocked screen');
+  assert.match(mainEl.innerHTML, /Вы отстранены от занятия/, 'blocked screen must display clear suspension heading');
+  assert.doesNotMatch(mainEl.innerHTML, /cfJoinNowBtn/, 'blocked screen must hide Join button');
+  assert.doesNotMatch(mainEl.innerHTML, /cfPreVideo/, 'blocked screen must not mount camera/mic pre-join lobby');
 });

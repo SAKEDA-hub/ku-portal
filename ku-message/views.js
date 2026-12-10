@@ -79,8 +79,14 @@ function onMsgStreamEvent(ev, d) {
     if (typeof handleInboxPush === 'function') handleInboxPush(d.item);
     return;
   }
-  if (ev === 'conf_live' || ev === 'conf_ended' || ev === 'conf_recording_ready') {
-    if (window.KUConf && typeof KUConf.refreshConfs === 'function') KUConf.refreshConfs();
+  if (ev === 'conf_live' || ev === 'conf_ended' || ev === 'conf_recording_ready' || ev === 'conf_update') {
+    if (ev === 'conf_update' && window.KUConf && typeof KUConf.onConfUpdate === 'function') {
+      KUConf.onConfUpdate(d).then(() => {
+        if (M.ch && M.ch.startsWith('s:') && typeof load === 'function') load(false);
+      }).catch(() => {});
+    } else if (window.KUConf && typeof KUConf.refreshConfs === 'function') {
+      KUConf.refreshConfs();
+    }
     if (ev === 'conf_recording_ready' && window.KUConf && typeof KUConf.onRecordingReady === 'function') KUConf.onRecordingReady(d.confId);
     return;
   }

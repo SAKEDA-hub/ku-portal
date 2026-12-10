@@ -559,6 +559,21 @@ textarea.inp { resize: vertical; line-height: 1.5; }
 .cf-sq { width: 46px; height: 46px; border-radius: 13px; flex-shrink: 0; }
 .cf-sq svg { width: 23px; height: 23px; }
 .cf-sq.done { opacity: .92; filter: saturate(.78); }
+.cf-sq.banned { background: color-mix(in srgb, var(--danger) 16%, transparent); color: var(--danger); }
+.cf-banned-list-row { cursor: not-allowed; opacity: .72; }
+.cf-banned-list-row:hover { background: transparent; }
+.cf-ban-pill { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px; background: color-mix(in srgb, var(--danger) 15%, transparent); color: var(--danger); font-size: 11px; font-weight: 700; flex-shrink: 0; }
+.cf-removed-ov { position: fixed; inset: 0; z-index: 280; background: rgba(10, 14, 22, .68); backdrop-filter: blur(6px); display: flex; align-items: center; justify-content: center; padding: 18px; animation: fade .18s; }
+.cf-banned-screen { display: flex; align-items: center; justify-content: center; padding: 24px 16px; }
+.cf-removed-card { width: min(410px, 100%); padding: 24px 22px 20px; border-radius: 18px; background: var(--panel); border: 1.5px solid var(--line); box-shadow: 0 24px 64px rgba(0, 0, 0, .42); display: flex; flex-direction: column; align-items: center; text-align: center; gap: 10px; color: var(--text); }
+.cf-removed-card.is-banned { border-color: color-mix(in srgb, var(--danger) 55%, var(--line)); }
+.cf-removed-ic { width: 58px; height: 58px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; background: color-mix(in srgb, var(--warn) 16%, transparent); color: var(--warn); margin-bottom: 2px; }
+.cf-removed-card.is-banned .cf-removed-ic { background: color-mix(in srgb, var(--danger) 16%, transparent); color: var(--danger); }
+.cf-removed-ic svg { width: 30px; height: 30px; }
+.cf-removed-card h3 { margin: 0; font-size: 18px; font-weight: 800; line-height: 1.25; }
+.cf-removed-meta { font-size: 13px; color: var(--text-2); padding: 4px 10px; border-radius: 999px; background: var(--hover); max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cf-removed-card p { margin: 0 0 6px; font-size: 13.5px; line-height: 1.5; color: var(--muted); }
+.cf-removed-card .btn { text-decoration: none; }
 .cf-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: #34d399; flex-shrink: 0; box-shadow: 0 0 0 3px rgba(52, 211, 153, .24); animation: cfPulse 1.8s infinite; }
 @keyframes cfPulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: .55; transform: scale(.88); } }
 .cf-live-sub { display: inline-flex; align-items: center; gap: 6px; min-width: 0; overflow: hidden; text-overflow: ellipsis; }

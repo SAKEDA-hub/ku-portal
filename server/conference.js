@@ -1172,7 +1172,7 @@ function createConferences(ctx) {
         if (targetId === r.teacherId) return bad(res, 400, 'Нельзя удалить организатора конференции');
         const peer = r.peers.get(targetId);
         if (!peer) return bad(res, 404, 'Участник не в конференции');
-        broadcast(r.id, 'force_kicked', { confId: r.id, by: u.fio, banned: false }, c => c.userId === targetId);
+        broadcast(r.id, 'force_kicked', { confId: r.id, by: u.fio, title: r.title, banned: false }, c => c.userId === targetId);
         removePeer(r, targetId, 'kicked');
       } else if (action === 'ban_user') {
         if (!targetId) return bad(res, 400, 'Укажите участника');
@@ -1195,10 +1195,10 @@ function createConferences(ctx) {
         r.bannedUsers.set(targetId, banInfo);
         r.screenAllowedIds.delete(targetId);
         if (peer) {
-          broadcast(r.id, 'force_kicked', { confId: r.id, by: u.fio, banned: true }, c => c.userId === targetId);
+          broadcast(r.id, 'force_kicked', { confId: r.id, by: u.fio, title: r.title, banned: true }, c => c.userId === targetId);
           removePeer(r, targetId, 'banned');
         }
-        if (notifyUsers) notifyUsers([targetId], 'conf_update', { id: r.id, participantCount: r.peers.size, isBanned: true });
+        if (notifyUsers) notifyUsers([targetId], 'conf_update', { id: r.id, title: r.title, by: u.fio, participantCount: r.peers.size, isBanned: true });
       } else if (action === 'unban_user') {
         if (!targetId) return bad(res, 400, 'Укажите участника');
         if (r.bannedUsers) r.bannedUsers.delete(targetId);
@@ -1390,6 +1390,7 @@ function createConferences(ctx) {
     const allowedCh = new Set(spacesOf(u).map(s => s.id));
     let n = 0;
     for (const r of live.values()) {
+      if (r.bannedUsers && r.bannedUsers.has(u.id)) continue;
       if (r.teacherId === u.id || allowedCh.has(r.ch)) n++;
     }
     return n;
@@ -1398,13 +1399,16 @@ function createConferences(ctx) {
     if (!u || u.role === 'staff') return [];
     const allowedCh = new Set(spacesOf(u).map(s => s.id));
     return [...live.values()]
-      .filter(r => r.status === 'live' && (r.teacherId === u.id || allowedCh.has(r.ch)))
+      .filter(r => r.status === 'live' && !(r.bannedUsers && r.bannedUsers.has(u.id)) && (r.teacherId === u.id || allowedCh.has(r.ch)))
       .sort((a, b) => b.createdAt - a.createdAt)
       .map(bannerSummary);
   };
-  handle.activeForSpace = (ch) => {
+  handle.activeForSpace = (ch, viewer) => {
     for (const r of live.values()) {
-      if (r.ch === ch && r.status === 'live') return r;
+      if (r.ch === ch && r.status === 'live') {
+        if (viewer && r.bannedUsers && r.bannedUsers.has(viewer.id)) return null;
+        return r;
+      }
     }
     return null;
   };

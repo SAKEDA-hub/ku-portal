@@ -1608,6 +1608,13 @@ const I18N = {
   'Вернуть': ['Restore', 'Қайтару'],
   'Отстранён от занятия': ['Suspended from session', 'Сабақтан шеттетілген'],
   'Отстранён': ['Suspended', 'Шеттетілген'],
+  'Вы отстранены от занятия': ['You have been suspended from this session', 'Сіз бұл сабақтан шеттетілдіңіз'],
+  'Вас удалили из конференции': ['You were removed from the conference', 'Сіз конференциядан шығарылдыңыз'],
+  'Преподаватель отстранил вас от этого занятия. Вы отключены от эфира, повторный вход закрыт.': ['The teacher suspended you from this session. You have been disconnected and cannot rejoin.', 'Оқытушы сізді бұл сабақтан шеттетті. Сіз эфирден ажыратылдыңыз, қайта кіру жабық.'],
+  'Преподаватель отключил вас от текущего эфира. При необходимости вы сможете подключиться снова.': ['The teacher disconnected you from the current session. You can rejoin if needed.', 'Оқытушы сізді ағымдағы эфирден ажыратты. Қажет болса, қайта қосыла аласыз.'],
+  'Преподаватель отстранил вас от этого занятия. Повторный вход в эту конференцию закрыт.': ['The teacher suspended you from this session. Rejoining this conference is blocked.', 'Оқытушы сізді бұл сабақтан шеттетті. Бұл конференцияға қайта кіру жабық.'],
+  'Понятно': ['Got it', 'Түсінікті'],
+  'Вернуться': ['Back', 'Қайту'],
 };
 
 const I18N_MISSING = new Set();

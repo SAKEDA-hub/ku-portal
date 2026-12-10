@@ -197,7 +197,7 @@ function createMessages(ctx) {
   function listView(db, u) {
     const today = ymd(new Date());
     const spaces = spacesOf(u).map((s) => {
-      const lc = conferences.activeForSpace(s.id);
+      const lc = conferences.activeForSpace(s.id, u);
       return Object.assign(s, lastAndUnread(u, s.id), {
         nextDue: (db.chat.tasks.filter((t) => t.ch === s.id && t.due >= today).sort((a, b) => a.due.localeCompare(b.due))[0] || {}).due || null,
         liveConf: lc ? { id: lc.id, title: lc.title, mode: lc.mode, participantCount: lc.peers.size } : null,
@@ -206,9 +206,9 @@ function createMessages(ctx) {
     const contacts = contactsOf(u).map((x) => Object.assign(person(x), { ch: dmId(u.id, x.id) }, lastAndUnread(u, dmId(u.id, x.id))));
     return { spaces, contacts, liveConfCount: conferences.activeCountForUser(u) };
   }
-  function spaceView(db, ch, a) {
+  function spaceView(db, ch, a, u) {
     const sub = a.subject;
-    const lc = conferences.activeForSpace(ch);
+    const lc = conferences.activeForSpace(ch, u);
     return {
       kind: 'space', manage: a.manage, title: sub.name, teacher: teacherFio(sub.teacherId),
       groups: [...new Set(db.schedule.filter((r) => r.subjectId === sub.id).map((r) => r.group))],
@@ -475,7 +475,7 @@ function createMessages(ctx) {
       if (!a.ok) return bad(res, 403, 'Нет доступа');
       const readTs = markRead(u, ch);
       if (readTs) markDirty();
-      if (a.kind === 'space') return ok(res, spaceView(db, ch, a));
+      if (a.kind === 'space') return ok(res, spaceView(db, ch, a, u));
       // «прочитано» — только если оба разрешили отметки о прочтении
       const receipts = settingsOf(u).readReceipts && settingsOf(a.other).readReceipts;
       if (readTs && receipts) notifyUsers([a.other.id], 'dm_read', { ch, by: u.id, at: readTs });
