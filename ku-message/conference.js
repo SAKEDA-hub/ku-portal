@@ -16,6 +16,7 @@
   };
   const REACTION_LIST = ['👍', '👏', '❤️', '🔥', '❓'];
   const PREFS_KEY = 'ku_conf_prefs_v1';
+  const PIP_POS_KEY = 'ku_conf_pip_pos';
   const SCREEN_QUALITY_PRESETS = {
     max: { label: 'Максимум (до 4K, 60 fps)', maxWidth: 3840, maxHeight: 2160, idealWidth: 2560, idealHeight: 1440, idealFps: 30, maxFps: 60, bitrate: 4_500_000, totalBudget: 6_000_000, minPeerBitrate: 600_000 },
     high: { label: 'Высокое (1080p, 30 fps)', maxWidth: 1920, maxHeight: 1080, idealWidth: 1920, idealHeight: 1080, idealFps: 24, maxFps: 30, bitrate: 2_800_000, totalBudget: 4_200_000, minPeerBitrate: 500_000 },
@@ -105,6 +106,8 @@
     stageClean: false,
     stageZoom: { scale: 1, x: 0, y: 0, targetKey: '' },
     splitRatio: 0,     // 0 — авто; иначе процент сцены при разделении экрана (как в Zoom)
+    pipPos: null,      // { x, y } — сохранённая позиция плавающего PiP-окна при сворачивании
+    stateSyncSeq: 0,
     ending: false,
     busyMic: false,
     busyCam: false,
@@ -2943,6 +2946,7 @@
   /* ============================== Управление микрофоном, камерой, экраном, рукой, реакциями ============================== */
   async function syncMyState() {
     if (!C.joined || !C.activeId) return;
+    const seq = (C.stateSyncSeq = (C.stateSyncSeq || 0) + 1);
     const res = await api('/message/conf/state', {
       method: 'POST',
       body: {
@@ -2953,16 +2957,17 @@
         handRaised: C.handRaised
       }
     });
+    if (seq !== C.stateSyncSeq) return;
     if (res && res.self) upsertParticipant(res.self);
     patchActiveRoom();
     updateMiniBar();
   }
 
   async function setMic(on, fromServer) {
-    if (C.busyMic && !fromServer) return;
-    C.busyMic = true;
-    try {
-      if (on) {
+    if (on && C.busyMic && !fromServer) return;
+    if (on) {
+      C.busyMic = true;
+      try {
         const sharedCtx = getSharedAudioContext();
         resumeAudioCtx(sharedCtx);
         const okMic = await acquireMic();
@@ -2972,26 +2977,31 @@
         }
         C.audioStream.getAudioTracks().forEach(tr => { tr.enabled = true; });
         C.micOn = true;
-      } else {
-        if (C.audioStream) C.audioStream.getAudioTracks().forEach(tr => { tr.enabled = false; });
-        C.micOn = false;
+      } finally {
+        C.busyMic = false;
+      }
+    } else {
+      if (C.audioStream) C.audioStream.getAudioTracks().forEach(tr => { tr.enabled = false; });
+      C.micOn = false;
+      if (M && M.user && M.user.id) {
         C.speaking.delete(M.user.id);
         C.speakingSince.delete(M.user.id);
         C.voiceLevels.set(M.user.id, 0);
-        C.localStatsVoice = null;
         if (C.liveTalkerId === M.user.id) C.liveTalkerId = '';
-        broadcastLocalVoice(false, 0, Date.now());
       }
-      if (!fromServer) {
-        try { await syncMyState(); } catch (e) { toast(e.message, true); }
-      } else {
-        patchActiveRoom();
-        updateMiniBar();
-      }
-      syncAllPeerTracks();
-      syncRecAudioSources();
-    } finally {
-      C.busyMic = false;
+      C.localStatsVoice = null;
+      broadcastLocalVoice(false, 0, Date.now());
+    }
+    if (C.room && Array.isArray(C.room.participants) && M && M.user && M.user.id) {
+      const me = C.room.participants.find(p => p.userId === M.user.id);
+      if (me) me.micOn = C.micOn;
+    }
+    syncAllPeerTracks();
+    syncRecAudioSources();
+    patchActiveRoom();
+    updateMiniBar();
+    if (!fromServer) {
+      try { await syncMyState(); } catch (e) { if (e && e.message) toast(e.message, true); }
     }
   }
 
@@ -4284,7 +4294,7 @@
         if (stPeer) updateStageSpeakerBadge(stPeer, Boolean(C.pinnedId && C.pinnedId === stUid));
         else if (stage) stage.classList.toggle('is-speaking', C.speaking.has(stUid));
       }
-      if (speakerChanged && !(/^#\/conf\//.test(location.hash) && C.viewedId === C.activeId)) {
+      if ((changed || speakerChanged) && !(/^#\/conf\//.test(location.hash) && C.viewedId === C.activeId)) {
         updateMiniBar();
       }
     }
@@ -6031,12 +6041,137 @@
   }
 
   /* ============================== Telegram-style плавающее PiP-окно при сворачивании ============================== */
+  function loadPipPos() {
+    if (C.pipPos && typeof C.pipPos.x === 'number' && typeof C.pipPos.y === 'number') return C.pipPos;
+    try {
+      const raw = JSON.parse(localStorage.getItem(PIP_POS_KEY) || 'null');
+      if (raw && typeof raw.x === 'number' && typeof raw.y === 'number' && Number.isFinite(raw.x) && Number.isFinite(raw.y)) {
+        C.pipPos = { x: raw.x, y: raw.y };
+        return C.pipPos;
+      }
+    } catch {}
+    return null;
+  }
+
+  function savePipPos(pos) {
+    C.pipPos = pos ? { x: Math.round(pos.x), y: Math.round(pos.y) } : null;
+    try {
+      if (C.pipPos) localStorage.setItem(PIP_POS_KEY, JSON.stringify(C.pipPos));
+      else localStorage.removeItem(PIP_POS_KEY);
+    } catch {}
+  }
+
+  function clampPipPos(pip, x, y) {
+    const pad = 8;
+    const vw = window.innerWidth || 1280;
+    const vh = window.innerHeight || 720;
+    const rect = typeof pip.getBoundingClientRect === 'function' ? pip.getBoundingClientRect() : null;
+    const w = (rect && rect.width > 0) ? rect.width : (pip.offsetWidth || 280);
+    const h = (rect && rect.height > 0) ? rect.height : (pip.offsetHeight || 208);
+    const maxX = Math.max(pad, vw - w - pad);
+    const maxY = Math.max(pad, vh - h - pad);
+    return {
+      x: Math.max(pad, Math.min(maxX, x)),
+      y: Math.max(pad, Math.min(maxY, y))
+    };
+  }
+
+  function applyPipPos(pip, pos) {
+    if (!pip || !pos) return null;
+    const c = clampPipPos(pip, pos.x, pos.y);
+    pip.style.left = c.x + 'px';
+    pip.style.top = c.y + 'px';
+    pip.style.right = 'auto';
+    pip.style.bottom = 'auto';
+    pip.dataset.pipX = String(Math.round(c.x));
+    pip.dataset.pipY = String(Math.round(c.y));
+    return c;
+  }
+
+  function bindPipDrag(pip) {
+    let dragging = false;
+    let pointerId = null;
+    let startX = 0;
+    let startY = 0;
+    let origX = 0;
+    let origY = 0;
+    let curPos = null;
+    pip._kuSuppressOpenUntil = 0;
+
+    const isInteractive = (target) => Boolean(target && typeof target.closest === 'function' && target.closest('button, a, input, select, textarea'));
+
+    const onMove = (e) => {
+      if (pointerId === null) return;
+      if (e.pointerId !== undefined && e.pointerId !== pointerId) return;
+      const dx = e.clientX - startX;
+      const dy = e.clientY - startY;
+      if (!dragging) {
+        if (Math.hypot(dx, dy) < 6) return;
+        dragging = true;
+        if (pip.classList) pip.classList.add('is-dragging');
+        if (typeof pip.setPointerCapture === 'function' && e.pointerId !== undefined) {
+          try { pip.setPointerCapture(e.pointerId); } catch {}
+        }
+      }
+      if (e.cancelable && typeof e.preventDefault === 'function') e.preventDefault();
+      curPos = applyPipPos(pip, { x: origX + dx, y: origY + dy });
+    };
+
+    const onUp = (e) => {
+      if (pointerId === null) return;
+      if (e.pointerId !== undefined && e.pointerId !== pointerId) return;
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+      if (dragging && typeof pip.releasePointerCapture === 'function' && e.pointerId !== undefined) {
+        try { pip.releasePointerCapture(e.pointerId); } catch {}
+      }
+      pointerId = null;
+      if (pip.classList) pip.classList.remove('is-dragging');
+      if (dragging) {
+        dragging = false;
+        pip._kuSuppressOpenUntil = Date.now() + 250;
+        if (curPos) savePipPos(curPos);
+      }
+    };
+
+    const onDown = (e) => {
+      if (e.button !== undefined && e.button !== 0) return;
+      if (isInteractive(e.target)) return;
+      const rect = typeof pip.getBoundingClientRect === 'function' ? pip.getBoundingClientRect() : null;
+      const vw = window.innerWidth || 1280;
+      const vh = window.innerHeight || 720;
+      const fallbackX = C.pipPos ? C.pipPos.x : Math.max(8, vw - (pip.offsetWidth || 280) - 18);
+      const fallbackY = C.pipPos ? C.pipPos.y : Math.max(8, vh - (pip.offsetHeight || 208) - 18);
+      origX = (rect && (rect.width > 0 || rect.left > 0)) ? rect.left : fallbackX;
+      origY = (rect && (rect.height > 0 || rect.top > 0)) ? rect.top : fallbackY;
+      pointerId = e.pointerId !== undefined ? e.pointerId : 1;
+      startX = e.clientX;
+      startY = e.clientY;
+      dragging = false;
+      curPos = null;
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onUp);
+      window.addEventListener('pointercancel', onUp);
+    };
+
+    pip.addEventListener('pointerdown', onDown);
+    pip._kuCleanupDrag = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+    };
+  }
+
   function updateMiniBar() {
     updateFloatingUploadBar();
     let pip = document.getElementById('cfMiniBar');
     const onConfScreen = /^#\/conf\//.test(location.hash) && C.viewedId === C.activeId;
     if (!C.joined || !C.room || onConfScreen) {
-      if (pip) pip.remove();
+      if (pip) {
+        if (pip._kuCleanupDrag) pip._kuCleanupDrag();
+        pip.remove();
+      }
       return;
     }
     if (!document.getElementById('km')) return;
@@ -6044,7 +6179,7 @@
     const myId = M.user.id;
     const people = C.room.participants || [];
     const sharer = people.find(p => p.screenOn) || null;
-    const camPeer = people.find(p => p.camOn && p.userId === C.activeSpeakerId && p.userId !== myId)
+    const camPeer = people.find(p => p.camOn && p.userId === C.activeSpeakerId)
       || people.find(p => p.camOn && p.userId === C.room.teacherId && p.userId !== myId)
       || people.find(p => p.camOn && p.userId !== myId)
       || people.find(p => p.camOn)
@@ -6061,15 +6196,16 @@
       pip.id = 'cfMiniBar';
       pip.className = 'cf-pip';
       pip.innerHTML = `
-        <div class="cf-pip-media" id="cfPipOpen">
+        <div class="cf-pip-media" id="cfPipOpen" title="${t('Перетащите окно или нажмите, чтобы развернуть')}">
           <video id="cfPipVid" autoplay playsinline muted hidden></video>
           <div class="cf-pip-ava" id="cfPipAva">
             <span class="ava" style="--h:${hue(C.room.ch)}">${initials(C.room.teacherFio)}</span>
           </div>
           <span class="cf-pip-live" id="cfPipLive"><i class="cf-dot"></i><span id="cfPipCnt"></span></span>
+          <span class="cf-pip-grip" aria-hidden="true"><i></i><i></i><i></i></span>
         </div>
         <div class="cf-pip-foot">
-          <div class="cf-pip-meta" id="cfPipMeta">
+          <div class="cf-pip-meta" id="cfPipMeta" title="${t('Перетащите окно или нажмите, чтобы развернуть')}">
             <b id="cfPipTitle"></b>
             <small id="cfPipSub"></small>
           </div>
@@ -6079,18 +6215,28 @@
         </div>
       `;
       document.body.appendChild(pip);
+      bindPipDrag(pip);
+      const savedPos = loadPipPos();
+      if (savedPos) applyPipPos(pip, savedPos);
       const goBack = () => { location.hash = '#/conf/' + encodeURIComponent(C.activeId); };
-      pip.querySelector('#cfPipOpen').onclick = goBack;
-      pip.querySelector('#cfPipMeta').onclick = goBack;
-      pip.querySelector('#cfMiniBack').onclick = goBack;
-      pip.querySelector('#cfMiniMic').onclick = () => setMic(!C.micOn, false);
-      pip.querySelector('#cfMiniLeave').onclick = () => leaveConference(false);
+      const goBackIfNotDragged = () => {
+        if (Date.now() < (pip._kuSuppressOpenUntil || 0)) return;
+        goBack();
+      };
+      pip.querySelector('#cfPipOpen').onclick = goBackIfNotDragged;
+      pip.querySelector('#cfPipMeta').onclick = goBackIfNotDragged;
+      pip.querySelector('#cfMiniBack').onclick = (e) => { if (e && e.stopPropagation) e.stopPropagation(); goBack(); };
+      pip.querySelector('#cfMiniMic').onclick = (e) => { if (e && e.stopPropagation) e.stopPropagation(); setMic(!C.micOn, false); };
+      pip.querySelector('#cfMiniLeave').onclick = (e) => { if (e && e.stopPropagation) e.stopPropagation(); leaveConference(false); };
     }
 
+    if (pip.classList) pip.classList.toggle('is-speaking', C.speaking.size > 0);
     const pv = pip.querySelector('#cfPipVid');
     const pa = pip.querySelector('#cfPipAva');
     if (pv) {
       bindVideoReadyEvents(pv);
+      if (pv.classList) pv.classList.toggle('mirror', Boolean(!sharer && camPeer && camPeer.userId === myId));
+      if (pv.style) pv.style.objectFit = sharer ? 'contain' : 'cover';
       if (hasVid) {
         const changed = pv.srcObject !== previewStream;
         if (changed) pv.srcObject = previewStream;
@@ -6109,8 +6255,11 @@
     const sub = pip.querySelector('#cfPipSub'); if (sub) sub.textContent = tv(C.room.subjectTitle || '');
     const mic = pip.querySelector('#cfMiniMic');
     if (mic) {
+      const micLbl = t(C.micOn ? 'Выключить микрофон' : 'Включить микрофон');
       mic.className = 'cf-pip-ib ' + (C.micOn ? 'on' : 'off');
-      mic.title = t(C.micOn ? 'Выключить микрофон' : 'Включить микрофон');
+      mic.title = micLbl;
+      mic.setAttribute('aria-label', micLbl);
+      mic.setAttribute('aria-pressed', String(Boolean(C.micOn)));
       mic.innerHTML = svg(C.micOn ? 'mic' : 'micOff');
     }
   }
@@ -6167,6 +6316,8 @@
 
   let resizeTimer = null;
   window.addEventListener('resize', () => {
+    const pip = document.getElementById('cfMiniBar');
+    if (pip && C.pipPos) applyPipPos(pip, C.pipPos);
     if (!C.joined || !C.room) return;
     if (resizeTimer) clearTimeout(resizeTimer);
     resizeTimer = setTimeout(() => {

@@ -3368,3 +3368,266 @@ test('conference moderation supports kicking and suspending students with rejoin
   assert.doesNotMatch(mainEl.innerHTML, /cfJoinNowBtn/, 'blocked screen must hide Join button');
   assert.doesNotMatch(mainEl.innerHTML, /cfPreVideo/, 'blocked screen must not mount camera/mic pre-join lobby');
 });
+
+test('minimized conference PiP window drags freely within viewport with persisted position and toggles mic instantly without races', async () => {
+  const vm = require('node:vm');
+  const root = path.join(__dirname, '..');
+  const elements = new Map();
+  const winListeners = new Map();
+
+  class FakeTrack {
+    constructor(id, kind) { this.id = id; this.kind = kind; this.readyState = 'live'; this.enabled = true; this.muted = false; }
+    stop() { this.readyState = 'ended'; }
+    getSettings() { return { deviceId: 'mic-1' }; }
+  }
+  class FakeMediaStream {
+    constructor(tracks = []) { this._tracks = tracks; }
+    getTracks() { return this._tracks; }
+    getAudioTracks() { return this._tracks.filter(t => t.kind === 'audio'); }
+    getVideoTracks() { return this._tracks.filter(t => t.kind === 'video'); }
+  }
+
+  const makeEl = (tag = 'div', id = '') => {
+    const listeners = new Map();
+    const attrs = new Map();
+    const el = {
+      tagName: String(tag).toUpperCase(),
+      _id: id,
+      get id() { return this._id; },
+      set id(v) { this._id = String(v || ''); if (this._id) elements.set(this._id, el); },
+      _html: '',
+      get innerHTML() { return this._html; },
+      set innerHTML(val) {
+        this._html = String(val || '');
+        for (const m of this._html.matchAll(/<([a-z0-9]+)[^>]*\bid="([^"]+)"/gi)) {
+          if (!elements.has(m[2])) makeEl(m[1], m[2]);
+        }
+      },
+      className: '', textContent: '', title: '', value: '', hidden: false, disabled: false,
+      muted: false, autoplay: false, playsInline: false, paused: false, srcObject: null,
+      offsetWidth: 280, offsetHeight: 208,
+      children: [], dataset: {},
+      style: { left: '', top: '', right: '', bottom: '', setProperty() {}, removeProperty() {} },
+      classList: {
+        _set: new Set(),
+        add(...cs) { cs.forEach(c => this._set.add(c)); },
+        remove(...cs) { cs.forEach(c => this._set.delete(c)); },
+        toggle(c, on) { if (on === undefined ? !this._set.has(c) : on) this._set.add(c); else this._set.delete(c); },
+        contains(c) { return this._set.has(c); }
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      closest(sel) {
+        const tags = sel.split(',').map(s => s.trim().toUpperCase());
+        return tags.includes(this.tagName) ? this : null;
+      },
+      getBoundingClientRect() {
+        const l = parseFloat(this.style.left);
+        const t = parseFloat(this.style.top);
+        return {
+          left: Number.isFinite(l) ? l : (sandbox.innerWidth - this.offsetWidth - 18),
+          top: Number.isFinite(t) ? t : (sandbox.innerHeight - this.offsetHeight - 18),
+          width: this.offsetWidth,
+          height: this.offsetHeight
+        };
+      },
+      remove() {
+        if (this._id && elements.get(this._id) === this) elements.delete(this._id);
+        if (this.parentNode && Array.isArray(this.parentNode.children)) {
+          this.parentNode.children = this.parentNode.children.filter(c => c !== this);
+        }
+      },
+      appendChild(ch) { if (ch) { this.children.push(ch); ch.parentNode = this; if (ch.id) elements.set(ch.id, ch); } return ch; },
+      play: async () => {}, pause() {},
+      addEventListener(ev, fn) { if (!listeners.has(ev)) listeners.set(ev, new Set()); listeners.get(ev).add(fn); },
+      removeEventListener(ev, fn) { if (listeners.has(ev)) listeners.get(ev).delete(fn); },
+      dispatch(ev, payload) { if (listeners.has(ev)) for (const fn of [...listeners.get(ev)]) fn(payload); },
+      querySelector(sel) { return sel.startsWith('#') ? (elements.get(sel.slice(1)) || null) : null; },
+      querySelectorAll() { return []; }
+    };
+    if (id) elements.set(id, el);
+    return el;
+  };
+
+  const bodyEl = makeEl('body', 'body');
+  makeEl('div', 'km'); makeEl('div', 'main');
+
+  const pendingStateReqs = [];
+  let micTrack = null;
+
+  const sandbox = {
+    console, setTimeout, clearTimeout, setInterval: () => 0, clearInterval: () => {},
+    AbortController, TextDecoder, URL, URLSearchParams,
+    MediaStream: FakeMediaStream,
+    innerWidth: 1200,
+    innerHeight: 800,
+    CSS: { escape: (s) => String(s) },
+    fetch: (url, opts) => new Promise((resolve) => {
+      if (String(url).includes('/api/message/conf/state')) {
+        const body = JSON.parse(opts.body || '{}');
+        pendingStateReqs.push({
+          body,
+          resolve: () => resolve({
+            ok: true,
+            json: async () => ({
+              self: { userId: 'stu_1', fio: 'Алина', role: 'student', micOn: body.micOn, camOn: false, screenOn: false, handRaised: false, joinedAt: 2 }
+            })
+          })
+        });
+        return;
+      }
+      resolve({ ok: true, json: async () => ({ ok: true }) });
+    }),
+    localStorage: { _m: {}, getItem(k) { return this._m[k] || null; }, setItem(k, v) { this._m[k] = String(v); }, removeItem(k) { delete this._m[k]; } },
+    sessionStorage: { _m: {}, getItem(k) { return this._m[k] || null; }, setItem(k, v) { this._m[k] = String(v); } },
+    navigator: {
+      mediaDevices: {
+        getUserMedia: async () => {
+          micTrack = new FakeTrack('aud-pip-1', 'audio');
+          return new FakeMediaStream([micTrack]);
+        },
+        enumerateDevices: async () => []
+      }
+    },
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    location: { origin: 'http://127.0.0.1', hostname: '127.0.0.1', pathname: '/ku-message/', href: 'http://127.0.0.1/ku-message/', hash: '#/' },
+    history: { replaceState() {} },
+    document: {
+      title: '', visibilityState: 'visible', activeElement: null,
+      documentElement: { dataset: {}, lang: 'ru' },
+      body: bodyEl,
+      createElement: (tag) => makeEl(tag),
+      getElementById: (id) => elements.get(id) || null,
+      querySelector: () => null, querySelectorAll: () => [],
+      addEventListener() {}, removeEventListener() {}
+    },
+    addEventListener(ev, fn) { if (!winListeners.has(ev)) winListeners.set(ev, new Set()); winListeners.get(ev).add(fn); },
+    removeEventListener(ev, fn) { if (winListeners.has(ev)) winListeners.get(ev).delete(fn); },
+    dispatchWindow(ev, payload) { if (winListeners.has(ev)) for (const fn of [...winListeners.get(ev)]) fn(payload); }
+  };
+  sandbox.window = sandbox; sandbox.self = sandbox;
+  vm.createContext(sandbox);
+  for (const rel of ['public/i18n.js', 'ku-message/core.js']) {
+    vm.runInContext(fs.readFileSync(path.join(root, rel), 'utf8'), sandbox, { filename: rel });
+  }
+  const confCode = fs.readFileSync(path.join(root, 'ku-message/conference.js'), 'utf8')
+    .replace('window.KUConf = {', 'window.__cfPip = { C, updateMiniBar, setMic };\n  window.KUConf = {');
+  vm.runInContext(confCode, sandbox, { filename: 'ku-message/conference.js' });
+
+  vm.runInContext(`
+    M.token = 'tok';
+    M.user = { id: 'stu_1', fio: 'Алина', role: 'student' };
+    window.__cfPip.C.joined = true;
+    window.__cfPip.C.activeId = 'c_pip';
+    window.__cfPip.C.viewedId = null;
+    window.__cfPip.C.micOn = false;
+    window.__cfPip.C.room = {
+      id: 'c_pip', ch: 's:math', title: 'Лекция', subjectTitle: 'Математика',
+      teacherId: 'tch_1', teacherFio: 'Преподаватель', mode: 'video', status: 'live',
+      participantCount: 2,
+      participants: [
+        { userId: 'tch_1', fio: 'Преподаватель', role: 'teacher', micOn: true, camOn: false, screenOn: false, handRaised: false, joinedAt: 1 },
+        { userId: 'stu_1', fio: 'Алина', role: 'student', micOn: false, camOn: false, screenOn: false, handRaised: false, joinedAt: 2 }
+      ]
+    };
+    window.__cfPip.updateMiniBar();
+  `, sandbox);
+
+  const pip = elements.get('cfMiniBar');
+  assert.ok(pip, 'minimized conference must render #cfMiniBar');
+  const micBtn = elements.get('cfMiniMic');
+  assert.equal(micBtn.getAttribute('aria-pressed'), 'false', 'mic starts muted');
+  assert.match(micBtn.className, /\boff\b/);
+
+  // 1. Свободное перетаскивание квадратика мышью/касанием в любое место экрана
+  const mediaEl = elements.get('cfPipOpen');
+  pip.dispatch('pointerdown', { button: 0, pointerId: 1, clientX: 950, clientY: 600, target: mediaEl });
+  sandbox.dispatchWindow('pointermove', { pointerId: 1, clientX: 150, clientY: 120, cancelable: true, preventDefault() {} });
+  assert.equal(pip.classList.contains('is-dragging'), true, 'dragging state class must be active while moving');
+  sandbox.dispatchWindow('pointerup', { pointerId: 1, clientX: 150, clientY: 120 });
+  assert.equal(pip.classList.contains('is-dragging'), false, 'dragging state class must clear on pointerup');
+  assert.equal(pip.style.left, '102px', 'PiP x position must move by drag delta');
+  assert.equal(pip.style.top, '94px', 'PiP y position must move by drag delta');
+  assert.equal(pip.style.right, 'auto');
+  assert.equal(pip.style.bottom, 'auto');
+
+  // Сразу после перетаскивания случайный click НЕ разворачивает конференцию
+  mediaEl.onclick();
+  assert.equal(sandbox.location.hash, '#/', 'releasing drag must not accidentally reopen conference');
+
+  // Позиция сохраняется в localStorage
+  const saved = JSON.parse(sandbox.localStorage.getItem('ku_conf_pip_pos'));
+  assert.deepEqual(saved, { x: 102, y: 94 });
+
+  // 2. Ограничение внутри границ экрана (clamping) + перерасчёт при resize
+  pip.dispatch('pointerdown', { button: 0, pointerId: 2, clientX: 120, clientY: 120, target: mediaEl });
+  sandbox.dispatchWindow('pointermove', { pointerId: 2, clientX: -500, clientY: -500, cancelable: true, preventDefault() {} });
+  sandbox.dispatchWindow('pointerup', { pointerId: 2, clientX: -500, clientY: -500 });
+  assert.equal(pip.style.left, '8px', 'PiP must clamp at left viewport edge');
+  assert.equal(pip.style.top, '8px', 'PiP must clamp at top viewport edge');
+
+  pip.dispatch('pointerdown', { button: 0, pointerId: 3, clientX: 20, clientY: 20, target: mediaEl });
+  sandbox.dispatchWindow('pointermove', { pointerId: 3, clientX: 5000, clientY: 5000, cancelable: true, preventDefault() {} });
+  sandbox.dispatchWindow('pointerup', { pointerId: 3, clientX: 5000, clientY: 5000 });
+  assert.equal(pip.style.left, '912px', 'PiP must clamp at right viewport edge');
+  assert.equal(pip.style.top, '584px', 'PiP must clamp at bottom viewport edge');
+
+  sandbox.innerWidth = 500;
+  sandbox.innerHeight = 400;
+  sandbox.dispatchWindow('resize', {});
+  assert.equal(pip.style.left, '212px', 'window resize must re-clamp PiP inside narrower viewport');
+  assert.equal(pip.style.top, '184px', 'window resize must re-clamp PiP inside shorter viewport');
+
+  // 3. Позиция восстанавливается при повторном сворачивании конференции
+  sandbox.innerWidth = 1200;
+  sandbox.innerHeight = 800;
+  sandbox.location.hash = '#/conf/c_pip';
+  vm.runInContext('window.__cfPip.C.viewedId = "c_pip"; window.__cfPip.updateMiniBar();', sandbox);
+  assert.equal(elements.get('cfMiniBar'), undefined, 'returning to conference must remove PiP');
+
+  sandbox.location.hash = '#/';
+  vm.runInContext('window.__cfPip.C.viewedId = null; window.__cfPip.updateMiniBar();', sandbox);
+  const pip2 = elements.get('cfMiniBar');
+  assert.ok(pip2, 'minimizing again must recreate PiP');
+  assert.equal(pip2.style.left, '912px', 'recreated PiP must restore saved position');
+  assert.equal(pip2.style.top, '584px', 'recreated PiP must restore saved position');
+
+  // 4. Нажатие на кнопку микрофона НЕ запускает перетаскивание и мгновенно переключает микрофон без гонок
+  const micBtn2 = elements.get('cfMiniMic');
+  pip2.dispatch('pointerdown', { button: 0, pointerId: 4, clientX: 950, clientY: 600, target: micBtn2 });
+  sandbox.dispatchWindow('pointermove', { pointerId: 4, clientX: 100, clientY: 100, cancelable: true, preventDefault() {} });
+  sandbox.dispatchWindow('pointerup', { pointerId: 4, clientX: 100, clientY: 100 });
+  assert.equal(pip2.style.left, '912px', 'pressing mic button must never drag PiP');
+
+  // Включаем микрофон прямо из PiP (не дожидаясь ответа сервера)
+  micBtn2.onclick({ stopPropagation() {} });
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(vm.runInContext('window.__cfPip.C.micOn', sandbox), true, 'mic must turn on immediately');
+  assert.equal(micTrack.enabled, true, 'audio track must be enabled');
+  assert.equal(micBtn2.getAttribute('aria-pressed'), 'true', 'PiP mic button must immediately reflect unmuted state');
+  assert.match(micBtn2.className, /\bon\b/);
+  assert.equal(pendingStateReqs.length, 1);
+
+  // Мгновенно выключаем микрофон, пока первый POST ещё в полёте
+  micBtn2.onclick({ stopPropagation() {} });
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(vm.runInContext('window.__cfPip.C.micOn', sandbox), false, 'mic must mute immediately even while previous sync is in flight');
+  assert.equal(micTrack.enabled, false, 'audio track must be disabled immediately');
+  assert.equal(micBtn2.getAttribute('aria-pressed'), 'false', 'PiP mic button must immediately reflect muted state');
+  assert.match(micBtn2.className, /\boff\b/);
+  assert.equal(pendingStateReqs.length, 2);
+
+  // Устаревший первый ответ (micOn: true) НЕ должен перетирать актуальное состояние (micOn: false)
+  pendingStateReqs[0].resolve();
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(vm.runInContext('window.__cfPip.C.micOn', sandbox), false, 'stale state sync response must not flip mic back on');
+  assert.equal(vm.runInContext('window.__cfPip.C.room.participants.find(p => p.userId === "stu_1").micOn', sandbox), false);
+  assert.equal(micBtn2.getAttribute('aria-pressed'), 'false');
+
+  pendingStateReqs[1].resolve();
+  await new Promise(r => setTimeout(r, 10));
+
+  // Кнопка «Развернуть» возвращает пользователя в конференцию
+  elements.get('cfMiniBack').onclick({ stopPropagation() {} });
+  assert.equal(sandbox.location.hash, '#/conf/c_pip', 'Expand button must navigate back to active conference');
+});
