@@ -517,6 +517,7 @@ function createConferences(ctx) {
         hadMic: Boolean(rec && rec.hadMic),
         hadCam: Boolean(rec && rec.hadCam),
         hadScreen: Boolean(rec && rec.hadScreen),
+        suspended: Boolean(r.bannedUsers && r.bannedUsers.has(base.userId)),
         handsRaised: rec ? (rec.handsRaised || 0) : 0,
         chatCount: rec ? (rec.chatCount || 0) : 0,
         reactionsCount: rec ? (rec.reactionsCount || 0) : 0
@@ -674,6 +675,15 @@ function createConferences(ctx) {
       r.allowStudentScreen ||
       (viewer && r.screenAllowedIds.has(viewer.id))
     );
+    const isBanned = Boolean(!isHost && viewer && r.bannedUsers && r.bannedUsers.has(viewer.id));
+    const bannedUsers = isHost && r.bannedUsers
+      ? [...r.bannedUsers.values()].map(b => ({
+          userId: b.userId,
+          fio: b.fio,
+          group: b.group || '',
+          bannedAt: b.bannedAt || 0
+        }))
+      : undefined;
     return {
       id: r.id,
       ch: r.ch,
@@ -694,6 +704,8 @@ function createConferences(ctx) {
       screenAllowedIds: [...r.screenAllowedIds],
       canShareScreen,
       isHost,
+      isBanned,
+      ...(bannedUsers ? { bannedUsers } : {}),
       createdAt: r.createdAt,
       endedAt: r.endedAt || 0,
       participantCount: participants.length,
@@ -953,6 +965,7 @@ function createConferences(ctx) {
         recordingStartedAt: 0,
         recording: null,
         screenAllowedIds: new Set(),
+        bannedUsers: new Map(),
         createdAt: Date.now(),
         endedAt: 0,
         peakParticipants: 0,
@@ -985,6 +998,9 @@ function createConferences(ctx) {
       const r = live.get(confId);
       if (!r || r.status !== 'live') return bad(res, 404, 'Конференция не найдена или уже завершена');
       if (!canAccessRoom(u, r)) return bad(res, 403, 'Нет доступа к этой конференции');
+      if (r.bannedUsers && r.bannedUsers.has(u.id)) {
+        return bad(res, 403, 'Преподаватель отстранил вас от этого занятия');
+      }
 
       const now = Date.now();
       const isHost = u.id === r.teacherId;
@@ -1151,6 +1167,42 @@ function createConferences(ctx) {
         }
         r.recordingActive = wantOn;
         r.recordingStartedAt = wantOn ? Date.now() : 0;
+      } else if (action === 'kick_user') {
+        if (!targetId) return bad(res, 400, 'Укажите участника');
+        if (targetId === r.teacherId) return bad(res, 400, 'Нельзя удалить организатора конференции');
+        const peer = r.peers.get(targetId);
+        if (!peer) return bad(res, 404, 'Участник не в конференции');
+        broadcast(r.id, 'force_kicked', { confId: r.id, by: u.fio, banned: false }, c => c.userId === targetId);
+        removePeer(r, targetId, 'kicked');
+      } else if (action === 'ban_user') {
+        if (!targetId) return bad(res, 400, 'Укажите участника');
+        if (targetId === r.teacherId) return bad(res, 400, 'Нельзя отстранить организатора конференции');
+        const peer = r.peers.get(targetId);
+        const att = r.attendance && r.attendance.get(targetId);
+        const db = getDB && getDB();
+        const dbUser = !peer && !att && db && Array.isArray(db.users)
+          ? db.users.find(x => x.id === targetId && x.role === 'student')
+          : null;
+        if (!peer && !att && !dbUser) return bad(res, 404, 'Участник не найден');
+        if (!r.bannedUsers) r.bannedUsers = new Map();
+        const banInfo = {
+          userId: targetId,
+          fio: (peer && peer.fio) || (att && att.fio) || displayNameOf(dbUser) || targetId,
+          group: (peer && peer.group) || (att && att.group) || (dbUser && dbUser.group) || '',
+          bannedAt: Date.now(),
+          bannedBy: u.fio
+        };
+        r.bannedUsers.set(targetId, banInfo);
+        r.screenAllowedIds.delete(targetId);
+        if (peer) {
+          broadcast(r.id, 'force_kicked', { confId: r.id, by: u.fio, banned: true }, c => c.userId === targetId);
+          removePeer(r, targetId, 'banned');
+        }
+        if (notifyUsers) notifyUsers([targetId], 'conf_update', { id: r.id, participantCount: r.peers.size, isBanned: true });
+      } else if (action === 'unban_user') {
+        if (!targetId) return bad(res, 400, 'Укажите участника');
+        if (r.bannedUsers) r.bannedUsers.delete(targetId);
+        if (notifyUsers) notifyUsers([targetId], 'conf_update', { id: r.id, participantCount: r.peers.size, isBanned: false });
       } else {
         return bad(res, 400, 'Неизвестное действие');
       }
@@ -1285,6 +1337,9 @@ function createConferences(ctx) {
       const r = live.get(confId);
       if (!r || r.status !== 'live') return bad(res, 404, 'Конференция не найдена или завершена');
       if (!canAccessRoom(u, r)) return bad(res, 403, 'Нет доступа к этой конференции');
+      if (r.bannedUsers && r.bannedUsers.has(u.id)) {
+        return bad(res, 403, 'Преподаватель отстранил вас от этого занятия');
+      }
 
       res.writeHead(200, {
         'Content-Type': 'text/event-stream; charset=utf-8',

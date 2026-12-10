@@ -508,19 +508,6 @@ textarea.inp { resize: vertical; line-height: 1.5; }
 }
 .mv-media[hidden], .mv-load[hidden] { display: none; }
 .mv-load { font-size: 14px; color: rgba(248, 250, 252, .72); }
-.mv-side-nav {
-  position: absolute; top: 50%; transform: translateY(-50%); z-index: 3;
-  width: 44px; height: 44px; border-radius: 50%;
-  border: 1px solid rgba(255, 255, 255, .16);
-  background: rgba(18, 23, 33, .76); color: #f8fafc;
-  display: inline-flex; align-items: center; justify-content: center;
-  cursor: pointer; transition: background .15s, opacity .15s, transform .1s;
-}
-.mv-side-nav:hover:not(:disabled) { background: rgba(255, 255, 255, .2); }
-.mv-side-nav:disabled { opacity: .25; cursor: default; }
-.mv-side-nav.prev { left: 14px; }
-.mv-side-nav.next { right: 14px; }
-.mv-side-nav svg { width: 22px; height: 22px; }
 
 .mv-bottom {
   flex-shrink: 0;
@@ -562,7 +549,6 @@ textarea.inp { resize: vertical; line-height: 1.5; }
   .mv-dl { padding: 0 12px; height: 38px; font-size: 13px; }
   .mv-close { width: 38px; height: 38px; }
   .mv-stage { padding: 6px 10px; }
-  .mv-side-nav { display: none; }
   .mv-bottom { padding: 8px 10px max(12px, env(safe-area-inset-bottom)); gap: 8px; }
   .mv-thumb { width: 46px; height: 46px; border-radius: 9px; }
 }
@@ -730,8 +716,6 @@ textarea.inp { resize: vertical; line-height: 1.5; }
 .cf-speak-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: #34d399; flex-shrink: 0; box-shadow: 0 0 0 3px rgba(52, 211, 153, .28); animation: cfPulse 1.3s infinite; }
 .cf-stage-acts { pointer-events: auto; display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
 .cf-stage-chip { display: inline-flex; align-items: center; gap: 6px; height: 34px; padding: 0 12px; border-radius: 999px; border: 1px solid rgba(255, 255, 255, .22); background: var(--accent); color: var(--accent-ink); font-size: 12px; font-weight: 700; cursor: pointer; white-space: nowrap; transition: opacity .15s, background .15s, transform .1s; }
-.cf-stage-chip.cf-stage-grid-btn { background: rgba(13, 16, 22, .84); color: #f8fafc; border-color: rgba(255, 255, 255, .22); }
-.cf-stage-chip.cf-stage-grid-btn:hover { background: rgba(255, 255, 255, .18); opacity: 1; }
 .cf-stage-chip:hover { opacity: .92; }
 .cf-stage-chip:active { transform: scale(.96); }
 .cf-stage-chip[hidden] { display: none; }
@@ -755,6 +739,8 @@ textarea.inp { resize: vertical; line-height: 1.5; }
 .cf-stage-video.is-ready { opacity: 1; }
 .cf-stage-video.mirror { transform: scaleX(-1); }
 .cf-stage-ph { position: relative; z-index: 2; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; padding: 52px 20px 20px; text-align: center; color: #eef2f7; max-width: 100%; }
+.cf-stage-ph .ava.xxl { transition: box-shadow .2s; }
+.cf-stage.is-speaking .cf-stage-ph .ava.xxl { box-shadow: 0 0 0 4px color-mix(in srgb, var(--ok) 40%, transparent), 0 0 0 12px color-mix(in srgb, var(--ok) 14%, transparent); animation: cfSpeakWave 1.4s ease-out infinite; }
 .cf-stage-ph b { font-size: 16px; line-height: 1.25; }
 .cf-stage-ph small { font-size: 13px; color: rgba(238, 242, 247, .72); }
 .cf-zoom-pill { position: absolute; right: 12px; bottom: 12px; z-index: 4; padding: 6px 12px; border-radius: 999px; border: 1px solid rgba(255, 255, 255, .2); background: rgba(13, 16, 22, .86); color: #f8fafc; font-size: 12px; font-weight: 700; cursor: pointer; transition: background .14s, transform .1s; }
@@ -958,15 +944,8 @@ textarea.inp { resize: vertical; line-height: 1.5; }
   min-width: 0;
   flex: 1;
   padding: 2px 4px;
-  border: 0;
-  border-radius: 8px;
-  background: transparent;
   color: var(--text);
-  cursor: pointer;
-  text-align: left;
-  transition: background .14s;
 }
-.cf-fo-main:hover { background: var(--hover); }
 .cf-fo-avas { display: inline-flex; align-items: center; flex-shrink: 0; }
 .cf-fo-avas .ava.xs {
   width: 24px;
@@ -1112,8 +1091,6 @@ textarea.inp { resize: vertical; line-height: 1.5; }
 .cf-drawer-host.open { width: 328px; }
 .cf-drawer { width: 328px; height: 100%; border-left: 1px solid var(--line); background: var(--panel); color: var(--text); display: flex; flex-direction: column; min-height: 0; }
 .cf-drawer-h { display: flex; align-items: center; justify-content: space-between; padding: 12px 14px; border-bottom: 1px solid var(--line); font-size: 14px; }
-.cf-mod-box { padding: 10px 14px; border-bottom: 1px solid var(--line); display: flex; flex-direction: column; gap: 8px; background: var(--hover); }
-.cf-mod-btns { display: flex; flex-direction: column; gap: 6px; }
 .cf-mod-sw { display: flex; align-items: center; gap: 8px; font-size: 12.5px; font-weight: 600; cursor: pointer; }
 .cf-mod-sw input { width: 16px; height: 16px; accent-color: var(--accent); }
 .cf-drawer-b { flex: 1; min-height: 0; overflow: auto; padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; }
@@ -1132,6 +1109,15 @@ textarea.inp { resize: vertical; line-height: 1.5; }
 .cf-p-st svg { width: 16px; height: 16px; }
 .cf-p-acts { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
 .cf-p-acts .ib.on { color: var(--accent); background: var(--accent-soft); }
+.cf-p-acts .cf-p-kick:hover { color: var(--warn); background: color-mix(in srgb, var(--warn) 14%, transparent); }
+.cf-p-acts .cf-p-ban { color: var(--danger); }
+.cf-p-acts .cf-p-ban:hover { background: color-mix(in srgb, var(--danger) 14%, transparent); }
+.cf-banned-box { margin-top: 8px; padding: 8px; border-radius: 12px; background: color-mix(in srgb, var(--danger) 7%, transparent); border: 1px solid color-mix(in srgb, var(--danger) 28%, transparent); display: flex; flex-direction: column; gap: 4px; }
+.cf-banned-box-h { display: flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 700; color: var(--danger); padding: 2px 6px 4px; }
+.cf-banned-box-h svg { width: 14px; height: 14px; flex-shrink: 0; }
+.cf-p-unban-btn { height: 28px; padding: 0 10px; border-radius: 999px; font-size: 11.5px; font-weight: 700; }
+.cf-lobby-banned { display: flex; align-items: center; gap: 10px; padding: 12px 14px; border-radius: 12px; background: color-mix(in srgb, var(--danger) 11%, transparent); border: 1px solid color-mix(in srgb, var(--danger) 35%, transparent); color: var(--danger); font-size: 13.5px; font-weight: 600; line-height: 1.4; }
+.cf-lobby-banned svg { width: 20px; height: 20px; flex-shrink: 0; }
 .cf-p-lower-btn {
   height: 30px; padding: 0 10px; gap: 4px; border-radius: 999px;
   background: rgba(245, 158, 11, .16); border-color: rgba(245, 158, 11, .45);
@@ -1918,6 +1904,7 @@ textarea.inp { resize: vertical; line-height: 1.5; }
 .cf-act-tag svg { width: 14px; height: 14px; }
 .cf-act-tag.hand { background: rgba(245, 158, 11, .16); color: #b45309; }
 :root[data-mode="dark"] .cf-act-tag.hand { color: #fbbf24; }
+.cf-act-tag.danger { background: color-mix(in srgb, var(--danger) 14%, transparent); color: var(--danger); }
 
 .cf-rep-chat-tog {
   display: flex; align-items: center; justify-content: space-between; width: 100%;

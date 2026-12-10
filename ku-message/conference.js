@@ -65,6 +65,7 @@
     handRaised: false,
     activeSpeakerId: '',
     lastSpeakerId: '',
+    liveTalkerId: '',
     audioStream: null,
     camStream: null,
     screenStream: null,
@@ -79,9 +80,12 @@
     speaking: new Set(),
     voiceLevels: new Map(),
     speakingSince: new Map(),
-    remoteDcVoice: new Map(),    // peerId -> { on, lvl, at }
-    remoteStatsVoice: new Map(), // peerId -> { lvl, at, prevEnergy, prevDur }
+    remoteDcVoice: new Map(),    // peerId -> { on, lvl, at, seq }
+    remoteStatsVoice: new Map(), // peerId -> { lvl, at, byId }
+    localStatsVoice: null,       // { lvl, at, byId }
     lastDcSpkSent: { on: false, at: 0 },
+    dcSpkSeq: 0,
+    voicePollAt: 0,
     analysers: new Map(),
     audioCtx: null,
     speakerHoldUntil: 0,
@@ -134,6 +138,9 @@
 
   function updatePref(patch, opts) {
     C.prefs = Object.assign({}, C.prefs, patch);
+    if (patch && Object.prototype.hasOwnProperty.call(patch, 'viewMode')) {
+      C.pinnedId = '';
+    }
     savePrefs();
     applyConfPrefs();
     if (opts && opts.reapplyMedia) {
@@ -160,6 +167,13 @@
     }
   }
 
+  function resumeAudioCtx(ctx) {
+    if (!ctx || ctx.state === 'running' || ctx.state === 'closed') return;
+    if (typeof ctx.resume === 'function') {
+      try { ctx.resume().catch(() => {}); } catch {}
+    }
+  }
+
   function playHandChime() {
     try {
       const shared = getSharedAudioContext();
@@ -168,7 +182,7 @@
         return AC ? new AC() : null;
       })();
       if (!ctx) return;
-      if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+      resumeAudioCtx(ctx);
       const now = ctx.currentTime;
       const playTone = (freq, start, dur) => {
         const osc = ctx.createOscillator();
@@ -421,7 +435,10 @@
 
   /* ============================== Захват медиа с надёжным fallback ============================== */
   async function acquireMic(forceDeviceId) {
-    if (!forceDeviceId && liveTrack(C.audioStream, 'audio')) return true;
+    if (!forceDeviceId && liveTrack(C.audioStream, 'audio')) {
+      if (M && M.user && M.user.id) attachVoiceMonitor(M.user.id, C.audioStream);
+      return true;
+    }
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return false;
     const devId = forceDeviceId !== undefined ? forceDeviceId : C.selectedMicId;
     const audioBase = {
@@ -1133,6 +1150,7 @@
                 if (s.hadScreen) acts.push(`<span class="cf-act-tag" title="${t('Показывал(а) экран')}">${svg('screen')}</span>`);
                 if (s.handsRaised > 0) acts.push(`<span class="cf-act-tag hand" title="${t('Поднимал(а) руку')}">✋ ${s.handsRaised}</span>`);
                 if (s.chatCount > 0) acts.push(`<span class="cf-act-tag" title="${t('Сообщения в чате')}">${svg('chat')} ${s.chatCount}</span>`);
+                if (s.suspended) acts.push(`<span class="cf-act-tag danger" title="${t('Отстранён от занятия')}">${svg('ban')} ${t('Отстранён')}</span>`);
                 const stayLine = isAbs
                   ? `<span class="muted">${t('Не подключался к встрече')}</span>`
                   : `<span>${esc(fmtDurHuman(s.totalMs))} (${s.stayPct}%)</span> · <span class="muted">${esc(timeOf(s.firstJoinedAt))}–${esc(timeOf(s.lastLeftAt))}</span>${s.joinCount > 1 ? ` · <span class="muted">${s.joinCount} ${t('подкл.')}</span>` : ''}`;
@@ -1377,10 +1395,17 @@
               </div>
             ` : ''}
 
-            <button type="button" class="btn pri wide cf-join-btn" id="cfJoinNowBtn">
-              ${svg('video')}<span>${t('Присоединиться')}</span>
-            </button>
-            <p class="cf-pre-hint">${t('Камера и микрофон не обязательны — их можно включить или выключить прямо во время эфира (M / V).')}</p>
+            ${room.isBanned ? `
+              <div class="cf-lobby-banned" id="cfBannedNotice" role="alert">
+                ${svg('ban')}
+                <span>${t('Преподаватель отстранил вас от этого занятия')}</span>
+              </div>
+            ` : `
+              <button type="button" class="btn pri wide cf-join-btn" id="cfJoinNowBtn">
+                ${svg('video')}<span>${t('Присоединиться')}</span>
+              </button>
+              <p class="cf-pre-hint">${t('Камера и микрофон не обязательны — их можно включить или выключить прямо во время эфира (M / V).')}</p>
+            `}
           </div>
         </div>
       </div>
@@ -1450,7 +1475,8 @@
       }
     };
 
-    main.querySelector('#cfJoinNowBtn').onclick = () => joinConference(room.id);
+    const joinBtn = main.querySelector('#cfJoinNowBtn');
+    if (joinBtn) joinBtn.onclick = () => joinConference(room.id);
   }
 
   /* ============================== Подключение к эфиру ============================== */
@@ -1463,7 +1489,7 @@
       C.viewedId = confId;
       try {
         const sharedCtx = getSharedAudioContext();
-        if (sharedCtx && sharedCtx.state === 'suspended') sharedCtx.resume().catch(() => {});
+        resumeAudioCtx(sharedCtx);
       if (C.preCam && C.preCamStream && liveTrack(C.preCamStream, 'video')) {
         C.camStream = C.preCamStream;
         C.preCamStream = null;
@@ -1605,9 +1631,13 @@
     C.speakingSince.clear();
     C.remoteDcVoice.clear();
     C.remoteStatsVoice.clear();
+    C.localStatsVoice = null;
     C.lastDcSpkSent = { on: false, at: 0 };
+    C.dcSpkSeq = 0;
+    C.voicePollAt = 0;
     C.activeSpeakerId = '';
     C.lastSpeakerId = '';
+    C.liveTalkerId = '';
     C.speakerHoldUntil = 0;
 
     if (!skipServerLeave && prevId && M && M.token) {
@@ -1782,6 +1812,23 @@
     C.room.screenSharerId = list.find(p => p.screenOn)?.userId || '';
   }
 
+  function clearPeerVoiceState(uid, keepSpeakerHistory) {
+    if (!uid) return;
+    C.speaking.delete(uid);
+    C.speakingSince.delete(uid);
+    C.remoteDcVoice.delete(uid);
+    C.remoteStatsVoice.delete(uid);
+    if (keepSpeakerHistory) {
+      C.voiceLevels.set(uid, 0);
+    } else {
+      C.voiceLevels.delete(uid);
+      if (C.activeSpeakerId === uid) C.activeSpeakerId = '';
+      if (C.lastSpeakerId === uid) C.lastSpeakerId = '';
+      if (C.liveTalkerId === uid) C.liveTalkerId = '';
+      if (C.pinnedId === uid || C.pinnedId === 'screen:' + uid) C.pinnedId = '';
+    }
+  }
+
   function onSseEvent(ev, d) {
     if (!C.joined || !C.room) return;
     if (ev === 'connected' && d.room) {
@@ -1795,7 +1842,18 @@
           C.remoteCam.delete(uid);
           C.remoteScreen.delete(uid);
           removeAnalyser(uid);
+          clearPeerVoiceState(uid, false);
         }
+      }
+      for (const uid of [...C.speaking, ...C.voiceLevels.keys(), ...C.remoteDcVoice.keys(), ...C.remoteStatsVoice.keys()]) {
+        if (!aliveIds.has(uid)) clearPeerVoiceState(uid, false);
+      }
+      if (C.activeSpeakerId && !aliveIds.has(C.activeSpeakerId)) C.activeSpeakerId = '';
+      if (C.lastSpeakerId && !aliveIds.has(C.lastSpeakerId)) C.lastSpeakerId = '';
+      if (C.liveTalkerId && !aliveIds.has(C.liveTalkerId)) C.liveTalkerId = '';
+      if (C.pinnedId) {
+        const pinUid = C.pinnedId.startsWith('screen:') ? C.pinnedId.slice(7) : C.pinnedId;
+        if (!aliveIds.has(pinUid)) C.pinnedId = '';
       }
       for (const p of C.room.participants || []) {
         if (p.userId === M.user.id) continue;
@@ -1829,14 +1887,7 @@
       C.remoteCam.delete(d.userId);
       C.remoteScreen.delete(d.userId);
       removeAnalyser(d.userId);
-      C.speaking.delete(d.userId);
-      C.voiceLevels.delete(d.userId);
-      C.speakingSince.delete(d.userId);
-      C.remoteDcVoice.delete(d.userId);
-      C.remoteStatsVoice.delete(d.userId);
-      if (C.activeSpeakerId === d.userId) C.activeSpeakerId = '';
-      if (C.lastSpeakerId === d.userId) C.lastSpeakerId = '';
-      if (C.pinnedId === d.userId || C.pinnedId === 'screen:' + d.userId) C.pinnedId = '';
+      clearPeerVoiceState(d.userId, false);
       C.room.participants = (C.room.participants || []).filter(p => p.userId !== d.userId);
       C.room.participantCount = C.room.participants.length;
       C.room.screenSharerId = C.room.participants.find(p => p.screenOn)?.userId || '';
@@ -1860,9 +1911,7 @@
         C.pinnedId = '';
       }
       if (d.peer.micOn === false) {
-        C.speaking.delete(d.peer.userId);
-        C.remoteDcVoice.delete(d.peer.userId);
-        C.voiceLevels.set(d.peer.userId, 0);
+        clearPeerVoiceState(d.peer.userId, true);
       }
       if (d.peer.userId !== M.user.id) {
         const prevEntry = C.peers.get(d.peer.userId);
@@ -1913,6 +1962,11 @@
         stopScreenShare(true);
         toast(t('Демонстрация экрана остановлена'));
       }
+      return;
+    }
+    if (ev === 'force_kicked') {
+      toast(t(d && d.banned ? 'Преподаватель отстранил вас от этого занятия' : 'Преподаватель удалил вас из конференции'), true);
+      leaveConference(false, true);
       return;
     }
     if (ev === 'conf_chat' && d.message) {
@@ -2072,7 +2126,11 @@
 
   function hasUnnegotiatedLocalSender(entry) {
     const pc = entry && entry.pc;
-    if (!pc || pc.signalingState !== 'stable' || typeof pc.getTransceivers !== 'function') return false;
+    if (!pc || pc.signalingState !== 'stable') return false;
+    if (!entry.polite && entry.dc && entry.dc.readyState === 'connecting' && pc.sctp == null) {
+      return true;
+    }
+    if (typeof pc.getTransceivers !== 'function') return false;
     const senders = [entry.audioSender, entry.camSender, entry.screenSender].filter(s => s && s.track && s.track.readyState === 'live');
     if (!senders.length) return false;
     const txs = pc.getTransceivers();
@@ -2363,10 +2421,22 @@
     try { msg = JSON.parse(raw); } catch { return; }
     if (!msg || typeof msg !== 'object') return;
     if (msg.t === 'spk') {
+      const prev = C.remoteDcVoice.get(peerId);
+      const seq = Number.isFinite(Number(msg.seq)) ? Number(msg.seq) : null;
+      if (seq !== null && prev && typeof prev.seq === 'number' && seq < prev.seq) return;
       const on = Boolean(msg.on);
       const num = Number(msg.lvl);
       const lvl = Number.isFinite(num) ? Math.min(1, Math.max(0, num)) : (on ? 0.2 : 0);
-      C.remoteDcVoice.set(peerId, { on, lvl: on ? Math.max(lvl, 0.08) : 0, at: Date.now() });
+      C.remoteDcVoice.set(peerId, {
+        on,
+        lvl: on ? Math.max(lvl, 0.08) : 0,
+        at: Date.now(),
+        seq: seq !== null ? seq : (prev && typeof prev.seq === 'number' ? prev.seq : 0)
+      });
+      if (!on) {
+        const st = C.remoteStatsVoice.get(peerId);
+        if (st) st.lvl = 0;
+      }
       return;
     }
     if (msg.t === 'resync') {
@@ -2376,8 +2446,24 @@
 
   function attachDataChannel(peerId, entry, dc) {
     if (!entry || !dc) return;
+    if (entry.dc && entry.dc !== dc && entry.dc.readyState === 'open' && dc.readyState !== 'open') return;
     entry.dc = dc;
     dc.onmessage = (e) => handlePeerDataMessage(peerId, entry, e && e.data);
+    dc.onopen = () => {
+      if (!C.joined || entry.dc !== dc || !M || !M.user) return;
+      if (C.micOn && C.speaking.has(M.user.id) && typeof dc.send === 'function') {
+        const curLvl = C.voiceLevels.get(M.user.id) || 0.12;
+        C.dcSpkSeq = (C.dcSpkSeq || 0) + 1;
+        try {
+          dc.send(JSON.stringify({
+            t: 'spk',
+            on: true,
+            lvl: Math.round(Math.min(1, Math.max(0.08, curLvl)) * 100) / 100,
+            seq: C.dcSpkSeq
+          }));
+        } catch {}
+      }
+    };
     dc.onclose = () => { if (entry.dc === dc) entry.dc = null; };
     dc.onerror = () => {};
   }
@@ -2386,12 +2472,14 @@
     const tNow = typeof now === 'number' ? now : Date.now();
     const isTalking = Boolean(talking && C.micOn);
     const prev = C.lastDcSpkSent || { on: false, at: 0 };
-    if (isTalking === prev.on && (!isTalking || tNow - prev.at < 300)) return;
+    if (isTalking === prev.on && (!isTalking || tNow - prev.at < 250)) return;
     C.lastDcSpkSent = { on: isTalking, at: tNow };
+    C.dcSpkSeq = (C.dcSpkSeq || 0) + 1;
     const payload = JSON.stringify({
       t: 'spk',
       on: isTalking,
-      lvl: isTalking ? Math.round(Math.min(1, Math.max(0.08, lvl || 0)) * 100) / 100 : 0
+      lvl: isTalking ? Math.round(Math.min(1, Math.max(0.08, lvl || 0)) * 100) / 100 : 0,
+      seq: C.dcSpkSeq
     });
     for (const entry of C.peers.values()) {
       const dc = entry && entry.dc;
@@ -2572,10 +2660,10 @@
       }
     };
 
-    // Инициатор открывает легковесный P2P DataChannel: гарантирует ICE заранее + мгновенно передаёт активного докладчика и resync!
+    // Инициатор открывает легковесный упорядоченный P2P DataChannel: гарантирует ICE заранее + надёжно передаёт активного докладчика и resync!
     if (!polite && typeof pc.createDataChannel === 'function') {
       try {
-        const dc = pc.createDataChannel('conf', { ordered: false, maxRetransmits: 0 });
+        const dc = pc.createDataChannel('conf', { ordered: true, maxRetransmits: 2 });
         attachDataChannel(peerId, entry, dc);
       } catch {
         try {
@@ -2612,6 +2700,7 @@
       const fresh = ensurePeer(sig.from);
       if (!fresh) return;
       if (fresh.negTimer) { clearTimeout(fresh.negTimer); fresh.negTimer = null; }
+      if (!fresh.polite && fresh.dc) fresh.pendingNegotiation = true;
       fresh.remotePcId = incomingPcId;
       sig._retriedReset = true;
       return processSignal(sig, fresh);
@@ -2785,7 +2874,7 @@
     try {
       if (on) {
         const sharedCtx = getSharedAudioContext();
-        if (sharedCtx && sharedCtx.state === 'suspended') sharedCtx.resume().catch(() => {});
+        resumeAudioCtx(sharedCtx);
         const okMic = await acquireMic();
         if (!okMic) {
           toast(t('Нет доступа к микрофону. Разрешите микрофон в браузере.'), true);
@@ -2797,7 +2886,10 @@
         if (C.audioStream) C.audioStream.getAudioTracks().forEach(tr => { tr.enabled = false; });
         C.micOn = false;
         C.speaking.delete(M.user.id);
+        C.speakingSince.delete(M.user.id);
         C.voiceLevels.set(M.user.id, 0);
+        C.localStatsVoice = null;
+        if (C.liveTalkerId === M.user.id) C.liveTalkerId = '';
         broadcastLocalVoice(false, 0, Date.now());
       }
       if (!fromServer) {
@@ -3106,7 +3198,8 @@
     if (sharer && activeScrVid) {
       drawRecCard(ctx, 0, 0, W, H, null, activeScrVid, 'contain');
       // Аккуратный PiP камеры докладчика/демонстрирующего в правом нижнем углу (пропорционально разрешению записи)
-      const spk = people.find(p => p.userId === C.activeSpeakerId && p.camOn) || (sharer.camOn ? sharer : null);
+      const recSpkId = (C.liveTalkerId && C.speaking.has(C.liveTalkerId)) ? C.liveTalkerId : C.activeSpeakerId;
+      const spk = people.find(p => p.userId === recSpkId && p.camOn) || (sharer.camOn ? sharer : null);
       if (spk) {
         const pipVid = document.querySelector(`video[data-cf-vid="${CSS.escape(spk.userId)}"]`);
         if (pipVid && !pipVid.hidden && pipVid.videoWidth > 0) {
@@ -3581,6 +3674,21 @@
         if (typeof res.room.recordingActive === 'boolean') C.room.recordingActive = res.room.recordingActive;
         if (typeof res.room.recordingStartedAt === 'number') C.room.recordingStartedAt = res.room.recordingStartedAt;
         if (typeof res.room.hasRecording === 'boolean') C.room.hasRecording = res.room.hasRecording;
+        if (Array.isArray(res.room.bannedUsers)) C.room.bannedUsers = res.room.bannedUsers;
+      }
+      if ((action === 'kick_user' || action === 'ban_user') && extra && extra.targetId) {
+        const tid = extra.targetId;
+        closePeer(tid);
+        C.remoteAudio.delete(tid);
+        removeRemoteAudioEl(tid);
+        C.remoteCam.delete(tid);
+        C.remoteScreen.delete(tid);
+        removeAnalyser(tid);
+        clearPeerVoiceState(tid, false);
+        C.room.participants = (C.room.participants || []).filter(p => p.userId !== tid);
+        C.room.participantCount = C.room.participants.length;
+        C.room.screenSharerId = C.room.participants.find(p => p.screenOn)?.userId || '';
+        syncRecAudioSources();
       }
       if (action === 'allow_student_screen') toast(t(extra.on ? 'Студентам разрешена демонстрация экрана' : 'Демонстрация экрана для студентов отключена'));
       else if (action === 'grant_screen') toast(t('Студенту разрешена демонстрация экрана'));
@@ -3589,6 +3697,9 @@
       else if (action === 'mute_user') toast(t('Микрофон участника выключен'));
       else if (action === 'lower_hand') toast(t('Рука участника опущена'));
       else if (action === 'lower_all_hands') toast(t('Все поднятые руки опущены'));
+      else if (action === 'kick_user') toast(t('Участник удалён из конференции'));
+      else if (action === 'ban_user') toast(t('Участник отстранён от занятия'));
+      else if (action === 'unban_user') toast(t('Ограничение снято — студент снова может войти'));
       patchActiveRoom();
     } catch (e) {
       toast(e.message, true);
@@ -3608,7 +3719,8 @@
       if (!ctx) return;
       const src = ctx.createMediaStreamSource(stream);
       const analyser = ctx.createAnalyser();
-      analyser.fftSize = 256;
+      // Окно 2048 сэмплов (~43 мс при 48 кГц) вместо 256 (5 мс) исключает ложные провалы между слогами
+      analyser.fftSize = 2048;
       src.connect(analyser);
       C.analysers.set(uid, {
         ctx,
@@ -3660,6 +3772,11 @@
     return 0;
   }
 
+  function scaleRtpAudioLevel(raw) {
+    if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0.002) return 0;
+    return Math.min(1, raw * 1.6);
+  }
+
   function sampleRemoteRtpAudioLevel(peerId) {
     const entry = C.peers.get(peerId);
     const pc = entry && entry.pc;
@@ -3689,46 +3806,70 @@
         }
       } catch {}
     }
-    return Math.min(1, Math.max(0, best));
+    return scaleRtpAudioLevel(best);
+  }
+
+  function computeStatsAudioLevel(reports, prevById) {
+    const nextById = new Map();
+    let bestLvl = 0;
+    for (const rep of reports) {
+      if (typeof rep.audioLevel === 'number') {
+        const scaled = scaleRtpAudioLevel(rep.audioLevel);
+        if (scaled > bestLvl) bestLvl = scaled;
+      }
+      if (typeof rep.totalAudioEnergy === 'number' && typeof rep.totalSamplesDuration === 'number') {
+        const key = String(rep.id || rep.ssrc || 'audio');
+        nextById.set(key, { energy: rep.totalAudioEnergy, dur: rep.totalSamplesDuration });
+        const prev = prevById && prevById.get(key);
+        if (prev && rep.totalSamplesDuration > prev.dur) {
+          const dE = Math.max(0, rep.totalAudioEnergy - prev.energy);
+          const dT = rep.totalSamplesDuration - prev.dur;
+          const rms = Math.sqrt(dE / dT);
+          const scaledRms = scaleRtpAudioLevel(rms);
+          if (scaledRms > bestLvl) bestLvl = scaledRms;
+        }
+      }
+    }
+    return { lvl: Math.min(1, Math.max(0, bestLvl)), byId: nextById };
   }
 
   // Асинхронный резервный замер уровня голоса через pc.getStats() (работает даже там, где Chromium AnalyserNode и getSynchronizationSources отдают 0!)
   function pollPeerAudioStats(now) {
     if (!C.joined || !C.peers.size) return;
+    const needLocalStats = Boolean(C.micOn && (!C.audioCtx || C.audioCtx.state !== 'running'));
+    let localStatsPolled = false;
     for (const [peerId, entry] of C.peers.entries()) {
       const pc = entry && entry.pc;
       if (!pc || typeof pc.getStats !== 'function' || pc.signalingState === 'closed') continue;
       const dcVoice = C.remoteDcVoice.get(peerId);
-      // Если по P2P DataChannel уже приходят свежие пакеты речи — getStats не нужен
-      if (dcVoice && now - dcVoice.at < 1200) continue;
+      const skipRemote = Boolean(dcVoice && now - dcVoice.at < 1200);
+      const captureLocal = Boolean(needLocalStats && !localStatsPolled);
+      if (skipRemote && !captureLocal) continue;
+      if (captureLocal) localStatsPolled = true;
       pc.getStats().then((stats) => {
         if (!C.joined || !stats || typeof stats.forEach !== 'function') return;
-        let bestLvl = 0;
-        let totalEnergy = null;
-        let totalDur = null;
+        const remoteReps = [];
+        const localReps = [];
         stats.forEach((rep) => {
-          if (!rep || rep.type !== 'inbound-rtp') return;
+          if (!rep) return;
           const kind = rep.kind || rep.mediaType;
           if (kind !== 'audio') return;
-          if (typeof rep.audioLevel === 'number' && rep.audioLevel > bestLvl) bestLvl = rep.audioLevel;
-          if (typeof rep.totalAudioEnergy === 'number' && typeof rep.totalSamplesDuration === 'number') {
-            totalEnergy = rep.totalAudioEnergy;
-            totalDur = rep.totalSamplesDuration;
+          if (!skipRemote && (rep.type === 'inbound-rtp' || (rep.type === 'track' && rep.remoteSource === true))) {
+            remoteReps.push(rep);
+          } else if (captureLocal && rep.type === 'media-source') {
+            localReps.push(rep);
           }
         });
-        const prev = C.remoteStatsVoice.get(peerId);
-        if (totalEnergy !== null && totalDur !== null && prev && typeof prev.prevEnergy === 'number' && totalDur > prev.prevDur) {
-          const dE = Math.max(0, totalEnergy - prev.prevEnergy);
-          const dT = totalDur - prev.prevDur;
-          const rms = Math.sqrt(dE / dT);
-          if (Number.isFinite(rms) && rms > bestLvl) bestLvl = Math.min(1, rms * 1.4);
+        if (!skipRemote) {
+          const prev = C.remoteStatsVoice.get(peerId);
+          const res = computeStatsAudioLevel(remoteReps, prev && prev.byId);
+          C.remoteStatsVoice.set(peerId, { lvl: res.lvl, at: Date.now(), byId: res.byId });
         }
-        C.remoteStatsVoice.set(peerId, {
-          lvl: Math.min(1, Math.max(0, bestLvl)),
-          at: Date.now(),
-          prevEnergy: totalEnergy,
-          prevDur: totalDur
-        });
+        if (captureLocal && localReps.length) {
+          const prevLoc = C.localStatsVoice;
+          const resLoc = computeStatsAudioLevel(localReps, prevLoc && prevLoc.byId);
+          C.localStatsVoice = { lvl: resLoc.lvl, at: Date.now(), byId: resLoc.byId };
+        }
       }).catch(() => {});
     }
   }
@@ -3738,8 +3879,14 @@
     const myId = M && M.user ? M.user.id : '';
     if (uid === myId) {
       if (!C.micOn) return 0;
-      if (C.audioCtx && C.audioCtx.state === 'suspended') C.audioCtx.resume().catch(() => {});
-      return sampleAnalyserLevel(C.analysers.get(uid));
+      if (!C.analysers.has(uid) && liveTrack(C.audioStream, 'audio')) {
+        attachVoiceMonitor(uid, C.audioStream);
+      }
+      resumeAudioCtx(C.audioCtx);
+      const ana = sampleAnalyserLevel(C.analysers.get(uid));
+      const locSt = C.localStatsVoice;
+      const stLvl = (locSt && now - locSt.at <= 1800) ? locSt.lvl : 0;
+      return Math.max(ana, stLvl);
     }
     const peerInfo = C.room && (C.room.participants || []).find(p => p.userId === uid);
     if (peerInfo && peerInfo.micOn === false) return 0;
@@ -3847,12 +3994,18 @@
       const missingScr = Boolean(p.screenOn && (!scrTr || scrTr.muted));
 
       // Проверяем случай Safari/iOS/Chromium, когда трек unmuted, но <video> застрял с videoWidth === 0
+      // Учитываем и плитку в сетке, и главную сцену #cfStageVideo (в режиме «Докладчик» плитка скрыта, а камера играет на сцене!)
       let decodeStalledVid = null;
       if (shell && !missingCam && camStream && p.camOn) {
-        const tile = document.querySelector(`[data-cf-tile="${CSS.escape(p.userId)}"]`);
-        const vid = tile && !tile.hidden && tile.querySelector(`video[data-cf-vid="${CSS.escape(p.userId)}"]`);
-        if (vid && vid.srcObject === camStream && typeof vid.videoWidth === 'number' && vid.videoWidth === 0) {
-          decodeStalledVid = vid;
+        const stVid = document.getElementById('cfStageVideo');
+        if (stVid && !stVid.hidden && stVid.srcObject === camStream && typeof stVid.videoWidth === 'number' && stVid.videoWidth === 0) {
+          decodeStalledVid = stVid;
+        } else {
+          const tile = document.querySelector(`[data-cf-tile="${CSS.escape(p.userId)}"]`);
+          const vid = tile && !tile.hidden && tile.querySelector(`video[data-cf-vid="${CSS.escape(p.userId)}"]`);
+          if (vid && vid.srcObject === camStream && typeof vid.videoWidth === 'number' && vid.videoWidth === 0) {
+            decodeStalledVid = vid;
+          }
         }
       }
       if (!decodeStalledVid && shell && !missingScr && scrStream && p.screenOn) {
@@ -3871,6 +4024,7 @@
           const st = decodeStalledVid.srcObject;
           decodeStalledVid.srcObject = null;
           decodeStalledVid.srcObject = st;
+          watchFirstVideoFrame(decodeStalledVid, true);
           if (typeof decodeStalledVid.play === 'function') decodeStalledVid.play().catch(() => {});
         }
         if ((missingCam || missingScr) && now - entry.videoStallSince >= 3500 && now - (entry.lastResyncAt || 0) >= 8000) {
@@ -3888,23 +4042,48 @@
     }
   }
 
+  function updateStageSpeakerBadge(stagePeer, isPinned) {
+    const stage = document.getElementById('cfStage');
+    const badge = document.getElementById('cfStageBadge');
+    if (!stagePeer) return;
+    const isLiveSpk = C.speaking.has(stagePeer.userId);
+    if (stage) stage.classList.toggle('is-speaking', isLiveSpk);
+    if (badge) {
+      const spkTag = isLiveSpk ? `<i class="cf-speak-dot" aria-hidden="true"></i>` : '';
+      const icName = isPinned ? 'pin' : (stagePeer.micOn === false ? 'micOff' : 'mic');
+      badge.innerHTML = `${spkTag}${svg(icName)} <span class="cf-sb-name"><b>${esc(stagePeer.fio)}</b>${isLiveSpk ? ` · ${t('Говорит')}` : (stagePeer.group ? ` (${esc(stagePeer.group)})` : '')}</span>`;
+    }
+  }
+
   function pollActiveSpeakers(nowOverride) {
     if (!C.joined || !M || !M.user) return;
     const now = typeof nowOverride === 'number' ? nowOverride : Date.now();
+    const prevPollAt = C.voicePollAt || 0;
+    const dt = (prevPollAt > 0 && now > prevPollAt) ? Math.max(16, Math.min(1000, now - prevPollAt)) : 300;
+    C.voicePollAt = now;
     const myId = M.user.id;
+    const participants = (C.room && C.room.participants) || [];
+    const activeIds = new Set();
     const uidSet = new Set();
-    for (const p of (C.room && C.room.participants) || []) {
-      if (p && p.userId) uidSet.add(p.userId);
+    let hasOthers = false;
+    for (const p of participants) {
+      if (p && p.userId) {
+        activeIds.add(p.userId);
+        uidSet.add(p.userId);
+        if (p.userId !== myId) hasOthers = true;
+      }
     }
     for (const uid of C.analysers.keys()) uidSet.add(uid);
     for (const uid of C.peers.keys()) uidSet.add(uid);
 
     if (typeof nowOverride !== 'number') {
       C.watchdogTick = (C.watchdogTick || 0) + 1;
-      if (C.watchdogTick % 3 === 0) pollPeerAudioStats(now);
-      if (C.watchdogTick % 10 === 0) checkStalledMedia(now);
+      if (C.watchdogTick % 4 === 0) pollPeerAudioStats(now);
+      if (C.watchdogTick % 20 === 0) checkStalledMedia(now);
     }
 
+    // Временное сглаживание: быстрая атака (1 тик) и плавный спад ~450 мс — короткие паузы между слогами не сбрасывают speakingSince!
+    const decay = Math.pow(0.20, dt / 300);
     let changed = false;
     let bestRemoteId = '';
     let bestRemoteLvl = 0;
@@ -3914,8 +4093,7 @@
     for (const uid of uidSet) {
       const raw = sampleVoiceLevel(uid, now);
       const prev = C.voiceLevels.get(uid) || 0;
-      // Быстрая атака и быстрый спад при тишине (~350–400 мс), чтобы докладчик переключался живо, но без мерцания между словами
-      const lvl = raw > prev ? (prev * 0.2 + raw * 0.8) : (prev * 0.18 + raw * 0.82);
+      const lvl = raw > prev ? (prev * 0.2 + raw * 0.8) : (prev * decay + raw * (1 - decay));
       C.voiceLevels.set(uid, lvl);
       const wasTalking = C.speaking.has(uid);
       // Гистерезис на нормализованной шкале [0..1]
@@ -3932,7 +4110,7 @@
       if (uid === myId) {
         myTalkingNow = nowTalking;
         if (nowTalking) localLvl = lvl;
-      } else if (nowTalking && lvl > bestRemoteLvl) {
+      } else if (nowTalking && activeIds.has(uid) && lvl > bestRemoteLvl) {
         bestRemoteLvl = lvl;
         bestRemoteId = uid;
       }
@@ -3941,70 +4119,102 @@
     // Мгновенно рассылаем свой статус речи всем собеседникам по P2P DataChannel (гарантирует работу «Докладчика» на всех браузерах!)
     broadcastLocalVoice(myTalkingNow, localLvl, now);
 
-    // Выбираем самого громкого говорящего прямо сейчас (если говорят удалённый и я — приоритет удалённому; если говорю только я — я докладчик)
-    const bestId = bestRemoteId || (localLvl > 0 ? myId : '');
+    // Глобальный говорящий прямо сейчас (включая меня — нужен для PiP записи)
+    C.liveTalkerId = bestRemoteId || (localLvl > 0 ? myId : '');
+
+    // Для главной сцены «Докладчик» (как в Zoom / Meet / Teams):
+    // когда в эфире есть другие участники, сцена НИКОГДА не подменяет собеседника твоей собственной камерой —
+    // твоя речь включает тебя докладчиком на экранах остальных участников, а у тебя на сцене остаётся активный собеседник!
+    if (hasOthers) {
+      if (C.activeSpeakerId === myId) C.activeSpeakerId = '';
+      if (C.lastSpeakerId === myId) C.lastSpeakerId = '';
+    }
+    const bestId = hasOthers ? bestRemoteId : (localLvl > 0 ? myId : '');
     let speakerChanged = false;
-    const curId = C.activeSpeakerId || C.lastSpeakerId;
+    const curId = (C.activeSpeakerId && activeIds.has(C.activeSpeakerId))
+      ? C.activeSpeakerId
+      : ((C.lastSpeakerId && activeIds.has(C.lastSpeakerId)) ? C.lastSpeakerId : '');
+
     if (bestId) {
       const bestSince = C.speakingSince.get(bestId) || now;
-      if (!curId || curId === bestId) {
-        if (C.activeSpeakerId !== bestId) speakerChanged = true;
+      if (!curId) {
         C.activeSpeakerId = bestId;
         C.lastSpeakerId = bestId;
-        C.speakerHoldUntil = Math.max(C.speakerHoldUntil || 0, now + 1100);
+        C.speakerHoldUntil = now + 1000;
+        speakerChanged = true;
+      } else if (curId === bestId) {
+        if (C.activeSpeakerId !== bestId) {
+          C.activeSpeakerId = bestId;
+          C.lastSpeakerId = bestId;
+          C.speakerHoldUntil = now + 1000;
+          speakerChanged = true;
+        }
       } else if (!C.speaking.has(curId)) {
         // Предыдущий докладчик замолчал — быстро переключаемся на нового говорящего (порог 150 мс от случайных щелчков)
         if (now - bestSince >= 150) {
           C.activeSpeakerId = bestId;
           C.lastSpeakerId = bestId;
-          C.speakerHoldUntil = now + 1100;
+          C.speakerHoldUntil = now + 1000;
           speakerChanged = true;
         }
       } else {
-        // Говорят двое одновременно — переключаемся после короткого удержания, если новый докладчик заметно громче
+        // Говорят двое одновременно — переключаемся после минимального удержания (1 с после прошлого переключения),
+        // если новый докладчик говорит стабильно (>= 250 мс) и заметно громче
         const curLvl = C.voiceLevels.get(curId) || 0;
         const bestLvl = bestId === myId ? localLvl : bestRemoteLvl;
-        if (now >= (C.speakerHoldUntil || 0) && bestLvl > curLvl * 1.15) {
+        if (now >= (C.speakerHoldUntil || 0) && now - bestSince >= 250 && bestLvl > curLvl * 1.2) {
           C.activeSpeakerId = bestId;
           C.lastSpeakerId = bestId;
-          C.speakerHoldUntil = now + 1100;
+          C.speakerHoldUntil = now + 1000;
           speakerChanged = true;
         }
       }
     }
 
-    if (changed || speakerChanged) {
+    const stage = document.getElementById('cfStage');
+    const stageVid = document.getElementById('cfStageVideo');
+    const stageTarget = (stageVid && stageVid.dataset && stageVid.dataset.stageTarget) ? stageVid.dataset.stageTarget : '';
+    const hasScreen = participants.some(p => p && p.screenOn);
+    const stageNeedsSwitch = Boolean(
+      C.prefs.viewMode === 'speaker'
+      && participants.length > 1
+      && !C.pinnedId
+      && !hasScreen
+      && C.activeSpeakerId
+      && activeIds.has(C.activeSpeakerId)
+      && stageTarget !== 'cam:' + C.activeSpeakerId
+    );
+
+    if (changed || speakerChanged || stageNeedsSwitch) {
       document.querySelectorAll('[data-cf-tile]').forEach(el => {
         const tid = String(el.dataset.cfTile || '');
         el.classList.toggle('speaking', !tid.startsWith('screen:') && C.speaking.has(tid));
       });
-      const stage = document.getElementById('cfStage');
-      const stageVid = document.getElementById('cfStageVideo');
-      let stageTargetIsSpk = false;
-      if (stage && stageVid && stageVid.dataset.stageTarget && stageVid.dataset.stageTarget.startsWith('cam:')) {
-        const stUid = stageVid.dataset.stageTarget.slice(4);
-        stageTargetIsSpk = true;
-        stage.classList.toggle('is-speaking', C.speaking.has(stUid));
-      }
-      const hasScreen = Boolean(C.room && (C.room.participants || []).some(p => p.screenOn));
-      if (speakerChanged && !C.pinnedId && !hasScreen) {
+      const stageTargetIsSpk = Boolean(stage && stageTarget.startsWith('cam:'));
+      if ((speakerChanged || stageNeedsSwitch) && !C.pinnedId && !hasScreen) {
         if (C.prefs.viewMode === 'speaker') {
           patchStageAndGrid();
           syncMediaElements();
-        } else if (isMobileViewport() && ((C.room && C.room.participants) || []).length > MOBILE_PAGE_SIZE) {
+        } else if (isMobileViewport() && participants.length > MOBILE_PAGE_SIZE) {
           patchStageAndGrid();
           syncMediaElements();
         }
       } else if (changed && stageTargetIsSpk) {
-        // Живое обновление бейджа «Говорит» на сцене без перерисовки сетки
-        patchStageAndGrid();
+        // Живое обновление бейджа «Говорит» и рамки речи на сцене БЕЗ перерисовки сетки и БЕЗ рассинхрона видео!
+        const stUid = stageTarget.slice(4);
+        const stPeer = participants.find(p => p && p.userId === stUid);
+        if (stPeer) updateStageSpeakerBadge(stPeer, Boolean(C.pinnedId && C.pinnedId === stUid));
+        else if (stage) stage.classList.toggle('is-speaking', C.speaking.has(stUid));
+      }
+      if (speakerChanged && !(/^#\/conf\//.test(location.hash) && C.viewedId === C.activeId)) {
+        updateMiniBar();
       }
     }
   }
 
   function startTimers() {
     stopTimers();
-    C.speakTimer = setInterval(() => pollActiveSpeakers(), 200);
+    C.speakTimer = setInterval(() => pollActiveSpeakers(), 100);
 
     C.clockTimer = setInterval(() => {
       const el = document.getElementById('cfClock');
@@ -4066,6 +4276,17 @@
     return typeof matchMedia === 'function' && matchMedia('(max-width: 720px)').matches;
   }
   function isPortraitSplit() {
+    const body = document.getElementById('cfStageBody');
+    if (body && typeof getComputedStyle === 'function') {
+      try {
+        const dir = getComputedStyle(body).flexDirection;
+        if (dir === 'column' || dir === 'row') return dir === 'column';
+      } catch {}
+    }
+    const area = document.getElementById('cfStageArea');
+    if (area && typeof area.clientWidth === 'number' && area.clientWidth > 0 && area.clientWidth <= 780) {
+      if (typeof matchMedia !== 'function' || !matchMedia('(max-height: 540px)').matches) return true;
+    }
     if (typeof matchMedia !== 'function') return false;
     return matchMedia('(max-width: 960px) and (orientation: portrait)').matches
       || (matchMedia('(max-width: 780px)').matches && !matchMedia('(max-height: 540px)').matches);
@@ -4322,7 +4543,8 @@
   function getMobileSlideState() {
     const allPeople = sortedParticipants();
     const sharer = allPeople.find(p => p.screenOn) || null;
-    const totalPages = Math.max(1, Math.ceil(allPeople.length / MOBILE_PAGE_SIZE));
+    const totalGridItems = allPeople.length + (sharer ? 1 : 0);
+    const totalPages = Math.max(1, Math.ceil(totalGridItems / MOBILE_PAGE_SIZE));
     const hasSlideDeck = Boolean(sharer || allPeople.length >= 2);
     let curSlide = 0;
     if (sharer) {
@@ -4416,7 +4638,6 @@
                 <span class="cf-stage-badge" id="cfStageBadge"></span>
                 <div class="cf-stage-acts">
                   <button type="button" class="cf-stage-hand-btn" id="cfStageHandBtn" title="${t('Поднятая рука')}" hidden>✋</button>
-                  <button type="button" class="cf-stage-chip cf-stage-grid-btn" id="cfStageToGridBtn" title="${t('Показать экран и все камеры сеткой')}" hidden>${svg('grid')}<span>${t('Сетка')}</span></button>
                   <button type="button" class="cf-stage-chip" id="cfStageToScreenBtn" hidden>${svg('screen')}<span>${t('К экрану')}</span></button>
                   <button type="button" class="cf-glass-ib" id="cfStageUnpinBtn" title="${t('Открепить')}" hidden>${svg('x')}</button>
                   <button type="button" class="cf-glass-ib" id="cfStageFsBtn" title="${t('На весь экран')}">${svg('expand')}</button>
@@ -4454,10 +4675,6 @@
         if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
         else if (st.requestFullscreen) st.requestFullscreen().catch(() => {});
       };
-    }
-    const toGridBtn = document.getElementById('cfStageToGridBtn');
-    if (toGridBtn) {
-      toGridBtn.onclick = () => { C.pinnedId = ''; C.screenInGrid = true; C.mobileGalleryOnScreen = true; resetStageZoom(); updatePref({ viewMode: 'gallery' }); };
     }
     const unpinBtn = document.getElementById('cfStageUnpinBtn');
     if (unpinBtn) {
@@ -4589,12 +4806,17 @@
         updatePref({ viewMode: 'gallery' });
       };
       topbar.querySelector('#cfViewSpeaker').onclick = () => {
+        const curSharer = (C.room && C.room.participants || []).some(p => p.screenOn);
         C.pinnedId = '';
         C.screenInGrid = false;
         C.mobileGalleryOnScreen = false;
         C.filmPage = 0;
         resetStageZoom();
-        updatePref({ viewMode: 'speaker' });
+        if (curSharer) {
+          patchActiveRoom();
+        } else {
+          updatePref({ viewMode: 'speaker' });
+        }
       };
       topbar.querySelector('#cfBtnExpand').onclick = () => toggleFullConference();
     }
@@ -4755,29 +4977,15 @@
             <input type="checkbox" id="cfPopAllowScr" ${r.allowStudentScreen ? 'checked' : ''}>
             <span><b>${t('Экран для студентов')}</b><small>${t('Разрешить всем студентам показывать экран')}</small></span>
           </label>
-          ${r.allowRecording !== false ? `
-            <button type="button" class="cf-pop-act ${C.rec.active ? 'rec-active' : ''}" id="cfPopRecToggle" ${C.rec.uploading ? 'disabled' : ''}>
-              ${svg('rec')}<span>${t(C.rec.active ? 'Остановить и сохранить запись' : 'Начать запись конференции')}</span>
-            </button>
-            ${(C.rec.active || r.hasRecording) ? `
-              <button type="button" class="cf-pop-act danger" id="cfPopRecDiscard">${svg('trash')}<span>${t('Убрать запись (не сохранять)')}</span></button>
-            ` : ''}
-          ` : `
-            <div class="cf-pop-note">${svg('videoOff')}<span>${t('Запись отключена перед началом')}</span></div>
-          `}
           <button type="button" class="cf-pop-act" id="cfPopMuteAll">${svg('micOff')}<span>${t('Выключить микрофоны всем')}</span></button>
           ${handsCount ? `<button type="button" class="cf-pop-act" id="cfPopLowerAll">${svg('hand')}<span>${t('Опустить все руки')} (${handsCount})</span></button>` : ''}
-          <button type="button" class="cf-pop-act" id="cfPopPeople">${svg('users')}<span>${t('Выдать экран конкретному студенту…')}</span></button>
-          <button type="button" class="cf-pop-act danger" id="cfPopEndAll">${svg('phoneOff')}<span>${t('Завершить конференцию для всех')}</span></button>
+          ${r.allowRecording === false ? `
+            <div class="cf-pop-note">${svg('videoOff')}<span>${t('Запись отключена перед началом')}</span></div>
+          ` : (C.rec.active || r.hasRecording) ? `
+            <button type="button" class="cf-pop-act danger" id="cfPopRecDiscard">${svg('trash')}<span>${t('Убрать запись (не сохранять)')}</span></button>
+          ` : ''}
         </div>`;
         pop.querySelector('#cfPopAllowScr').onchange = (e) => moderate('allow_student_screen', { on: e.target.checked });
-        const popRec = pop.querySelector('#cfPopRecToggle');
-        if (popRec) popRec.onclick = () => {
-          C.popover = '';
-          patchHeaderAndDock();
-          if (C.rec.active) stopConfRecording({ discard: false });
-          else startConfRecording();
-        };
         const popDiscard = pop.querySelector('#cfPopRecDiscard');
         if (popDiscard) popDiscard.onclick = () => {
           C.popover = '';
@@ -4787,8 +4995,6 @@
         pop.querySelector('#cfPopMuteAll').onclick = () => { C.popover = ''; patchHeaderAndDock(); moderate('mute_all'); };
         const lowAll = pop.querySelector('#cfPopLowerAll');
         if (lowAll) lowAll.onclick = () => { C.popover = ''; patchHeaderAndDock(); moderate('lower_all_hands'); };
-        pop.querySelector('#cfPopPeople').onclick = () => { C.popover = ''; C.drawer = 'people'; patchHeaderAndDock(); patchDrawer(); };
-        pop.querySelector('#cfPopEndAll').onclick = () => { C.popover = ''; patchHeaderAndDock(); endConferenceForAll(); };
       } else {
         pop.innerHTML = '';
       }
@@ -4811,6 +5017,7 @@
     const isMob = isMobileViewport();
 
     const sharer = allPeople.find(p => p.screenOn) || null;
+    if (allPeople.length <= 1 && !sharer) C.pinnedId = '';
     const pinnedPeer = C.pinnedId ? allPeople.find(p => p.userId === C.pinnedId) : null;
     if (!sharer) {
       C.mobileGalleryOnScreen = false;
@@ -4818,16 +5025,23 @@
     }
     const gridInsteadOfScreen = Boolean(sharer && !pinnedPeer && (C.screenInGrid || (isMob && C.mobileGalleryOnScreen)));
 
-    // В режиме «Докладчик» (как в Zoom Speaker View) на сцене всегда тот, кто говорит прямо сейчас (или последний докладчик / поднявший руку / преподаватель)
+    // В режиме «Докладчик» (как в Zoom Speaker View) на сцене всегда активный собеседник,
+    // кто говорит прямо сейчас (или последний докладчик / поднявший руку / преподаватель / собеседник с камерой),
+    // без подмены сцены своей собственной камерой при наличии других участников
     let speakerPeer = null;
     if (!sharer && !pinnedPeer && C.prefs.viewMode === 'speaker' && allPeople.length > 1) {
-      const activeSpeakingId = (C.activeSpeakerId && allPeople.some(p => p.userId === C.activeSpeakerId))
+      const others = allPeople.filter(p => p.userId !== myId);
+      const isOther = (uid) => Boolean(uid && others.some(p => p.userId === uid));
+      const activeSpeakingId = isOther(C.activeSpeakerId)
         ? C.activeSpeakerId
-        : ([...C.speaking].find(uid => allPeople.some(p => p.userId === uid)) || C.lastSpeakerId);
-      speakerPeer = allPeople.find(p => p.userId === activeSpeakingId)
-        || handQueue[0]
-        || allPeople.find(p => p.userId === r.teacherId)
-        || allPeople.find(p => p.userId !== myId)
+        : ([...C.speaking].find(uid => isOther(uid))
+          || (isOther(C.lastSpeakerId) ? C.lastSpeakerId : ''));
+      speakerPeer = others.find(p => p.userId === activeSpeakingId)
+        || handQueue.find(p => p.userId !== myId)
+        || others.find(p => p.userId === r.teacherId)
+        || others.find(p => p.camOn)
+        || others.find(p => p.micOn)
+        || others[0]
         || allPeople[0];
     }
 
@@ -4853,7 +5067,6 @@
     applySplitStyle();
 
     const badge = document.getElementById('cfStageBadge');
-    const toGridBtn = document.getElementById('cfStageToGridBtn');
     const unpinBtn = document.getElementById('cfStageUnpinBtn');
     const toScreenBtn = document.getElementById('cfStageToScreenBtn');
     const stageHandBtn = document.getElementById('cfStageHandBtn');
@@ -4866,7 +5079,6 @@
         nextTargetKey = 'screen:' + sharer.userId;
         const qTag = sharer.userId === myId ? ` · ${C.prefs.screenQuality === 'max' ? '4K' : C.prefs.screenQuality === 'balanced' ? '720p' : '1080p'}` : '';
         if (badge) badge.innerHTML = `${svg('screen')} <span class="cf-sb-name"><b>${esc(sharer.fio)}</b> · ${t('Демонстрация экрана')}${qTag}</span>`;
-        if (toGridBtn) toGridBtn.hidden = false;
         if (unpinBtn) unpinBtn.hidden = true;
         if (toScreenBtn) toScreenBtn.hidden = true;
         if (stageHandBtn) stageHandBtn.hidden = true;
@@ -4882,10 +5094,7 @@
       } else if (stagePeer) {
         nextTargetKey = 'cam:' + stagePeer.userId;
         const rank = handRank.get(stagePeer.userId);
-        const isLiveSpk = C.speaking.has(stagePeer.userId);
-        const spkTag = isLiveSpk ? `<i class="cf-speak-dot" aria-hidden="true"></i>` : '';
-        if (badge) badge.innerHTML = `${spkTag}${svg(pinnedPeer ? 'pin' : 'mic')} <span class="cf-sb-name"><b>${esc(stagePeer.fio)}</b>${isLiveSpk ? ` · ${t('Говорит')}` : (stagePeer.group ? ` (${esc(stagePeer.group)})` : '')}</span>`;
-        if (toGridBtn) toGridBtn.hidden = true;
+        updateStageSpeakerBadge(stagePeer, Boolean(pinnedPeer));
         if (unpinBtn) unpinBtn.hidden = !pinnedPeer;
         if (toScreenBtn) toScreenBtn.hidden = !(pinnedPeer && sharer);
         if (stageHandBtn) {
@@ -4918,7 +5127,6 @@
       stageVid.classList.remove('is-ready');
       if (stageVid.srcObject) stageVid.srcObject = null;
       if (stagePh) stagePh.hidden = true;
-      if (toGridBtn) toGridBtn.hidden = true;
       if (toScreenBtn) toScreenBtn.hidden = true;
       if (stageHandBtn) stageHandBtn.hidden = true;
     }
@@ -5186,10 +5394,10 @@
           .map(hp => `<span class="ava xs" style="--h:${hue(hp.userId)}" title="${esc(hp.fio)}">${initials(hp.fio)}</span>`)
           .join('');
         overflowEl.innerHTML = `
-          <button type="button" class="cf-fo-main" id="cfFilmOverflowGrid" title="${t('Показать экран и все камеры сеткой')}">
+          <div class="cf-fo-main">
             <span class="cf-fo-avas">${hiddenAvas}</span>
             <span class="cf-fo-txt"><b>${esc(t('+{n} ещё', { n: hiddenSidePeople.length }))}</b></span>
-          </button>
+          </div>
           <div class="cf-fo-ctrls">
             ${totalFilmPages > 1 ? `
               <button type="button" class="cf-fo-nav" id="cfFilmPrev" ${C.filmPage <= 0 ? 'disabled' : ''} title="${t('Предыдущие участники')}" aria-label="${t('Предыдущие участники')}">${svg('back')}</button>
@@ -5210,8 +5418,6 @@
           resetStageZoom();
           updatePref({ viewMode: 'gallery' });
         };
-        const mainBtn = overflowEl.querySelector('#cfFilmOverflowGrid');
-        if (mainBtn) mainBtn.onclick = openGridFromOverflow;
         const toGridChip = overflowEl.querySelector('#cfFilmToGrid');
         if (toGridChip) toGridChip.onclick = openGridFromOverflow;
         const prevBtn = overflowEl.querySelector('#cfFilmPrev');
@@ -5281,24 +5487,13 @@
     if (C.drawer === 'people') {
       const handQueue = raisedHandsQueue();
       const handRank = new Map(handQueue.map((p, i) => [p.userId, i + 1]));
+      const bannedList = host && Array.isArray(r.bannedUsers) ? r.bannedUsers : [];
       hostEl.innerHTML = `
         <aside class="cf-drawer">
           <div class="cf-drawer-h">
             <b>${t('Участники')} (${people.length})</b>
             <button type="button" class="ib sm" id="cfCloseDrawer" aria-label="${t('Закрыть')}">${svg('x')}</button>
           </div>
-          ${host ? `
-            <div class="cf-mod-box">
-              <label class="cf-mod-sw">
-                <input type="checkbox" id="cfToggleAllScreen" ${r.allowStudentScreen ? 'checked' : ''}>
-                <span>${t('Разрешить экран всем студентам')}</span>
-              </label>
-              <div class="cf-mod-btns">
-                <button type="button" class="btn sm wide" id="cfMuteAllBtn">${svg('micOff')}<span>${t('Выкл. звук всем')}</span></button>
-                ${handQueue.length ? `<button type="button" class="btn sm wide" id="cfLowerAllHandsBtn">✋ <span>${t('Опустить все руки')} (${handQueue.length})</span></button>` : ''}
-              </div>
-            </div>
-          ` : ''}
           <div class="cf-drawer-b">
             ${handQueue.length ? `
               <div class="cf-hands-box">
@@ -5323,7 +5518,6 @@
               const isT = p.userId === r.teacherId;
               const hasScr = isT || r.allowStudentScreen || allowedSet.has(p.userId);
               const rank = handRank.get(p.userId);
-              const canLowerRow = Boolean(p.handRaised && (host || p.userId === myId));
               return `
                 <div class="cf-p-row ${rank ? 'is-hand' : ''}">
                   <span class="ava sm" style="--h:${hue(p.userId)}">${initials(p.fio)}</span>
@@ -5332,28 +5526,79 @@
                     <small>${isT ? t('Преподаватель') : esc(p.group || t('Студент'))}${p.screenOn ? ' · ' + t('Экран') : ''}</small>
                   </div>
                   <span class="cf-p-st ${p.micOn ? 'on' : ''}">${svg(p.micOn ? 'mic' : 'micOff')}</span>
-                  ${(host && !isT) || canLowerRow ? `
+                  ${host && !isT ? `
                     <div class="cf-p-acts">
-                      ${host && !isT && p.micOn ? `<button type="button" class="ib sm" data-cf-mute="${esc(p.userId)}" title="${t('Выключить микрофон')}">${svg('micOff')}</button>` : ''}
-                      ${host && !isT ? `<button type="button" class="ib sm ${hasScr ? 'on' : ''}" data-cf-scr="${esc(p.userId)}" data-has="${hasScr ? '1' : '0'}" title="${t(hasScr ? 'Отозвать право на экран' : 'Разрешить демонстрацию экрана')}">${svg('screen')}</button>` : ''}
-                      ${canLowerRow ? `<button type="button" class="btn sm cf-p-lower-btn" data-cf-hand="${esc(p.userId)}" title="${t('Опустить руку')}">${svg('check')}<span>${t('Опустить')}</span></button>` : ''}
+                      ${p.micOn ? `<button type="button" class="ib sm" data-cf-mute="${esc(p.userId)}" title="${t('Выключить микрофон')}">${svg('micOff')}</button>` : ''}
+                      <button type="button" class="ib sm ${hasScr ? 'on' : ''}" data-cf-scr="${esc(p.userId)}" data-has="${hasScr ? '1' : '0'}" title="${t(hasScr ? 'Отозвать право на экран' : 'Разрешить демонстрацию экрана')}">${svg('screen')}</button>
+                      <button type="button" class="ib sm cf-p-kick" data-cf-kick="${esc(p.userId)}" data-fio="${esc(p.fio)}" title="${t('Удалить из конференции')}">${svg('userMinus')}</button>
+                      <button type="button" class="ib sm cf-p-ban" data-cf-ban="${esc(p.userId)}" data-fio="${esc(p.fio)}" title="${t('Отстранить от занятия')}">${svg('ban')}</button>
                     </div>
                   ` : ''}
                 </div>
               `;
             }).join('')}
+            ${bannedList.length ? `
+              <div class="cf-banned-box" id="cfBannedBox">
+                <div class="cf-banned-box-h">${svg('ban')}<span>${t('Отстранены от занятия')} (${bannedList.length})</span></div>
+                ${bannedList.map(b => `
+                  <div class="cf-p-row cf-p-ban-row">
+                    <span class="ava sm" style="--h:${hue(b.userId)}">${initials(b.fio)}</span>
+                    <div class="cf-p-info">
+                      <b>${esc(b.fio)}</b>
+                      <small>${esc(b.group || t('Студент'))}</small>
+                    </div>
+                    <div class="cf-p-acts">
+                      <button type="button" class="btn sm cf-p-unban-btn" data-cf-unban="${esc(b.userId)}" title="${t('Вернуть доступ на занятие')}">${t('Вернуть')}</button>
+                    </div>
+                  </div>
+                `).join('')}
+              </div>
+            ` : ''}
           </div>
         </aside>
       `;
-      const togAll = hostEl.querySelector('#cfToggleAllScreen');
-      if (togAll) togAll.onchange = () => moderate('allow_student_screen', { on: togAll.checked });
-      const muteAll = hostEl.querySelector('#cfMuteAllBtn');
-      if (muteAll) muteAll.onclick = () => moderate('mute_all');
-      const lowAllBtn = hostEl.querySelector('#cfLowerAllHandsBtn');
-      if (lowAllBtn) lowAllBtn.onclick = () => moderate('lower_all_hands');
-      hostEl.querySelectorAll('[data-cf-pin]').forEach(b => { b.onclick = () => { C.pinnedId = b.dataset.cfPin; C.mobileGalleryOnScreen = false; patchStageAndGrid(); syncMediaElements(); }; });
+      hostEl.querySelectorAll('[data-cf-pin]').forEach(b => {
+        b.onclick = () => {
+          const uid = b.dataset.cfPin;
+          C.pinnedId = C.pinnedId === uid ? '' : uid;
+          C.screenInGrid = false;
+          C.mobileGalleryOnScreen = false;
+          C.filmPage = 0;
+          resetStageZoom();
+          patchHeaderAndDock();
+          patchStageAndGrid();
+          syncMediaElements();
+        };
+      });
       hostEl.querySelectorAll('[data-cf-mute]').forEach(b => { b.onclick = () => moderate('mute_user', { targetId: b.dataset.cfMute }); });
       hostEl.querySelectorAll('[data-cf-scr]').forEach(b => { b.onclick = () => moderate(b.dataset.has === '1' ? 'revoke_screen' : 'grant_screen', { targetId: b.dataset.cfScr }); });
+      hostEl.querySelectorAll('[data-cf-kick]').forEach(b => {
+        b.onclick = () => {
+          const uid = b.dataset.cfKick;
+          const fio = b.dataset.fio || t('Участник');
+          showConfConfirm(
+            t('Удалить участника из конференции?'),
+            t('{fio} будет отключён(а) от текущего эфира, но сможет подключиться снова.', { fio }),
+            t('Удалить из эфира'),
+            () => moderate('kick_user', { targetId: uid })
+          );
+        };
+      });
+      hostEl.querySelectorAll('[data-cf-ban]').forEach(b => {
+        b.onclick = () => {
+          const uid = b.dataset.cfBan;
+          const fio = b.dataset.fio || t('Участник');
+          showConfConfirm(
+            t('Отстранить от занятия?'),
+            t('{fio} будет удалён(а) из конференции и не сможет вернуться на это занятие, пока вы не снимете ограничение.', { fio }),
+            t('Отстранить'),
+            () => moderate('ban_user', { targetId: uid })
+          );
+        };
+      });
+      hostEl.querySelectorAll('[data-cf-unban]').forEach(b => {
+        b.onclick = () => moderate('unban_user', { targetId: b.dataset.cfUnban });
+      });
       hostEl.querySelectorAll('[data-cf-hand]').forEach(b => {
         b.onclick = () => {
           if (b.dataset.cfHand === M.user.id) toggleHand();
@@ -5539,16 +5784,28 @@
     }
   }
 
-  function watchFirstVideoFrame(vid) {
+  function cancelVideoFrameWatch(vid) {
+    if (!vid) return;
+    if (vid._kuFrameWatchId != null && typeof vid.cancelVideoFrameCallback === 'function') {
+      try { vid.cancelVideoFrameCallback(vid._kuFrameWatchId); } catch {}
+    }
+    vid._kuFrameWatchId = null;
+    vid._kuFrameWatch = false;
+  }
+
+  function watchFirstVideoFrame(vid, forceRestart) {
     if (!vid || typeof vid.requestVideoFrameCallback !== 'function') return;
+    if (forceRestart) cancelVideoFrameWatch(vid);
     if (vid._kuFrameWatch) return;
     vid._kuFrameWatch = true;
     try {
-      vid.requestVideoFrameCallback(() => {
+      vid._kuFrameWatchId = vid.requestVideoFrameCallback(() => {
+        vid._kuFrameWatchId = null;
         vid._kuFrameWatch = false;
         syncVideoReadyUI(vid);
       });
     } catch {
+      vid._kuFrameWatchId = null;
       vid._kuFrameWatch = false;
     }
   }
@@ -5574,14 +5831,18 @@
       const tr = allowed && stream ? liveTrack(stream, 'video') : null;
       if (tr) {
         const changed = stageVid.srcObject !== stream;
-        if (changed) stageVid.srcObject = stream;
+        if (changed) {
+          cancelVideoFrameWatch(stageVid);
+          stageVid.srcObject = stream;
+        }
         stageVid.hidden = false;
         if ((changed || stageVid.paused) && typeof stageVid.play === 'function') {
           stageVid.play().then(() => syncVideoReadyUI(stageVid)).catch(() => {});
         }
         syncVideoReadyUI(stageVid);
-        if (!isVideoReady(stageVid, tr)) watchFirstVideoFrame(stageVid);
+        if (changed || !isVideoReady(stageVid, tr)) watchFirstVideoFrame(stageVid, changed);
       } else {
+        cancelVideoFrameWatch(stageVid);
         if (stageVid.srcObject) stageVid.srcObject = null;
         stageVid.hidden = true;
         if (stageVid.classList) stageVid.classList.remove('is-ready');
@@ -5601,14 +5862,18 @@
         const tr = !scrTile.hidden && scrStream ? liveTrack(scrStream, 'video') : null;
         if (tr) {
           const changed = scrVid.srcObject !== scrStream;
-          if (changed) scrVid.srcObject = scrStream;
+          if (changed) {
+            cancelVideoFrameWatch(scrVid);
+            scrVid.srcObject = scrStream;
+          }
           scrVid.hidden = false;
           if ((changed || scrVid.paused) && typeof scrVid.play === 'function') {
             scrVid.play().then(() => syncVideoReadyUI(scrVid)).catch(() => {});
           }
           syncVideoReadyUI(scrVid);
-          if (!isVideoReady(scrVid, tr)) watchFirstVideoFrame(scrVid);
+          if (changed || !isVideoReady(scrVid, tr)) watchFirstVideoFrame(scrVid, changed);
         } else {
+          cancelVideoFrameWatch(scrVid);
           if (scrVid.srcObject) {
             try { if (typeof scrVid.pause === 'function') scrVid.pause(); } catch {}
             scrVid.srcObject = null;
@@ -5637,14 +5902,18 @@
         const tr = tileVisible && p.camOn && stream ? liveTrack(stream, 'video') : null;
         if (tr) {
           const changed = vid.srcObject !== stream;
-          if (changed) vid.srcObject = stream;
+          if (changed) {
+            cancelVideoFrameWatch(vid);
+            vid.srcObject = stream;
+          }
           vid.hidden = false;
           if ((changed || vid.paused) && typeof vid.play === 'function') {
             vid.play().then(() => syncVideoReadyUI(vid)).catch(() => {});
           }
           syncVideoReadyUI(vid);
-          if (!isVideoReady(vid, tr)) watchFirstVideoFrame(vid);
+          if (changed || !isVideoReady(vid, tr)) watchFirstVideoFrame(vid, changed);
         } else {
+          cancelVideoFrameWatch(vid);
           if (vid.srcObject) {
             try { if (typeof vid.pause === 'function') vid.pause(); } catch {}
             vid.srcObject = null;
@@ -5700,7 +5969,11 @@
     const myId = M.user.id;
     const people = C.room.participants || [];
     const sharer = people.find(p => p.screenOn) || null;
-    const camPeer = people.find(p => p.camOn && p.userId === C.room.teacherId) || people.find(p => p.camOn) || null;
+    const camPeer = people.find(p => p.camOn && p.userId === C.activeSpeakerId && p.userId !== myId)
+      || people.find(p => p.camOn && p.userId === C.room.teacherId && p.userId !== myId)
+      || people.find(p => p.camOn && p.userId !== myId)
+      || people.find(p => p.camOn)
+      || null;
     const previewStream = sharer
       ? (sharer.userId === myId ? C.screenStream : C.remoteScreen.get(sharer.userId))
       : camPeer
@@ -5787,7 +6060,7 @@
         }
       });
     }
-    if (C.audioCtx && C.audioCtx.state === 'suspended') C.audioCtx.resume().catch(() => {});
+    resumeAudioCtx(C.audioCtx);
     C.audioUnlockToastShown = false;
   }
   document.addEventListener('pointerdown', unlockConfMedia, { passive: true });

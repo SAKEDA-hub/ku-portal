@@ -73,6 +73,8 @@ const I = {
   rec: '<circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3.6" fill="currentColor" stroke="none"/>',
   play: '<polygon points="8 5.5 19 12 8 18.5" fill="currentColor" stroke="none"/>',
   download: '<path d="M12 4.5v10.5M7.5 11.5 12 16l4.5-4.5M5 19.5h14"/>',
+  userMinus: '<circle cx="9.5" cy="8.3" r="3.6"/><path d="M3.5 19.5a6 6 0 0 1 12 0"/><path d="M15.5 11h5"/>',
+  ban: '<circle cx="12" cy="12" r="8.5"/><path d="m6.2 6.2 11.6 11.6"/>',
 };
 function svg(name) { return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">${I[name] || ''}</svg>`; }
 
@@ -264,13 +266,11 @@ function openMediaLightbox(items, startIdx) {
       </div>
     </header>
     <div class="mv-stage" id="mvStage">
-      ${list.length > 1 ? `<button type="button" class="mv-side-nav prev" id="mvSidePrev" aria-label="${t('Предыдущее фото')}">${svg('back')}</button>` : ''}
       <div class="mv-media-box" id="mvMediaBox">
         <img id="mvImg" class="mv-media" alt="" hidden>
         <video id="mvVid" class="mv-media" controls playsinline hidden></video>
         <div id="mvLoad" class="mv-load" hidden>${t('Загрузка…')}</div>
       </div>
-      ${list.length > 1 ? `<button type="button" class="mv-side-nav next" id="mvSideNext" aria-label="${t('Следующее фото')}">${svg('chev')}</button>` : ''}
     </div>
     ${list.length > 1 ? `
       <footer class="mv-bottom">
@@ -300,8 +300,6 @@ function openMediaLightbox(items, startIdx) {
   const closeBtn = ov.querySelector('#mvCloseBtn');
   const prevBtn = ov.querySelector('#mvPrevBtn');
   const nextBtn = ov.querySelector('#mvNextBtn');
-  const sidePrev = ov.querySelector('#mvSidePrev');
-  const sideNext = ov.querySelector('#mvSideNext');
   const thumbsBox = ov.querySelector('#mvThumbs');
   const stageEl = ov.querySelector('#mvStage');
 
@@ -351,8 +349,6 @@ function openMediaLightbox(items, startIdx) {
     const atEnd = cur >= list.length - 1;
     if (prevBtn) prevBtn.disabled = atStart;
     if (nextBtn) nextBtn.disabled = atEnd;
-    if (sidePrev) sidePrev.disabled = atStart;
-    if (sideNext) sideNext.disabled = atEnd;
 
     if (thumbsBox) {
       thumbsBox.querySelectorAll('[data-mv-idx]').forEach((b) => {
@@ -408,8 +404,6 @@ function openMediaLightbox(items, startIdx) {
   if (closeBtn) closeBtn.onclick = close;
   if (prevBtn) prevBtn.onclick = () => step(-1);
   if (nextBtn) nextBtn.onclick = () => step(1);
-  if (sidePrev) sidePrev.onclick = () => step(-1);
-  if (sideNext) sideNext.onclick = () => step(1);
   if (thumbsBox) {
     thumbsBox.querySelectorAll('[data-mv-idx]').forEach((b) => {
       b.onclick = () => paintIndex(Number(b.dataset.mvIdx) || 0);
