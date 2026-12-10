@@ -450,12 +450,19 @@ function createMessages(ctx) {
   async function message(p, req, res, u, body, url) {
     const db = store();
     if (p === '/api/message/events' && req.method === 'GET') {
+      if (typeof req.setTimeout === 'function') req.setTimeout(0);
+      if (typeof res.setTimeout === 'function') res.setTimeout(0);
+      if (req.socket) {
+        if (typeof req.socket.setKeepAlive === 'function') req.socket.setKeepAlive(true, 15_000);
+        if (typeof req.socket.setNoDelay === 'function') req.socket.setNoDelay(true);
+      }
       res.writeHead(200, {
         'Content-Type': 'text/event-stream; charset=utf-8',
         'Cache-Control': 'no-store',
         'Connection': 'keep-alive',
         'X-Accel-Buffering': 'no',
       });
+      if (typeof res.flushHeaders === 'function') res.flushHeaders();
       const mine = [...msgStreams].filter((c) => c.userId === u.id);
       while (mine.length >= 6) {
         const old = mine.shift();

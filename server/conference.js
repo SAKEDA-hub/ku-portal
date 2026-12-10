@@ -22,7 +22,8 @@ const MAX_REPORT_MESSAGES = 40;
 const MAX_SIGNAL_BYTES = 64 * 1024;
 const MAX_PENDING_SIGNALS = 128;
 const PENDING_SIGNAL_TTL_MS = 30_000;
-const STALE_PEER_MS = 45_000;
+const STALE_PEER_MS = 65_000;
+const TURN_CREDENTIAL_TTL_SEC = 12 * 60 * 60;
 const MAX_RECORDING_BYTES = 500 * 1024 * 1024;
 const MAX_TOTAL_RECORDINGS_BYTES = 4096 * 1024 * 1024;
 const RECORDING_TICKET_TTL_MS = 2 * 60 * 60 * 1000;
@@ -53,7 +54,7 @@ function recExtOf(mime) {
   return 'webm';
 }
 
-const ICE_SERVERS = (() => {
+const BASE_ICE_SERVERS = (() => {
   if (process.env.KU_ICE_SERVERS) {
     try {
       const parsed = JSON.parse(process.env.KU_ICE_SERVERS);
@@ -61,7 +62,7 @@ const ICE_SERVERS = (() => {
     } catch {}
   }
   // Не более 2 STUN-серверов по умолчанию: большее число замедляет ICE-сбор и вызывает предупреждения браузера.
-  // Для сложных корпоративных NAT/файрволов задайте TURN через переменную окружения KU_ICE_SERVERS.
+  // Для сложных корпоративных/мобильных Symmetric NAT задайте TURN через KU_ICE_SERVERS или KU_TURN_URLS (+ KU_TURN_SECRET или KU_TURN_USERNAME/KU_TURN_CREDENTIAL).
   return [
     {
       urls: [
@@ -71,6 +72,26 @@ const ICE_SERVERS = (() => {
     }
   ];
 })();
+
+function buildIceServers(viewer) {
+  const list = BASE_ICE_SERVERS.map(item => Object.assign({}, item));
+  const rawTurnUrls = String(process.env.KU_TURN_URLS || '').split(',').map(s => s.trim()).filter(Boolean);
+  if (rawTurnUrls.length) {
+    const turnSecret = String(process.env.KU_TURN_SECRET || '').trim();
+    const turnUser = String(process.env.KU_TURN_USERNAME || '').trim();
+    const turnCred = String(process.env.KU_TURN_CREDENTIAL || '').trim();
+    if (turnSecret) {
+      const exp = Math.floor(Date.now() / 1000) + TURN_CREDENTIAL_TTL_SEC;
+      const uid = viewer && viewer.id ? String(viewer.id).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32) : 'u';
+      const username = `${exp}:${uid || 'u'}`;
+      const credential = crypto.createHmac('sha1', turnSecret).update(username).digest('base64');
+      list.push({ urls: rawTurnUrls, username, credential });
+    } else if (turnUser && turnCred) {
+      list.push({ urls: rawTurnUrls, username: turnUser, credential: turnCred });
+    }
+  }
+  return list;
+}
 
 const clip = (s, n) => String(s == null ? '' : s).trim().slice(0, n);
 
@@ -719,7 +740,7 @@ function createConferences(ctx) {
     return {
       ...roomSummary(r, viewer),
       messages: r.messages.slice(-MAX_CHAT_HISTORY),
-      iceServers: ICE_SERVERS
+      iceServers: buildIceServers(viewer)
     };
   }
 
@@ -1275,6 +1296,23 @@ function createConferences(ctx) {
       return ok(res, { ok: true });
     }
 
+    // --- Резервная рассылка статуса активной речи через SSE (если у части пиров P2P DataChannel ещё не открылся) ---
+    if (p === '/api/message/conf/speaking' && req.method === 'POST') {
+      const confId = String(body.confId || '').trim();
+      const r = live.get(confId);
+      if (!r || r.status !== 'live') return bad(res, 404, 'Конференция не найдена или завершена');
+      const peer = r.peers.get(u.id);
+      if (!peer) return bad(res, 403, 'Вы не подключены к конференции');
+      peer.lastSeen = Date.now();
+      const on = Boolean(body.on && peer.micOn !== false);
+      const rawLvl = Number(body.lvl);
+      const lvl = on && Number.isFinite(rawLvl) ? Math.round(Math.min(1, Math.max(0.03, rawLvl)) * 100) / 100 : 0;
+      const rawSeq = Number(body.seq);
+      const seq = Number.isFinite(rawSeq) ? Math.max(0, Math.floor(rawSeq)) : 0;
+      broadcast(r.id, 'peer_speaking', { confId: r.id, userId: u.id, on, lvl, seq }, c => c.userId !== u.id);
+      return ok(res, { ok: true });
+    }
+
     // --- WebRTC сигналинг (offer / answer / ice + метаданные треков cam/screen) ---
     if (p === '/api/message/conf/signal' && req.method === 'POST') {
       const confId = String(body.confId || '').trim();
@@ -1341,12 +1379,19 @@ function createConferences(ctx) {
         return bad(res, 403, 'Преподаватель отстранил вас от этого занятия');
       }
 
+      if (typeof req.setTimeout === 'function') req.setTimeout(0);
+      if (typeof res.setTimeout === 'function') res.setTimeout(0);
+      if (req.socket) {
+        if (typeof req.socket.setKeepAlive === 'function') req.socket.setKeepAlive(true, 15_000);
+        if (typeof req.socket.setNoDelay === 'function') req.socket.setNoDelay(true);
+      }
       res.writeHead(200, {
         'Content-Type': 'text/event-stream; charset=utf-8',
         'Cache-Control': 'no-store',
         'Connection': 'keep-alive',
         'X-Accel-Buffering': 'no'
       });
+      if (typeof res.flushHeaders === 'function') res.flushHeaders();
 
       // Закрываем прежний дублирующийся поток того же пользователя в этой же комнате
       for (const old of [...streams]) {

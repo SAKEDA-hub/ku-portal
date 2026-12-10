@@ -84,7 +84,9 @@
     remoteDcVoice: new Map(),    // peerId -> { on, lvl, at, seq }
     remoteStatsVoice: new Map(), // peerId -> { lvl, at, byId }
     localStatsVoice: null,       // { lvl, at, byId }
+    lastLocalAnaLvl: 0,
     lastDcSpkSent: { on: false, at: 0 },
+    lastSseSpkSent: { on: false, at: 0 },
     dcSpkSeq: 0,
     voicePollAt: 0,
     analysers: new Map(),
@@ -95,6 +97,9 @@
     watchdogTick: 0,
     sseAbort: null,
     sseTimer: null,
+    sseConnected: false,
+    sseBackoffMs: 1000,
+    rejoining: false,
     drawer: '',        // '' | 'people' | 'chat' | 'devices'
     popover: '',       // '' | 'react' | 'host' | 'more'
     pinnedId: '',      // '' или userId
@@ -1693,6 +1698,9 @@
     C.stageZoom = { scale: 1, x: 0, y: 0, targetKey: '' };
     C.splitRatio = 0;
     C.watchdogTick = 0;
+    C.sseConnected = false;
+    C.sseBackoffMs = 1000;
+    C.rejoining = false;
     if (C.sseAbort) { try { C.sseAbort.abort(); } catch {} C.sseAbort = null; }
     if (C.sseTimer) { clearTimeout(C.sseTimer); C.sseTimer = null; }
     stopTimers();
@@ -1711,7 +1719,9 @@
     C.remoteDcVoice.clear();
     C.remoteStatsVoice.clear();
     C.localStatsVoice = null;
+    C.lastLocalAnaLvl = 0;
     C.lastDcSpkSent = { on: false, at: 0 };
+    C.lastSseSpkSent = { on: false, at: 0 };
     C.dcSpkSeq = 0;
     C.voicePollAt = 0;
     C.activeSpeakerId = '';
@@ -1846,7 +1856,15 @@
         if (isBan) showRemovedBanner(info);
         return;
       }
+      if (res.status === 404 && C.joined && C.activeId === confId) {
+        toast(t('Конференция завершена'));
+        leaveConference(false, true);
+        return;
+      }
       if (!res.ok || !res.body) throw new Error('SSE ' + res.status);
+      C.sseConnected = true;
+      C.sseBackoffMs = 1000;
+      patchHeaderAndDock();
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
       let buf = '';
@@ -1863,17 +1881,65 @@
           }
         }
       }
-      if (C.joined && C.activeId === confId) scheduleSseReconnect(confId);
+      if (C.joined && C.activeId === confId) {
+        C.sseConnected = false;
+        patchHeaderAndDock();
+        scheduleSseReconnect(confId);
+      }
     }).catch(() => {
-      if (C.joined && C.activeId === confId && !ctrl.signal.aborted) scheduleSseReconnect(confId);
+      if (C.joined && C.activeId === confId && !ctrl.signal.aborted) {
+        C.sseConnected = false;
+        patchHeaderAndDock();
+        scheduleSseReconnect(confId);
+      }
     });
   }
 
   function scheduleSseReconnect(confId) {
     if (C.sseTimer) clearTimeout(C.sseTimer);
+    const delay = Math.min(5000, Math.max(1000, C.sseBackoffMs || 1000));
+    C.sseBackoffMs = Math.min(5000, Math.round(delay * 1.7));
     C.sseTimer = setTimeout(() => {
       if (C.joined && C.activeId === confId) connectEvents(confId);
-    }, 2500);
+    }, delay);
+  }
+
+  async function rejoinAfterTimeout(confId) {
+    if (!C.joined || C.activeId !== confId || C.rejoining) return;
+    C.rejoining = true;
+    try {
+      const res = await api('/message/conf/join', {
+        method: 'POST',
+        body: { confId, micOn: C.micOn, camOn: C.camOn }
+      });
+      if (!C.joined || C.activeId !== confId) return;
+      if (res && res.room) C.room = res.room;
+      for (const p of (C.room && C.room.participants) || []) {
+        if (p.userId === M.user.id) continue;
+        const entry = ensurePeer(p.userId);
+        if (entry) {
+          if (p.sessionGen) entry.peerSessionGen = p.sessionGen;
+          syncPeerTracks(entry, p.userId);
+          routePeerRemoteTracks(p.userId, entry);
+        }
+      }
+      patchActiveRoom();
+      updateMiniBar();
+    } catch (e) {
+      if (!C.joined || C.activeId !== confId) return;
+      const errMsg = String((e && e.message) || '');
+      const isBan = errMsg === t('Преподаватель отстранил вас от этого занятия') || errMsg.includes('отстранил');
+      if (isBan) {
+        const info = { banned: true, title: C.room ? C.room.title : '', by: C.room ? C.room.teacherFio : '' };
+        leaveConference(false, true);
+        showRemovedBanner(info);
+      } else if (errMsg.includes('завершена') || errMsg.includes('не найдена')) {
+        toast(t('Конференция завершена'));
+        leaveConference(false, true);
+      }
+    } finally {
+      C.rejoining = false;
+    }
   }
 
   function parseSseChunk(chunk) {
@@ -1920,8 +1986,14 @@
   function onSseEvent(ev, d) {
     if (!C.joined || !C.room) return;
     if (ev === 'connected' && d.room) {
+      C.sseConnected = true;
       C.room = d.room;
       const aliveIds = new Set((C.room.participants || []).map(p => p.userId));
+      // Если SSE восстановился после временного обрыва >65с и сервер уже убрал нас по таймауту — тихо перерегистрируемся!
+      if (M && M.user && M.user.id && !aliveIds.has(M.user.id) && C.activeId === d.room.id) {
+        rejoinAfterTimeout(C.activeId);
+        return;
+      }
       for (const uid of [...C.peers.keys()]) {
         if (!aliveIds.has(uid)) {
           closePeer(uid);
@@ -1963,9 +2035,21 @@
     }
     if (ev === 'peer_joined' && d.peer) {
       upsertParticipant(d.peer);
-      if (d.peer.userId !== M.user.id) ensurePeer(d.peer.userId);
+      if (d.peer.userId !== M.user.id) {
+        const existing = C.peers.get(d.peer.userId);
+        const genChanged = Boolean(existing && d.peer.sessionGen && existing.peerSessionGen && d.peer.sessionGen > existing.peerSessionGen);
+        if (existing && (genChanged || existing.pc.signalingState === 'closed' || existing.pc.connectionState === 'failed')) {
+          closePeer(d.peer.userId);
+        }
+        const entry = ensurePeer(d.peer.userId);
+        if (entry && d.peer.sessionGen) entry.peerSessionGen = d.peer.sessionGen;
+      }
       patchActiveRoom();
       updateMiniBar();
+      return;
+    }
+    if (ev === 'peer_speaking' && d.userId && d.userId !== M.user.id) {
+      handlePeerVoiceSignal(d.userId, d);
       return;
     }
     if (ev === 'peer_left' && d.userId) {
@@ -2122,21 +2206,29 @@
     const isCritical = type === 'offer' || type === 'answer' || type === 'meta';
     const postOnce = () => {
       if (!C.joined || !C.activeId || body.confId !== C.activeId) return Promise.resolve();
-      return api('/message/conf/signal', { method: 'POST', body }).catch(() => {
-        if (!isCritical || !C.joined || body.confId !== C.activeId) return;
-        return new Promise(r => setTimeout(r, 350)).then(() => {
+      const attempt = (retryIdx) => api('/message/conf/signal', { method: 'POST', body }).catch(() => {
+        if (!isCritical || retryIdx >= 2 || !C.joined || body.confId !== C.activeId) return;
+        const waitMs = retryIdx === 0 ? 350 : 900;
+        return new Promise(r => setTimeout(r, waitMs)).then(() => {
           if (!C.joined || body.confId !== C.activeId) return;
-          return api('/message/conf/signal', { method: 'POST', body }).catch(() => {});
+          return attempt(retryIdx + 1);
         });
       });
+      return attempt(0);
     };
     const entry = C.peers.get(to);
     if (!entry) {
       postOnce();
       return;
     }
-    // Сериализуем исходящие сигналы к каждому собеседнику, чтобы ICE и повторные offer не обгоняли offer/answer по сети
-    entry.outSigChain = (entry.outSigChain || Promise.resolve()).then(postOnce, postOnce);
+    if (isCritical) {
+      // Критичные SDP/meta строго упорядочены по очереди, чтобы offer/answer никогда не обгоняли друг друга
+      entry.outSigChain = (entry.outSigChain || Promise.resolve()).then(postOnce, postOnce);
+    } else {
+      // ICE ждёт предыдущий offer/answer, но НЕ блокирует будущие offer/answer в outSigChain при медленной сети
+      const dep = entry.outSigChain || Promise.resolve();
+      dep.then(postOnce, postOnce);
+    }
   }
 
   function flushIceBatch(peerId, entry) {
@@ -2272,7 +2364,8 @@
     const pc = entry.pc;
     if (!pc || pc.signalingState === 'closed') return;
 
-    const wantAudio = C.micOn ? liveTrack(C.audioStream, 'audio') : null;
+    const liveAudio = liveTrack(C.audioStream, 'audio');
+    const wantAudio = C.micOn ? liveAudio : null;
     const wantCam = C.camOn ? liveTrack(C.camStream, 'video') : null;
     const wantScreen = C.screenOn ? liveTrack(C.screenStream, 'video') : null;
     let metaChanged = false;
@@ -2282,7 +2375,9 @@
     if (entry.camSender && isSenderStopped(pc, entry.camSender)) entry.camSender = null;
     if (entry.screenSender && isSenderStopped(pc, entry.screenSender)) entry.screenSender = null;
 
-    // Аудио: используем replaceTrack(null) при выключении, чтобы не пересогласовывать SDP на каждый Mute/Unmute
+    // Аудио: оставляем живой трек прикреплённым (с tr.enabled = false при mute — Opus DTX почти 0 кбит/с),
+    // чтобы пересогласования камеры/экрана никогда не переводили аудио-transceiver в inactive/recvonly,
+    // а Mute/Unmute срабатывал за 0 мс без SDP! replaceTrack(null) только если аудиотрек действительно исчез.
     if (wantAudio) {
       if (entry.audioSender && typeof entry.audioSender.replaceTrack === 'function') {
         if (entry.audioSender.track !== wantAudio) {
@@ -2298,7 +2393,7 @@
       }
       applyAudioSenderParams(entry.audioSender);
     } else if (entry.audioSender) {
-      if (entry.audioSender.track && typeof entry.audioSender.replaceTrack === 'function') {
+      if (!liveAudio && entry.audioSender.track && typeof entry.audioSender.replaceTrack === 'function') {
         entry.audioSender.replaceTrack(null).catch(() => {});
       }
     }
@@ -2424,15 +2519,17 @@
     }
 
     // 2. Дополняем треками из ontrack (никогда не удаляем из entry.remoteTracks по временному currentDirection)
-    for (const [k, item] of [...entry.remoteTracks.entries()]) {
-      const tr = item && item.track;
-      if (!tr || tr.readyState !== 'live') {
-        entry.remoteTracks.delete(k);
-        continue;
+    if (entry && entry.remoteTracks) {
+      for (const [k, item] of [...entry.remoteTracks.entries()]) {
+        const tr = item && item.track;
+        if (!tr || tr.readyState !== 'live') {
+          entry.remoteTracks.delete(k);
+          continue;
+        }
+        if (item.mid && inactiveMids.has(String(item.mid))) continue;
+        const key = item.mid ? 'mid:' + String(item.mid) : tr.id;
+        if (!candidates.has(key)) candidates.set(key, item);
       }
-      if (item.mid && inactiveMids.has(String(item.mid))) continue;
-      const key = item.mid ? 'mid:' + String(item.mid) : tr.id;
-      if (!candidates.has(key)) candidates.set(key, item);
     }
 
     for (const item of candidates.values()) {
@@ -2502,9 +2599,29 @@
     applyEntrySenderParams(entry);
     if (entry.pc.signalingState === 'stable') {
       sendSignal(peerId, 'meta', { ok: true }, buildTrackMeta(entry));
-      if (!entry.makingOffer && (hasUnnegotiatedLocalSender(entry) || C.camOn || C.screenOn)) {
+      if (!entry.makingOffer && (hasUnnegotiatedLocalSender(entry) || C.micOn || C.camOn || C.screenOn)) {
         scheduleNegotiation(peerId, entry, false);
       }
+    }
+  }
+
+  function handlePeerVoiceSignal(peerId, msg) {
+    if (!C.joined || !peerId || !msg || typeof msg !== 'object') return;
+    const prev = C.remoteDcVoice.get(peerId);
+    const seq = Number.isFinite(Number(msg.seq)) ? Number(msg.seq) : null;
+    if (seq !== null && prev && typeof prev.seq === 'number' && seq < prev.seq) return;
+    const on = Boolean(msg.on);
+    const num = Number(msg.lvl);
+    const lvl = Number.isFinite(num) ? Math.min(1, Math.max(0, num)) : (on ? 0.08 : 0);
+    C.remoteDcVoice.set(peerId, {
+      on,
+      lvl: on ? Math.max(lvl, 0.03) : 0,
+      at: Date.now(),
+      seq: seq !== null ? seq : (prev && typeof prev.seq === 'number' ? prev.seq : 0)
+    });
+    if (!on) {
+      const st = C.remoteStatsVoice.get(peerId);
+      if (st) st.lvl = 0;
     }
   }
 
@@ -2514,22 +2631,7 @@
     try { msg = JSON.parse(raw); } catch { return; }
     if (!msg || typeof msg !== 'object') return;
     if (msg.t === 'spk') {
-      const prev = C.remoteDcVoice.get(peerId);
-      const seq = Number.isFinite(Number(msg.seq)) ? Number(msg.seq) : null;
-      if (seq !== null && prev && typeof prev.seq === 'number' && seq < prev.seq) return;
-      const on = Boolean(msg.on);
-      const num = Number(msg.lvl);
-      const lvl = Number.isFinite(num) ? Math.min(1, Math.max(0, num)) : (on ? 0.2 : 0);
-      C.remoteDcVoice.set(peerId, {
-        on,
-        lvl: on ? Math.max(lvl, 0.08) : 0,
-        at: Date.now(),
-        seq: seq !== null ? seq : (prev && typeof prev.seq === 'number' ? prev.seq : 0)
-      });
-      if (!on) {
-        const st = C.remoteStatsVoice.get(peerId);
-        if (st) st.lvl = 0;
-      }
+      handlePeerVoiceSignal(peerId, msg);
       return;
     }
     if (msg.t === 'resync') {
@@ -2545,13 +2647,13 @@
     dc.onopen = () => {
       if (!C.joined || entry.dc !== dc || !M || !M.user) return;
       if (C.micOn && C.speaking.has(M.user.id) && typeof dc.send === 'function') {
-        const curLvl = C.voiceLevels.get(M.user.id) || 0.12;
+        const curLvl = C.voiceLevels.get(M.user.id) || 0.08;
         C.dcSpkSeq = (C.dcSpkSeq || 0) + 1;
         try {
           dc.send(JSON.stringify({
             t: 'spk',
             on: true,
-            lvl: Math.round(Math.min(1, Math.max(0.08, curLvl)) * 100) / 100,
+            lvl: Math.round(Math.min(1, Math.max(0.03, curLvl)) * 100) / 100,
             seq: C.dcSpkSeq
           }));
         } catch {}
@@ -2565,19 +2667,44 @@
     const tNow = typeof now === 'number' ? now : Date.now();
     const isTalking = Boolean(talking && C.micOn);
     const prev = C.lastDcSpkSent || { on: false, at: 0 };
-    if (isTalking === prev.on && (!isTalking || tNow - prev.at < 250)) return;
-    C.lastDcSpkSent = { on: isTalking, at: tNow };
-    C.dcSpkSeq = (C.dcSpkSeq || 0) + 1;
-    const payload = JSON.stringify({
-      t: 'spk',
-      on: isTalking,
-      lvl: isTalking ? Math.round(Math.min(1, Math.max(0.08, lvl || 0)) * 100) / 100 : 0,
-      seq: C.dcSpkSeq
+    const outLvl = isTalking ? Math.round(Math.min(1, Math.max(0.03, lvl || 0)) * 100) / 100 : 0;
+    const shouldSendDc = isTalking !== prev.on || (isTalking && tNow - prev.at >= 250);
+    let seq = C.dcSpkSeq || 0;
+    if (shouldSendDc) {
+      C.lastDcSpkSent = { on: isTalking, at: tNow };
+      seq = (C.dcSpkSeq = seq + 1);
+      const payload = JSON.stringify({
+        t: 'spk',
+        on: isTalking,
+        lvl: outLvl,
+        seq
+      });
+      for (const entry of C.peers.values()) {
+        const dc = entry && entry.dc;
+        if (dc && dc.readyState === 'open' && typeof dc.send === 'function') {
+          try { dc.send(payload); } catch {}
+        }
+      }
+    }
+    // Если в комнате есть участники, у которых P2P DataChannel ещё не открыт, дублируем статус речи через серверный SSE
+    const myId = M && M.user ? M.user.id : '';
+    const otherPeers = (C.room && Array.isArray(C.room.participants))
+      ? C.room.participants.filter(p => p && p.userId && p.userId !== myId)
+      : [];
+    const missingDc = otherPeers.some(p => {
+      const e = C.peers.get(p.userId);
+      return !(e && e.dc && e.dc.readyState === 'open');
     });
-    for (const entry of C.peers.values()) {
-      const dc = entry && entry.dc;
-      if (dc && dc.readyState === 'open' && typeof dc.send === 'function') {
-        try { dc.send(payload); } catch {}
+    if (missingDc && C.joined && C.activeId) {
+      const prevSse = C.lastSseSpkSent || { on: false, at: 0 };
+      const shouldSendSse = isTalking !== prevSse.on || (isTalking && tNow - prevSse.at >= 600);
+      if (shouldSendSse) {
+        C.lastSseSpkSent = { on: isTalking, at: tNow };
+        if (!shouldSendDc) seq = (C.dcSpkSeq = seq + 1);
+        api('/message/conf/speaking', {
+          method: 'POST',
+          body: { confId: C.activeId, on: isTalking, lvl: outLvl, seq }
+        }).catch(() => {});
       }
     }
   }
@@ -2730,27 +2857,35 @@
     pc.onconnectionstatechange = () => {
       if (pc.connectionState === 'connected') {
         if (entry.disconnectTimer) { clearTimeout(entry.disconnectTimer); entry.disconnectTimer = null; }
+        entry.disconnectedSince = 0;
         applyEntrySenderParams(entry);
         routePeerRemoteTracks(peerId, entry);
       } else if (pc.connectionState === 'failed') {
+        if (!entry.disconnectedSince) entry.disconnectedSince = Date.now();
         if (polite) scheduleIceRecovery(2500);
         else triggerIceRestart();
       } else if (pc.connectionState === 'disconnected') {
+        if (!entry.disconnectedSince) entry.disconnectedSince = Date.now();
         scheduleIceRecovery(polite ? 5500 : 3500);
       }
+      patchHeaderAndDock();
     };
 
     pc.oniceconnectionstatechange = () => {
       if (pc.iceConnectionState === 'failed') {
+        if (!entry.disconnectedSince) entry.disconnectedSince = Date.now();
         if (polite) scheduleIceRecovery(2500);
         else triggerIceRestart();
       } else if (pc.iceConnectionState === 'disconnected') {
+        if (!entry.disconnectedSince) entry.disconnectedSince = Date.now();
         scheduleIceRecovery(polite ? 5500 : 3500);
       } else if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
         if (entry.disconnectTimer) { clearTimeout(entry.disconnectTimer); entry.disconnectTimer = null; }
+        entry.disconnectedSince = 0;
         applyEntrySenderParams(entry);
         routePeerRemoteTracks(peerId, entry);
       }
+      patchHeaderAndDock();
     };
 
     // Инициатор открывает легковесный упорядоченный P2P DataChannel: гарантирует ICE заранее + надёжно передаёт активного докладчика и resync!
@@ -2767,10 +2902,24 @@
     }
 
     syncPeerTracks(entry, peerId);
+    // Если impolite-пир зашёл без мик/камеры, гарантируем запуск начального offer с DataChannel (схлопывается с onnegotiationneeded в 1 offer)
+    if (!polite && entry.dc && pc.signalingState === 'stable' && !entry.negTimer && !entry.makingOffer) {
+      scheduleNegotiation(peerId, entry);
+    }
     // Масштабируем битрейт/fps существующих соединений под новое число участников в P2P-сетке
     if (C.peers.size > 1) rebalanceAllPeerEncodings();
 
     return entry;
+  }
+
+  function recreatePeerForIncomingOffer(peerId, incomingPcId) {
+    closePeer(peerId);
+    const fresh = ensurePeer(peerId);
+    if (!fresh) return null;
+    if (fresh.negTimer) { clearTimeout(fresh.negTimer); fresh.negTimer = null; }
+    if (!fresh.polite && fresh.dc) fresh.pendingNegotiation = true;
+    if (incomingPcId) fresh.remotePcId = incomingPcId;
+    return fresh;
   }
 
   function handleSignal(sig) {
@@ -2789,12 +2938,8 @@
     // синхронно сбрасываем и наш старый PC до setRemoteDescription, чтобы не ловить ошибку несовпадения m-lines!
     const incomingPcId = sig.meta && typeof sig.meta.pcId === 'string' ? sig.meta.pcId : '';
     if (sig.type === 'offer' && incomingPcId && entry.remotePcId && incomingPcId !== entry.remotePcId && !sig._retriedReset) {
-      closePeer(sig.from);
-      const fresh = ensurePeer(sig.from);
+      const fresh = recreatePeerForIncomingOffer(sig.from, incomingPcId);
       if (!fresh) return;
-      if (fresh.negTimer) { clearTimeout(fresh.negTimer); fresh.negTimer = null; }
-      if (!fresh.polite && fresh.dc) fresh.pendingNegotiation = true;
-      fresh.remotePcId = incomingPcId;
       sig._retriedReset = true;
       return processSignal(sig, fresh);
     }
@@ -2856,10 +3001,8 @@
               await pc.setRemoteDescription(desc);
             } catch (rbErr) {
               if (!sig._retriedReset) {
-                closePeer(sig.from);
-                const fresh = ensurePeer(sig.from);
+                const fresh = recreatePeerForIncomingOffer(sig.from, incomingPcId);
                 if (fresh) {
-                  if (incomingPcId) fresh.remotePcId = incomingPcId;
                   sig._retriedReset = true;
                   return processSignal(sig, fresh);
                 }
@@ -2868,10 +3011,8 @@
             }
           } else if (desc.type === 'offer' && !sig._retriedReset) {
             // Защита от несовпадения порядка m-lines при рассинхронизации пиров — пересоздаём PC и сразу принимаем offer
-            closePeer(sig.from);
-            const fresh = ensurePeer(sig.from);
+            const fresh = recreatePeerForIncomingOffer(sig.from, incomingPcId);
             if (fresh) {
-              if (incomingPcId) fresh.remotePcId = incomingPcId;
               sig._retriedReset = true;
               return processSignal(sig, fresh);
             }
@@ -3822,13 +3963,27 @@
       // Окно 2048 сэмплов (~43 мс при 48 кГц) вместо 256 (5 мс) исключает ложные провалы между слогами
       analyser.fftSize = 2048;
       src.connect(analyser);
+      // Нулевой GainNode -> destination заставляет Chrome/Safari/iOS реально протягивать аудиокадры через AnalyserNode без эха
+      let silentGain = null;
+      if (typeof ctx.createGain === 'function' && ctx.destination) {
+        try {
+          silentGain = ctx.createGain();
+          if (silentGain.gain) silentGain.gain.value = 0;
+          analyser.connect(silentGain);
+          silentGain.connect(ctx.destination);
+        } catch {
+          silentGain = null;
+        }
+      }
       C.analysers.set(uid, {
         ctx,
         src,
         analyser,
+        silentGain,
         trackId: tr.id,
         data: new Uint8Array(analyser.frequencyBinCount),
-        timeData: new Uint8Array(analyser.fftSize)
+        timeData: new Uint8Array(analyser.fftSize),
+        floatData: typeof Float32Array === 'function' ? new Float32Array(analyser.fftSize) : null
       });
     } catch {}
   }
@@ -3838,6 +3993,7 @@
     if (!a) return;
     try { a.src.disconnect(); } catch {}
     try { a.analyser.disconnect(); } catch {}
+    try { if (a.silentGain) a.silentGain.disconnect(); } catch {}
     C.analysers.delete(uid);
   }
 
@@ -3852,6 +4008,17 @@
   function sampleAnalyserLevel(a) {
     if (!a || !a.analyser) return 0;
     try {
+      // 32-bit float PCM без 8-битного порога квантования (ловит спокойную речь с ноутбучных/телефонных микрофонов)
+      if (typeof a.analyser.getFloatTimeDomainData === 'function' && a.floatData) {
+        a.analyser.getFloatTimeDomainData(a.floatData);
+        let sumSq = 0;
+        for (let i = 0; i < a.floatData.length; i++) {
+          const v = a.floatData[i];
+          sumSq += v * v;
+        }
+        const rms = Math.sqrt(sumSq / a.floatData.length);
+        if (rms > 0.002) return Math.min(1, rms * 3.2);
+      }
       if (typeof a.analyser.getByteTimeDomainData === 'function' && a.timeData) {
         a.analyser.getByteTimeDomainData(a.timeData);
         let sumSq = 0;
@@ -3860,13 +4027,14 @@
           sumSq += v * v;
         }
         const rms = Math.sqrt(sumSq / a.timeData.length);
-        if (rms > 0.0005) return Math.min(1, rms * 2.2);
+        if (rms > 0.002) return Math.min(1, rms * 3.2);
       }
       if (typeof a.analyser.getByteFrequencyData === 'function' && a.data) {
         a.analyser.getByteFrequencyData(a.data);
         let sum = 0;
         for (let i = 0; i < a.data.length; i++) sum += a.data[i];
-        return Math.min(1, (sum / a.data.length) / 255);
+        const avg = (sum / a.data.length) / 255;
+        return avg > 0.008 ? Math.min(1, avg * 1.4) : 0;
       }
     } catch {}
     return 0;
@@ -3874,7 +4042,7 @@
 
   function scaleRtpAudioLevel(raw) {
     if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0.002) return 0;
-    return Math.min(1, raw * 1.6);
+    return Math.min(1, raw * 2.2);
   }
 
   function sampleRemoteRtpAudioLevel(peerId) {
@@ -3897,10 +4065,10 @@
         const srcs = rx.getSynchronizationSources() || [];
         for (const s of srcs) {
           if (!s || typeof s.audioLevel !== 'number') continue;
-          // Игнорируем устаревшие источники (> 1.5 сек назад), учитывая и Unix ms, и performance.now()
+          // RTP-пакеты голоса идут каждые 20 мс: источник старше 450 мс уже замолчал
           if (typeof s.timestamp === 'number' && s.timestamp > 0) {
-            if (s.timestamp > 1e12 && now - s.timestamp > 1500) continue;
-            if (s.timestamp <= 1e12 && perfNow > 1500 && perfNow - s.timestamp > 1500) continue;
+            if (s.timestamp > 1e12 && now - s.timestamp > 450) continue;
+            if (s.timestamp <= 1e12 && perfNow > 450 && perfNow - s.timestamp > 450) continue;
           }
           if (s.audioLevel > best) best = s.audioLevel;
         }
@@ -3933,10 +4101,10 @@
     return { lvl: Math.min(1, Math.max(0, bestLvl)), byId: nextById };
   }
 
-  // Асинхронный резервный замер уровня голоса через pc.getStats() (работает даже там, где Chromium AnalyserNode и getSynchronizationSources отдают 0!)
+  // Асинхронный резервный замер уровня голоса через pc.getStats() (работает даже там, где Chromium/Safari AnalyserNode и getSynchronizationSources отдают 0!)
   function pollPeerAudioStats(now) {
     if (!C.joined || !C.peers.size) return;
-    const needLocalStats = Boolean(C.micOn && (!C.audioCtx || C.audioCtx.state !== 'running'));
+    const needLocalStats = Boolean(C.micOn && (!C.audioCtx || C.audioCtx.state !== 'running' || !(C.lastLocalAnaLvl > 0.005)));
     let localStatsPolled = false;
     for (const [peerId, entry] of C.peers.entries()) {
       const pc = entry && entry.pc;
@@ -3978,12 +4146,13 @@
     const now = typeof nowOverride === 'number' ? nowOverride : Date.now();
     const myId = M && M.user ? M.user.id : '';
     if (uid === myId) {
-      if (!C.micOn) return 0;
+      if (!C.micOn) { C.lastLocalAnaLvl = 0; return 0; }
       if (!C.analysers.has(uid) && liveTrack(C.audioStream, 'audio')) {
         attachVoiceMonitor(uid, C.audioStream);
       }
       resumeAudioCtx(C.audioCtx);
       const ana = sampleAnalyserLevel(C.analysers.get(uid));
+      C.lastLocalAnaLvl = ana;
       const locSt = C.localStatsVoice;
       const stLvl = (locSt && now - locSt.at <= 1800) ? locSt.lvl : 0;
       return Math.max(ana, stLvl);
@@ -3991,10 +4160,12 @@
     const peerInfo = C.room && (C.room.participants || []).find(p => p.userId === uid);
     if (peerInfo && peerInfo.micOn === false) return 0;
     const dcV = C.remoteDcVoice.get(uid);
-    const dcLvl = (dcV && now - dcV.at <= 1500) ? (dcV.on ? dcV.lvl : 0) : 0;
+    const freshDc = Boolean(dcV && now - dcV.at <= 1500);
+    const dcExplicitSilence = Boolean(dcV && !dcV.on && now - dcV.at <= 500);
+    const dcLvl = freshDc ? (dcV.on ? dcV.lvl : 0) : 0;
     const stV = C.remoteStatsVoice.get(uid);
     const stLvl = (stV && now - stV.at <= 1800) ? stV.lvl : 0;
-    const rtp = sampleRemoteRtpAudioLevel(uid);
+    const rtp = dcExplicitSilence ? 0 : sampleRemoteRtpAudioLevel(uid);
     const ana = sampleAnalyserLevel(C.analysers.get(uid));
     return Math.max(dcLvl, stLvl, rtp, ana);
   }
@@ -4010,6 +4181,12 @@
         if (!v.srcObject || v.hidden) return;
         if (v.paused && typeof v.play === 'function') v.play().catch(() => {});
         syncVideoReadyUI(v);
+      });
+    }
+    const audioBin = document.getElementById('cfAudioBin');
+    if (audioBin && typeof audioBin.querySelectorAll === 'function') {
+      audioBin.querySelectorAll('audio').forEach(a => {
+        if (a.srcObject && a.paused && typeof a.play === 'function') a.play().catch(() => {});
       });
     }
     const myId = M && M.user ? M.user.id : '';
@@ -4079,6 +4256,24 @@
         }
       } else if (pc.signalingState === 'stable') {
         entry.stuckOfferCount = 0;
+      }
+
+      const audStream = p.micOn ? C.remoteAudio.get(p.userId) : null;
+      const audTr = audStream ? liveTrack(audStream, 'audio') : null;
+      const missingAud = Boolean(p.micOn && entry.remoteTracks && (!audTr || audTr.muted));
+      if (missingAud) {
+        if (!entry.audioStallSince) entry.audioStallSince = now;
+        if (now - entry.audioStallSince >= 3500 && now - (entry.lastAudioResyncAt || 0) >= 8000) {
+          entry.lastAudioResyncAt = now;
+          routePeerRemoteTracks(p.userId, entry);
+          if (entry.dc && entry.dc.readyState === 'open' && typeof entry.dc.send === 'function') {
+            try { entry.dc.send(JSON.stringify({ t: 'resync' })); } catch {}
+          } else {
+            sendSignal(p.userId, 'meta', { resync: true }, buildTrackMeta(entry));
+          }
+        }
+      } else {
+        entry.audioStallSince = 0;
       }
 
       if (!p.camOn && !p.screenOn) {
@@ -4180,8 +4375,9 @@
       if (C.watchdogTick % 20 === 0) checkStalledMedia(now);
     }
 
-    // Временное сглаживание: быстрая атака (1 тик) и плавный спад ~450 мс — короткие паузы между слогами не сбрасывают speakingSince!
-    const decay = Math.pow(0.20, dt / 300);
+    // Временное сглаживание: быстрая атака (1 тик) и плавный спад ~450 мс — короткие паузы между слогами не сбрасывают speakingSince,
+    // но после реальной остановки речи статус быстро освобождается без залипания
+    const decay = Math.pow(0.16, dt / 300);
     let changed = false;
     let bestId = '';
     let bestLvl = 0;
@@ -4194,8 +4390,8 @@
       const lvl = raw > prev ? (prev * 0.2 + raw * 0.8) : (prev * decay + raw * (1 - decay));
       C.voiceLevels.set(uid, lvl);
       const wasTalking = C.speaking.has(uid);
-      // Гистерезис на нормализованной шкале [0..1]
-      const nowTalking = wasTalking ? lvl >= 0.018 : lvl >= 0.035;
+      // Гистерезис на нормализованной шкале [0..1] (откалиброван под обычную речь с ноутбучных/телефонных микрофонов)
+      const nowTalking = wasTalking ? lvl >= 0.016 : lvl >= 0.025;
       if (nowTalking && !wasTalking) {
         C.speaking.add(uid);
         C.speakingSince.set(uid, now);
@@ -4215,7 +4411,7 @@
       }
     }
 
-    // Мгновенно рассылаем свой статус речи всем собеседникам по P2P DataChannel (гарантирует работу «Докладчика» на всех браузерах!)
+    // Мгновенно рассылаем свой статус речи всем собеседникам по P2P DataChannel (+ SSE-резерв при закрытом DC)
     broadcastLocalVoice(myTalkingNow, localLvl, now);
 
     // Кто говорит прямо сейчас (любой участник, включая тебя) — того сразу выводим на главный экран!
@@ -4230,30 +4426,30 @@
       if (!curId) {
         C.activeSpeakerId = bestId;
         C.lastSpeakerId = bestId;
-        C.speakerHoldUntil = now + 800;
+        C.speakerHoldUntil = now + 700;
         speakerChanged = true;
       } else if (curId === bestId) {
         if (C.activeSpeakerId !== bestId) {
           C.activeSpeakerId = bestId;
           C.lastSpeakerId = bestId;
-          C.speakerHoldUntil = now + 800;
+          C.speakerHoldUntil = now + 700;
           speakerChanged = true;
         }
       } else if (!C.speaking.has(curId)) {
-        // Предыдущий докладчик замолчал — быстро переключаемся на нового говорящего (порог 150 мс от случайных щелчков)
-        if (now - bestSince >= 150) {
+        // Предыдущий докладчик замолчал — быстро переключаемся на нового говорящего (порог 100 мс от случайных щелчков)
+        if (now - bestSince >= 100) {
           C.activeSpeakerId = bestId;
           C.lastSpeakerId = bestId;
-          C.speakerHoldUntil = now + 800;
+          C.speakerHoldUntil = now + 700;
           speakerChanged = true;
         }
       } else {
-        // Говорят двое одновременно — переключаемся после короткого удержания, если новый докладчик говорит стабильно (>= 200 мс) и громче
+        // Говорят двое одновременно — переключаемся после короткого удержания, если новый докладчик говорит стабильно (>= 180 мс) и громче
         const curLvl = C.voiceLevels.get(curId) || 0;
-        if (now >= (C.speakerHoldUntil || 0) && now - bestSince >= 200 && bestLvl > curLvl * 1.15) {
+        if (now >= (C.speakerHoldUntil || 0) && now - bestSince >= 180 && bestLvl > curLvl * 1.15) {
           C.activeSpeakerId = bestId;
           C.lastSpeakerId = bestId;
-          C.speakerHoldUntil = now + 800;
+          C.speakerHoldUntil = now + 700;
           speakerChanged = true;
         }
       }
@@ -4823,6 +5019,52 @@
     patchHeaderAndDock();
   }
 
+  function getConnectionHealth() {
+    if (!C.joined || !C.room) return null;
+    if (C.sseAbort && C.sseConnected === false) {
+      return { state: 'offline', label: t('Переподключение…'), actionable: true };
+    }
+    const myId = M && M.user ? M.user.id : '';
+    const remotes = (C.room.participants || []).filter(p => p && p.userId && p.userId !== myId);
+    if (!remotes.length) return null;
+    let connected = 0;
+    let failed = 0;
+    const now = Date.now();
+    for (const p of remotes) {
+      const e = C.peers.get(p.userId);
+      const pc = e && e.pc;
+      if (!pc) continue;
+      if (pc.connectionState === 'connected' || pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
+        connected += 1;
+      } else if (pc.connectionState === 'failed' || pc.iceConnectionState === 'failed' || ((pc.connectionState === 'disconnected' || pc.iceConnectionState === 'disconnected') && e.disconnectedSince && now - e.disconnectedSince >= 5000)) {
+        failed += 1;
+      }
+    }
+    if (failed > 0) return { state: 'problem', label: t('Переподключить связь'), actionable: true };
+    if (connected < remotes.length) return { state: 'connecting', label: t('Подключение…'), actionable: false };
+    return { state: 'ok', label: t('Связь стабильна'), actionable: false };
+  }
+
+  function reconnectConferencePeers() {
+    if (!C.joined || !C.room || !C.activeId) return;
+    if (C.sseConnected === false) connectEvents(C.activeId);
+    const myId = M && M.user ? M.user.id : '';
+    let resetCount = 0;
+    for (const p of C.room.participants || []) {
+      if (!p || !p.userId || p.userId === myId) continue;
+      const e = C.peers.get(p.userId);
+      const pc = e && e.pc;
+      const isOk = pc && (pc.connectionState === 'connected' || pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed');
+      if (!isOk) {
+        closePeer(p.userId);
+        ensurePeer(p.userId);
+        resetCount += 1;
+      }
+    }
+    toast(t(resetCount ? 'Переподключаем связь…' : 'Проверяем подключение…'));
+    patchHeaderAndDock();
+  }
+
   function patchHeaderAndDock() {
     const r = C.room;
     if (!r) return;
@@ -4841,6 +5083,7 @@
     // Верхняя панель в едином стиле KU Message + понятные кнопки вида и полного экрана
     const isRecLive = Boolean(C.rec.active || r.recordingActive);
     const recStartAt = C.rec.startedAt || r.recordingStartedAt || Date.now();
+    const connHealth = getConnectionHealth();
     const topbar = document.getElementById('cfTopbar');
     if (topbar) {
       topbar.innerHTML = `
@@ -4851,6 +5094,11 @@
             <b>${esc(r.title)}</b>
             <small>${esc(tv(r.subjectTitle))} · ${esc(t(mm.short))} · <span id="cfClock">${fmtDur(Date.now() - r.createdAt)}</span></small>
           </div>
+          ${connHealth && connHealth.state !== 'ok' ? (
+            connHealth.actionable
+              ? `<button type="button" class="cf-conn-pill is-${connHealth.state}" id="cfConnPill" title="${t('Нажмите, чтобы переподключить WebRTC-связь')}"><i class="cf-conn-dot"></i><span>${esc(connHealth.label)}</span></button>`
+              : `<span class="cf-conn-pill is-${connHealth.state}" id="cfConnPill"><i class="cf-conn-dot"></i><span>${esc(connHealth.label)}</span></span>`
+          ) : ''}
         </div>
         <div class="cf-tb-r">
           ${isRecLive ? `
@@ -4882,6 +5130,8 @@
           </button>
         </div>
       `;
+      const connPill = topbar.querySelector('#cfConnPill');
+      if (connPill && connPill.tagName === 'BUTTON') connPill.onclick = () => reconnectConferencePeers();
       const topHands = topbar.querySelector('#cfBtnHandsTop');
       if (topHands) topHands.onclick = () => { C.drawer = 'people'; patchHeaderAndDock(); patchDrawer(); };
       topbar.querySelector('#cfViewGallery').onclick = () => {

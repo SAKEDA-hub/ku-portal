@@ -3631,3 +3631,354 @@ test('minimized conference PiP window drags freely within viewport with persiste
   elements.get('cfMiniBack').onclick({ stopPropagation() {} });
   assert.equal(sandbox.location.hash, '#/conf/c_pip', 'Expand button must navigate back to active conference');
 });
+
+test('conference connectivity & speaker reliability: ephemeral TURN, SSE speaking fallback, zero-gain Float32 analyser, audio watchdog, auto-rejoin, and reconnect UI', async (t) => {
+  const vm = require('node:vm');
+  const root = path.join(__dirname, '..');
+
+  // 1. Сервер: /api/message/conf/speaking доставляет peer_speaking по SSE + динамический HMAC TURN через KU_TURN_URLS/KU_TURN_SECRET
+  const app = installation(t, true, {
+    KU_TURN_URLS: 'turn:turn.example.kz:3478,turns:turn.example.kz:5349',
+    KU_TURN_SECRET: 'test-turn-hmac-secret'
+  });
+  await app.start();
+  const baseMatch = /KU Portal: (http:\/\/127\.0\.0\.1:\d+)/.exec(app.output());
+  assert.ok(baseMatch);
+  const baseUrl = baseMatch[1];
+
+  const creds = demoCredentials(app);
+  const teacher = await loginPortal(app, 'teacher@demo.kz', creds['teacher@demo.kz']);
+  const student = await loginPortal(app, 'student@demo.kz', creds['student@demo.kz']);
+  const tList = await app.request('/api/message/list', { token: teacher.token });
+  const space = tList.value.spaces[0];
+
+  const created = await app.request('/api/message/conf/create', {
+    token: teacher.token,
+    body: { ch: space.id, mode: 'audio_lecture', title: 'Проверка связи и докладчика' }
+  });
+  assert.equal(created.status, 200);
+  const confId = created.value.room.id;
+  const turnEntry = (created.value.room.iceServers || []).find(s => Array.isArray(s.urls) && s.urls.some(u => u.startsWith('turn:')));
+  assert.ok(turnEntry, 'server must include TURN server when KU_TURN_URLS and KU_TURN_SECRET are configured');
+  assert.match(turnEntry.username, /^\d+:/, 'ephemeral TURN username must include expiry timestamp');
+  assert.ok(turnEntry.credential && turnEntry.credential.length > 10, 'ephemeral TURN HMAC credential must be generated');
+
+  await app.request('/api/message/conf/join', { token: teacher.token, body: { confId, micOn: true, camOn: false } });
+  await app.request('/api/message/conf/join', { token: student.token, body: { confId, micOn: true, camOn: false } });
+
+  const sseAbort = new AbortController();
+  const sseRes = await fetch(`${baseUrl}/api/message/conf/events?id=${encodeURIComponent(confId)}`, {
+    headers: { Authorization: 'Bearer ' + student.token },
+    signal: sseAbort.signal
+  });
+  assert.equal(sseRes.status, 200);
+  const reader = sseRes.body.getReader();
+  const dec = new TextDecoder();
+  await reader.read(); // connected
+
+  const spkRes = await app.request('/api/message/conf/speaking', {
+    token: teacher.token,
+    body: { confId, on: true, lvl: 0.42, seq: 7 }
+  });
+  assert.equal(spkRes.status, 200);
+
+  let spkChunk = '';
+  for (let i = 0; i < 4; i++) {
+    const ch = await reader.read();
+    if (ch.value) spkChunk += dec.decode(ch.value, { stream: true });
+    if (ch.done || spkChunk.includes('peer_speaking')) break;
+  }
+  sseAbort.abort();
+  assert.match(spkChunk, /event:\s*peer_speaking/);
+  assert.match(spkChunk, /"on":true/);
+  assert.match(spkChunk, /"seq":7/);
+
+  // 2. Клиент: zero-gain Float32 analyser, SSE speaking fallback, audio watchdog, keep-track mute, auto-rejoin и кнопка переподключения
+  const elements = new Map();
+  const makeEl = (tag = 'div', id = '') => {
+    const el = {
+      tagName: String(tag).toUpperCase(),
+      _id: id,
+      get id() { return this._id; },
+      set id(v) { this._id = String(v || ''); if (this._id) elements.set(this._id, el); },
+      _html: '',
+      get innerHTML() { return this._html; },
+      set innerHTML(val) {
+        this._html = String(val || '');
+        for (const m of this._html.matchAll(/<([a-z0-9]+)[^>]*\bid="([^"]+)"/gi)) {
+          if (!elements.has(m[2])) makeEl(m[1], m[2]);
+        }
+      },
+      className: '', textContent: '', title: '', value: '', hidden: false, disabled: false,
+      muted: false, autoplay: false, playsInline: false, paused: false, srcObject: null,
+      children: [], dataset: {},
+      style: { setProperty() {}, removeProperty() {} },
+      classList: {
+        _set: new Set(),
+        add(...cs) { cs.forEach(c => this._set.add(c)); },
+        remove(...cs) { cs.forEach(c => this._set.delete(c)); },
+        toggle(c, on) { if (on === undefined ? !this._set.has(c) : on) this._set.add(c); else this._set.delete(c); },
+        contains(c) { return this._set.has(c); }
+      },
+      setAttribute() {},
+      remove() {
+        if (this._id && elements.get(this._id) === this) elements.delete(this._id);
+      },
+      appendChild(ch) { if (ch) { this.children.push(ch); ch.parentNode = this; if (ch.id) elements.set(ch.id, ch); } return ch; },
+      insertBefore(ch) { return this.appendChild(ch); },
+      play: async () => { el.paused = false; },
+      pause() { el.paused = true; },
+      addEventListener() {},
+      querySelector(sel) {
+        if (sel.startsWith('#')) return elements.get(sel.slice(1)) || null;
+        return null;
+      },
+      querySelectorAll(sel) {
+        if (sel === 'audio' && this._id === 'cfAudioBin') return this.children.filter(c => c.tagName === 'AUDIO');
+        return [];
+      }
+    };
+    if (id) elements.set(id, el);
+    return el;
+  };
+  const bodyEl = makeEl('body', 'body');
+  makeEl('div', 'main'); makeEl('div', 'app'); makeEl('div', 'list'); makeEl('div', 'km');
+
+  let floatAmp = 0;
+  let silentGainConnected = false;
+  let silentGainValue = 1;
+  let localMediaStatsLevel = 0;
+  let rtpStaleLevel = 0;
+  const fetchCalls = [];
+  let pcCreatedCount = 0;
+
+  class FakeAudioContext {
+    constructor() { this.state = 'running'; this.destination = { kind: 'destination' }; }
+    resume() { return Promise.resolve(); }
+    close() { this.state = 'closed'; return Promise.resolve(); }
+    createMediaStreamSource() { return { connect() {}, disconnect() {} }; }
+    createGain() {
+      const g = {
+        gain: { value: 1 },
+        connect(dest) { if (dest && dest.kind === 'destination') { silentGainConnected = true; silentGainValue = g.gain.value; } },
+        disconnect() {}
+      };
+      return g;
+    }
+    createAnalyser() {
+      return {
+        fftSize: 2048,
+        frequencyBinCount: 1024,
+        connect() {},
+        disconnect() {},
+        getFloatTimeDomainData(arr) {
+          for (let i = 0; i < arr.length; i++) arr[i] = i % 2 === 0 ? floatAmp : -floatAmp;
+        }
+      };
+    }
+  }
+
+  class FakeMediaStream {
+    constructor(tracks = []) { this._tracks = tracks; }
+    getTracks() { return this._tracks; }
+    getAudioTracks() { return this._tracks.filter(t => t.kind === 'audio'); }
+    getVideoTracks() { return this._tracks.filter(t => t.kind === 'video'); }
+  }
+
+  class FakePC {
+    constructor() {
+      pcCreatedCount += 1;
+      this.signalingState = 'stable';
+      this.connectionState = 'connected';
+      this.iceConnectionState = 'connected';
+      this.localDescription = null;
+      this.remoteDescription = null;
+      this._senders = [];
+      this.sctp = {};
+    }
+    addTrack(track) {
+      const s = { track, replaceTrack: async (next) => { s.track = next; s._replacedWith = next; } };
+      this._senders.push(s);
+      return s;
+    }
+    getSenders() { return this._senders; }
+    getTransceivers() { return []; }
+    getReceivers() {
+      return [{
+        track: { kind: 'audio', readyState: 'live' },
+        getSynchronizationSources: () => [{ audioLevel: rtpStaleLevel, timestamp: Date.now() }]
+      }];
+    }
+    async getStats() {
+      const reps = [{ type: 'media-source', kind: 'audio', audioLevel: localMediaStatsLevel }];
+      return { forEach: (fn) => reps.forEach(fn) };
+    }
+    async createOffer() { return { type: 'offer', sdp: 'v=0' }; }
+    async setLocalDescription(d) { this.localDescription = d || { type: 'offer', sdp: 'v=0' }; }
+    createDataChannel() { return { readyState: 'connecting', send() {}, close() {} }; }
+    close() { this.signalingState = 'closed'; }
+  }
+
+  const sandbox = {
+    console, setTimeout, clearTimeout, setInterval: () => 0, clearInterval: () => {},
+    AbortController, TextDecoder, URL, URLSearchParams, Float32Array,
+    AudioContext: FakeAudioContext,
+    MediaStream: FakeMediaStream,
+    RTCPeerConnection: FakePC,
+    CSS: { escape: (s) => String(s) },
+    fetch: async (url, opts) => {
+      const body = opts && opts.body ? JSON.parse(opts.body) : null;
+      fetchCalls.push({ url: String(url), body });
+      if (String(url).includes('/api/message/conf/join')) {
+        return {
+          ok: true,
+          json: async () => ({
+            room: {
+              id: 'c_net', title: 'Связь', subjectTitle: 'Предмет', teacherId: 'tch_1',
+              mode: 'audio_lecture', status: 'live', createdAt: Date.now() - 2000, participantCount: 2,
+              participants: [
+                { userId: 'tch_1', fio: 'Преподаватель', role: 'teacher', micOn: true, camOn: false, screenOn: false, handRaised: false, joinedAt: 1 },
+                { userId: 'std_1', fio: 'Алина', role: 'student', micOn: true, camOn: false, screenOn: false, handRaised: false, joinedAt: 2 }
+              ]
+            }
+          })
+        };
+      }
+      return { ok: true, json: async () => ({ ok: true }) };
+    },
+    localStorage: { _m: {}, getItem(k) { return this._m[k] || null; }, setItem(k, v) { this._m[k] = String(v); }, removeItem(k) { delete this._m[k]; } },
+    sessionStorage: { _m: {}, getItem(k) { return this._m[k] || null; }, setItem(k, v) { this._m[k] = String(v); } },
+    navigator: { mediaDevices: null },
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    location: { origin: baseUrl, hostname: '127.0.0.1', pathname: '/ku-message/', href: baseUrl + '/ku-message/', hash: '#/conf/c_net' },
+    history: { replaceState() {} },
+    document: {
+      title: '', visibilityState: 'visible', activeElement: null,
+      documentElement: { dataset: {}, lang: 'ru' },
+      body: bodyEl,
+      createElement: (tag) => makeEl(tag),
+      getElementById: (id) => elements.get(id) || null,
+      querySelector: () => null, querySelectorAll: () => [],
+      addEventListener() {}, removeEventListener() {}
+    },
+    addEventListener() {}, removeEventListener() {}
+  };
+  sandbox.window = sandbox; sandbox.self = sandbox;
+  vm.createContext(sandbox);
+  for (const rel of ['public/i18n.js', 'ku-message/core.js']) {
+    vm.runInContext(fs.readFileSync(path.join(root, rel), 'utf8'), sandbox, { filename: rel });
+  }
+  const confCode = fs.readFileSync(path.join(root, 'ku-message/conference.js'), 'utf8')
+    .replace('window.KUConf = {', 'window.__cfNet = { C, mountActiveShell, patchActiveRoom, ensurePeer, syncPeerTracks, pollActiveSpeakers, pollPeerAudioStats, checkStalledMedia, onSseEvent, getConnectionHealth };\n  window.KUConf = {');
+  vm.runInContext(confCode, sandbox, { filename: 'ku-message/conference.js' });
+
+  vm.runInContext(`
+    M.token = 'tok';
+    M.user = { id: 'std_1', fio: 'Алина', role: 'student' };
+    window.__cfNet.C.joined = true;
+    window.__cfNet.C.activeId = 'c_net';
+    window.__cfNet.C.viewedId = 'c_net';
+    window.__cfNet.C.sseConnected = true;
+    window.__cfNet.C.prefs.viewMode = 'speaker';
+    window.__cfNet.C.micOn = true;
+    window.__cfNet.C.audioStream = new MediaStream([{ id: 'my-aud', kind: 'audio', readyState: 'live', enabled: true }]);
+    window.__cfNet.C.room = {
+      id: 'c_net', title: 'Связь', subjectTitle: 'Предмет', teacherId: 'tch_1',
+      mode: 'audio_lecture', status: 'live', createdAt: Date.now() - 2000, participantCount: 2,
+      participants: [
+        { userId: 'tch_1', fio: 'Преподаватель', role: 'teacher', micOn: true, camOn: false, screenOn: false, handRaised: false, joinedAt: 1 },
+        { userId: 'std_1', fio: 'Алина', role: 'student', micOn: true, camOn: false, screenOn: false, handRaised: false, joinedAt: 2 }
+      ]
+    };
+    window.__cfNet.ensurePeer('tch_1');
+    window.__cfNet.mountActiveShell();
+    window.__cfNet.patchActiveRoom();
+  `, sandbox);
+
+  // 2a. Zero-gain Float32 analyser ловит тихую/обычную речь (rms = 0.01) + отправляет SSE /speaking при незакрытом/неоткрытом DC!
+  floatAmp = 0.01;
+  vm.runInContext('window.__cfNet.pollActiveSpeakers(1000);', sandbox);
+  assert.equal(silentGainConnected, true, 'AnalyserNode must connect through silent GainNode to AudioContext.destination');
+  assert.equal(silentGainValue, 0, 'silent sink gain must stay 0 to avoid echo');
+  assert.equal(vm.runInContext('window.__cfNet.C.activeSpeakerId', sandbox), 'std_1', 'normal/quiet speech (rms=0.01) must trigger active speaker via Float32 analyser');
+  assert.ok(fetchCalls.some(c => c.url.includes('/api/message/conf/speaking') && c.body && c.body.on === true), 'when DataChannel is not open, local speech must fall back to /api/message/conf/speaking');
+
+  // 2b. Когда analyser возвращает 0, но AudioContext running, pollPeerAudioStats всё равно опрашивает media-source!
+  floatAmp = 0;
+  vm.runInContext('window.__cfNet.pollActiveSpeakers(1600); window.__cfNet.pollActiveSpeakers(2200);', sandbox);
+  localMediaStatsLevel = 0.08;
+  vm.runInContext('window.__cfNet.pollPeerAudioStats(2300);', sandbox);
+  await new Promise(r => setTimeout(r, 15));
+  assert.ok(vm.runInContext('window.__cfNet.C.localStatsVoice && window.__cfNet.C.localStatsVoice.lvl > 0.1', sandbox), 'local media-source getStats fallback must run whenever analyser reports 0');
+
+  // 2c. Получение SSE peer_speaking от преподавателя выводит его на сцену, а peer_speaking(on:false) глушит устаревший RTP echo
+  localMediaStatsLevel = 0;
+  vm.runInContext(`
+    window.__cfNet.C.localStatsVoice = null;
+    window.__cfNet.onSseEvent('peer_speaking', { userId: 'tch_1', on: true, lvl: 0.35, seq: 1 });
+    window.__cfNet.pollActiveSpeakers(3000);
+    window.__cfNet.pollActiveSpeakers(3200);
+  `, sandbox);
+  assert.equal(elements.get('cfStageVideo').dataset.stageTarget, 'cam:tch_1', 'SSE peer_speaking must switch stage to speaking teacher even without DataChannel');
+
+  rtpStaleLevel = 0.25;
+  vm.runInContext(`window.__cfNet.onSseEvent('peer_speaking', { userId: 'tch_1', on: false, lvl: 0, seq: 2 });`, sandbox);
+  const sampledAfterStop = vm.runInContext(`
+    window.__cfNet.C.voiceLevels.set('tch_1', 0);
+    window.__cfNet.pollActiveSpeakers(Date.now());
+    window.__cfNet.C.speaking.has('tch_1');
+  `, sandbox);
+  assert.equal(sampledAfterStop, false, 'explicit spk:false must suppress stale RTP audioLevel echo immediately');
+
+  // 2d. Mute оставляет живой аудиотрек на audioSender (enabled=false, без replaceTrack(null))
+  vm.runInContext(`
+    window.__cfNet.C.micOn = false;
+    window.__cfNet.C.audioStream.getAudioTracks()[0].enabled = false;
+    window.__cfNet.syncPeerTracks(window.__cfNet.C.peers.get('tch_1'), 'tch_1');
+  `, sandbox);
+  assert.ok(vm.runInContext('window.__cfNet.C.peers.get("tch_1").audioSender.track !== null', sandbox), 'muting with live mic track must keep audioSender track attached to avoid transceiver downgrade');
+
+  // 2e. Watchdog checkStalledMedia возобновляет приостановленный <audio> в #cfAudioBin и шлёт resync при отсутствии аудио
+  const audioBin = makeEl('div', 'cfAudioBin');
+  bodyEl.appendChild(audioBin);
+  const pausedAud = makeEl('audio');
+  pausedAud.srcObject = new FakeMediaStream([{ id: 'r-aud', kind: 'audio', readyState: 'live' }]);
+  pausedAud.paused = true;
+  audioBin.appendChild(pausedAud);
+  const sigCountBefore = fetchCalls.filter(c => c.url.includes('/api/message/conf/signal')).length;
+  vm.runInContext('window.__cfNet.checkStalledMedia(10000); window.__cfNet.checkStalledMedia(14000);', sandbox);
+  await new Promise(r => setTimeout(r, 15));
+  assert.equal(pausedAud.paused, false, 'checkStalledMedia must resume paused remote <audio> elements');
+  const sigCountAfter = fetchCalls.filter(c => c.url.includes('/api/message/conf/signal')).length;
+  assert.ok(sigCountAfter > sigCountBefore, 'checkStalledMedia must request resync for missing audio in audio-only calls');
+
+  // 2f. Индикатор состояния связи показывает кнопку переподключения при сбое ICE и пересоздаёт пира по клику
+  const pcsBeforeReconnect = pcCreatedCount;
+  vm.runInContext(`
+    const e = window.__cfNet.C.peers.get('tch_1');
+    e.pc.connectionState = 'failed';
+    e.pc.iceConnectionState = 'failed';
+    window.__cfNet.patchActiveRoom();
+  `, sandbox);
+  const connPill = elements.get('cfConnPill');
+  assert.ok(connPill && connPill.tagName === 'BUTTON', 'failed peer connection must show actionable reconnect button in topbar');
+  connPill.onclick();
+  assert.ok(pcCreatedCount > pcsBeforeReconnect, 'clicking reconnect pill must recreate failed peer connection');
+
+  // 2g. Авто-переподключение при SSE connected без себя в списке участников (после сетевого таймаута >65с)
+  const joinsBefore = fetchCalls.filter(c => c.url.includes('/api/message/conf/join')).length;
+  vm.runInContext(`
+    window.__cfNet.onSseEvent('connected', {
+      room: {
+        id: 'c_net', title: 'Связь', subjectTitle: 'Предмет', teacherId: 'tch_1',
+        mode: 'audio_lecture', status: 'live', createdAt: Date.now() - 2000, participantCount: 1,
+        participants: [
+          { userId: 'tch_1', fio: 'Преподаватель', role: 'teacher', micOn: true, camOn: false, screenOn: false, handRaised: false, joinedAt: 1 }
+        ]
+      }
+    });
+  `, sandbox);
+  await new Promise(r => setTimeout(r, 20));
+  const joinsAfter = fetchCalls.filter(c => c.url.includes('/api/message/conf/join')).length;
+  assert.equal(joinsAfter, joinsBefore + 1, 'SSE reconnect missing self from room must trigger silent /join recovery');
+});
