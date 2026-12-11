@@ -83,7 +83,7 @@ function syncSequences(target) {
     const n = Number(m[2]);
     if (Number.isSafeInteger(n) && n > (target.seq[m[1]] || 0)) target.seq[m[1]] = n;
   };
-  for (const list of [target.users, target.subjects, target.schedule, target.grades, target.polls, target.help,
+  for (const list of [target.users, target.subjects, target.schedule, target.grades, target.attendance, target.polls, target.help,
     target.chat?.msgs, target.chat?.materials, target.chat?.tasks, target.dorm?.requests, target.dorm?.news]) {
     if (Array.isArray(list)) for (const row of list) bump(row?.id);
   }
@@ -554,6 +554,7 @@ const account = require('./server/account').createAccount({ getDB: () => db, sav
   pubUser, settingsOf, SETTING_DEFAULTS, SETTING_TEXT_MAX, PASS_SHORT, subjName, teacherFio, WEEKDAYS, requiresAdminMfa: adminMfaRequired, notifyUsers: messages.notifyUsers });
 const study = require('./server/study').createStudy({ getDB: () => db, saveDB, ok, bad, audit, nid, isOnline, settingsOf, pushInbox, subjName, teacherFio,
   avgOf, nextLesson, detectDiscipline, teacherHasGroup, teacherGroups, WEEKDAYS });
+const attendance = require('./server/attendance').createAttendance({ getDB: () => db, saveDB, ok, bad, audit, nid, subjName, teacherFio, teacherGroups, WEEKDAYS });
 const admin = require('./server/admin').createAdmin({ getDB: () => db, saveDB, nid, ok, bad, sec, audit, passError, reqToken, dropUserSessions, isOnline, DATA, help,
   FILE_STORAGE, allowDocumentSnapshots: PORTAL_DRIVER === 'json',
   provisionQueue: portalStore, clearRotationBackups: () => store?.clearBackups(), seedTestExams: () => examSync.seedPortalTestExams?.(), getTeacherGroups: teacherGroups });
@@ -839,6 +840,7 @@ async function handleRequest(req, res) {
 
     if (await account(p, req, res, u, body) !== false) return; // server/account.js
     if (await study(p, req, res, u, body, url) !== false) return; // server/study.js
+    if (await attendance(p, req, res, u, body, url) !== false) return; // server/attendance.js
 
     return bad(res, 404, 'Не найдено');
 }

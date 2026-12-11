@@ -1,0 +1,133 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const zlib = require('node:zlib');
+const { installation } = require('./harness');
+
+function unzipXml(buf, targetName) {
+  let off = 0;
+  while (off + 30 <= buf.length && buf.readUInt32LE(off) === 0x04034b50) {
+    const method = buf.readUInt16LE(off + 8);
+    const compLen = buf.readUInt32LE(off + 18);
+    const nameLen = buf.readUInt16LE(off + 26);
+    const extraLen = buf.readUInt16LE(off + 28);
+    const name = buf.toString('utf8', off + 30, off + 30 + nameLen);
+    const dataStart = off + 30 + nameLen + extraLen;
+    const raw = buf.subarray(dataStart, dataStart + compLen);
+    if (name === targetName) {
+      return (method === 8 ? zlib.inflateRawSync(raw) : raw).toString('utf8');
+    }
+    off = dataStart + compLen;
+  }
+  return '';
+}
+
+test('teacher attendance: auto-detects live multi-group lecture, saves Anki/list marks, updates late student, and exports valid .xlsx', async (t) => {
+  const app = installation(t);
+  await app.start();
+
+  const teacher = { role: 'teacher', firstName: 'Айгерим', lastName: 'Мусина', email: 'att.t@ku.test', password: 'Password123!' };
+  const s1 = { role: 'student', firstName: 'Данияр', lastName: 'Иванов', email: 'att.s1@ku.test', password: 'Password123!', group: 'ИСУ2025-1' };
+  const s2 = { role: 'student', firstName: 'Аружан', lastName: 'Серик', email: 'att.s2@ku.test', password: 'Password123!', group: 'ИСУ2025-2' };
+  const s3 = { role: 'student', firstName: 'Тимур', lastName: 'Алимов', email: 'att.s3@ku.test', password: 'Password123!', group: 'ИСУ2025-3' };
+
+  for (const p of [teacher, s1, s2, s3]) {
+    assert.equal((await app.request('/api/auth/register', { body: p })).status, 202);
+  }
+  const users = JSON.parse(fs.readFileSync(path.join(app.data, 'db.json'), 'utf8')).users;
+  const idOf = (p) => users.find((u) => u.email === p.email).id;
+  for (const p of [teacher, s1, s2, s3]) app.cli('approve', idOf(p));
+  app.cli('groups', idOf(teacher), 'ИСУ2025-1, ИСУ2025-2, ИСУ2025-3');
+
+  const tTok = (await app.request('/api/auth/login', { body: teacher })).value.token;
+  const sTok = (await app.request('/api/auth/login', { body: s1 })).value.token;
+
+  // Студенту API посещаемости преподавателя закрыто
+  const forbid = await app.request('/api/teacher/attendance/context', { token: sTok });
+  assert.equal(forbid.status, 403);
+
+  // Создаём предмет и общую лекцию в Пн 10:00–11:20 сразу на 3 группы
+  const sub = (await app.request('/api/teacher/subjects', { token: tTok, body: { name: 'Алгоритмы' } })).value;
+  for (const grp of ['ИСУ2025-1', 'ИСУ2025-2', 'ИСУ2025-3']) {
+    const r = await app.request('/api/teacher/schedule', {
+      token: tTok,
+      body: { subjectId: sub.id, type: 'Лек.', group: grp, day: 0, startTime: '10:00', endTime: '11:20', room: 'Актовый зал' },
+    });
+    assert.equal(r.status, 200);
+  }
+
+  // Автоопределение текущей пары во время лекции (Пн, 10:15) объединяет все 3 группы в один слот
+  const ctx = await app.request('/api/teacher/attendance/context?day=0&time=10:15&date=2026-12-14', { token: tTok });
+  assert.equal(ctx.status, 200);
+  assert.equal(ctx.value.suggested.matchKind, 'live');
+  assert.equal(ctx.value.suggested.subjectId, sub.id);
+  assert.deepEqual(ctx.value.suggested.groups, ['ИСУ2025-1', 'ИСУ2025-2', 'ИСУ2025-3']);
+
+  // Загружаем сессию и проверяем, что все 3 студента пришли со своими группами
+  const qs = new URLSearchParams({
+    date: '2026-12-14',
+    subjectId: sub.id,
+    groups: ctx.value.suggested.groups.join(','),
+    slotKey: ctx.value.suggested.slotKey,
+  });
+  const sess = await app.request('/api/teacher/attendance/session?' + qs.toString(), { token: tTok });
+  assert.equal(sess.status, 200);
+  assert.equal(sess.value.students.length, 3);
+  assert.deepEqual(sess.value.students.map((x) => x.group), ['ИСУ2025-1', 'ИСУ2025-2', 'ИСУ2025-3']);
+
+  // Проходим карточки: s1 = present, s2 = absent, s3 = present
+  const saved1 = await app.request('/api/teacher/attendance/save', {
+    token: tTok,
+    body: {
+      date: '2026-12-14',
+      subjectId: sub.id,
+      type: 'Лек.',
+      start: '10:00',
+      end: '11:20',
+      room: 'Актовый зал',
+      slotKey: ctx.value.suggested.slotKey,
+      groups: ctx.value.suggested.groups,
+      marks: { [idOf(s1)]: 'present', [idOf(s2)]: 'absent', [idOf(s3)]: 'present' },
+    },
+  });
+  assert.equal(saved1.status, 200);
+  assert.deepEqual(saved1.value.counts, { total: 3, present: 2, absent: 1, unmarked: 0 });
+
+  // Студент s2 опоздал — преподаватель нажимает «Здесь» рядом с его ФИО
+  const saved2 = await app.request('/api/teacher/attendance/save', {
+    token: tTok,
+    body: {
+      date: '2026-12-14',
+      subjectId: sub.id,
+      type: 'Лек.',
+      start: '10:00',
+      end: '11:20',
+      room: 'Актовый зал',
+      slotKey: ctx.value.suggested.slotKey,
+      groups: ctx.value.suggested.groups,
+      marks: { [idOf(s1)]: 'present', [idOf(s2)]: 'present', [idOf(s3)]: 'absent' },
+    },
+  });
+  assert.equal(saved2.status, 200);
+  assert.equal(saved2.value.id, saved1.value.id, 'повторное сохранение обновляет ту же ведомость');
+  assert.deepEqual(saved2.value.counts, { total: 3, present: 2, absent: 1, unmarked: 0 });
+
+  // Скачиваем Excel (.xlsx) и проверяем валидность ZIP + XML листа с кириллицей, группами и статусами
+  const baseUrl = /KU Portal: (http:\/\/127\.0\.0\.1:\d+)/.exec(app.output())[1];
+  const expRes = await fetch(baseUrl + '/api/teacher/attendance/export?' + qs.toString(), {
+    headers: { Authorization: 'Bearer ' + tTok },
+  });
+  assert.equal(expRes.status, 200);
+  assert.match(expRes.headers.get('content-type') || '', /spreadsheetml\.sheet/);
+  assert.match(expRes.headers.get('content-disposition') || '', /\.xlsx/);
+  const buf = Buffer.from(await expRes.arrayBuffer());
+  assert.equal(buf.readUInt32LE(0), 0x04034b50, 'Excel .xlsx должен быть валидным ZIP-архивом');
+  const sheetXml = unzipXml(buf, 'xl/worksheets/sheet1.xml');
+  assert.match(sheetXml, /Алгоритмы/);
+  assert.match(sheetXml, /Иванов Данияр/);
+  assert.match(sheetXml, /ИСУ2025-2/);
+  assert.match(sheetXml, /Присутствует/);
+  assert.match(sheetXml, /Отсутствует/);
+});

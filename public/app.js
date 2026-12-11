@@ -972,7 +972,7 @@ async function viewHomeT() {
     const d = await api('/teacher/subjects');
     const srvs = [
       // «Экзамен» — в главном меню; «Добавить занятие» убрано (ревью п.8): группы преподавателю назначает администратор
-      ['Оценки', 'star', '#/t/grades'], ['Расписание', 'calendar', '#/schedule'],
+      ['Оценки', 'star', '#/t/grades'], ['Посещаемость', 'check', '#/t/attendance'], ['Расписание', 'calendar', '#/schedule'],
       ...serviceTiles(S.user), // клубы и общежитие — только если администратор назначил; «Сообщения» — в верхнем меню
     ];
     document.getElementById('pagebody').innerHTML = `
@@ -1361,6 +1361,7 @@ function route() {
     case 't':
       if (S.user.role !== 'teacher') return viewHome();
       if (parts[1] === 'grades') return viewTGrades(); // #/t/schedule («Добавить занятие») убран — ведёт на главную
+      if (parts[1] === 'attendance') return viewTAttendance();
       return viewHome(); // #/t/queue, #/t/room/... — бывшая очередь
     case 'profile': return viewProfile(parts[1]);
     case 'settings': return viewProfile(parts[1]); // старые адреса настроек — теперь это личный кабинет

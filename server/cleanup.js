@@ -60,6 +60,14 @@ function scrubUsers(db, idList, { keepTeaching = true } = {}) {
   scrubClubs(db, ids);
   if (db.dorm && Array.isArray(db.dorm.requests)) db.dorm.requests = db.dorm.requests.filter(r => !ids.has(r.by));
   if (Array.isArray(db.help)) db.help = db.help.filter(r => !ids.has(r.by)); // обращения преподавателя (server/help.js)
+  if (Array.isArray(db.attendance)) {
+    db.attendance = db.attendance
+      .filter(r => keepTeaching || (!ids.has(r.teacherId) && !removedSubjects.has(r.subjectId)))
+      .map(r => {
+        if (r && r.marks && typeof r.marks === 'object') dropKeys(r.marks, ids);
+        return r;
+      });
+  }
   if (Array.isArray(db.confHistory)) {
     db.confHistory = db.confHistory
       .filter(h => keepTeaching || (!ids.has(h.teacherId) && !removedSubjects.has(h.subjectId)))
