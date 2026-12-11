@@ -131,3 +131,22 @@ test('teacher attendance: auto-detects live multi-group lecture, saves Anki/list
   assert.match(sheetXml, /Присутствует/);
   assert.match(sheetXml, /Отсутствует/);
 });
+
+test('cohort seed creates 10 ISU-26-1 and 10 BT-26-1 students with login===password, schedule, and weekly grades', async (t) => {
+  const app = installation(t, true);
+  await app.start();
+  const isuLogin = await app.request('/api/auth/login', { body: { identifier: 'ISU6656', password: 'ISU6656' } });
+  assert.equal(isuLogin.status, 200);
+  assert.equal(isuLogin.value.user.group, 'ISU-26-1');
+  const isuSched = await app.request('/api/schedule', { token: isuLogin.value.token });
+  assert.ok(isuSched.value.items.length >= 3, 'ISU-26-1 must have scheduled classes');
+  const isuRating = await app.request('/api/rating', { token: isuLogin.value.token });
+  assert.equal(isuRating.value.total, 10, 'ISU-26-1 must have 10 students in group rating');
+  assert.ok(isuRating.value.subjects.some((s) => s.weeks.filter((w) => w.score != null).length >= 3));
+
+  const btLogin = await app.request('/api/auth/login', { body: { identifier: 'BT3321', password: 'BT3321' } });
+  assert.equal(btLogin.status, 200);
+  assert.equal(btLogin.value.user.group, 'BT-26-1');
+  const btRating = await app.request('/api/rating', { token: btLogin.value.token });
+  assert.equal(btRating.value.total, 10, 'BT-26-1 must have 10 students in group rating');
+});

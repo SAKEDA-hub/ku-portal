@@ -1,6 +1,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { COHORT_STUDENTS, COHORT_GRADE_WEEKS, clampScore } = require('./cohort-accounts');
 
 /*
  * Бета-аккаунты портала: 3 преподавателя (языки, IT, биотехнологии), 2 студента (ИСУ — IT, БТ — биотехнологии),
@@ -64,6 +65,16 @@ function createDemo({ getDB, saveDB, nid, setPasswordSync, setPasswordAsync = nu
     { role: 'teacher', email: 'teacher3@demo.kz', lastName: 'Жумабекова', firstName: 'Динара', middleName: 'Ерлановна', dept: 'bio', clubs: ['debate'] },
     { role: 'student', email: 'student@demo.kz', lastName: 'Иванов', firstName: 'Данияр', middleName: '', group: DEMO_GROUP },
     { role: 'student', email: 'student2@demo.kz', lastName: 'Каримов', firstName: 'Алихан', middleName: '', group: BT_GROUP },
+    ...COHORT_STUDENTS.map((s) => ({
+      role: 'student',
+      email: `${s.login.toLowerCase()}@demo.kz`,
+      login: s.login,
+      initialPassword: s.login,
+      lastName: s.last,
+      firstName: s.first,
+      middleName: s.middle,
+      group: s.group,
+    })),
     { role: 'staff', email: 'manager@demo.kz', lastName: 'Омарова', firstName: 'Сауле', middleName: 'Кайратовна', clubs: ['volunteer', 'debate'], perms: { clubs: ['*'], dorm: true, results: true } },
     { role: 'staff', email: 'clubs@demo.kz', lastName: 'Нурланов', firstName: 'Арман', middleName: 'Бекович', clubs: ['volunteer', 'football'], perms: { clubs: ['volunteer', 'football'] } },
   ];
@@ -76,6 +87,13 @@ function createDemo({ getDB, saveDB, nid, setPasswordSync, setPasswordAsync = nu
     ['teacher@demo.kz', 'english', 'Практ.', BT_GROUP, 1, '10:00', '11:20', '305'],
     ['teacher2@demo.kz', 'python', 'Лаб.', DEMO_GROUP, 1, '13:00', '14:20', '410 (комп. класс)'], ['teacher2@demo.kz', 'databases', 'Лек.', DEMO_GROUP, 3, '11:30', '12:50', '214'],
     ['teacher3@demo.kz', 'biochem', 'Лек.', BT_GROUP, 0, '09:00', '10:20', '118'], ['teacher3@demo.kz', 'microbio', 'Лаб.', BT_GROUP, 2, '13:00', '14:20', 'Лаборатория 2'],
+    // Расписание для групп ISU-26-1 (10 студентов) и BT-26-1 (10 студентов)
+    ['teacher@demo.kz', 'english', 'Лек.', 'ISU-26-1', 0, '09:00', '10:30', '101'],
+    ['teacher@demo.kz', 'math', 'Практ.', 'ISU-26-1', 2, '11:00', '12:30', '103'],
+    ['teacher2@demo.kz', 'python', 'Лаб.', 'ISU-26-1', 4, '10:00', '11:30', '410 (комп. класс)'],
+    ['teacher@demo.kz', 'english', 'Практ.', 'BT-26-1', 1, '09:00', '10:30', '202'],
+    ['teacher3@demo.kz', 'biochem', 'Лек.', 'BT-26-1', 3, '14:00', '15:30', '118'],
+    ['teacher3@demo.kz', 'microbio', 'Лаб.', 'BT-26-1', 4, '13:00', '14:30', 'Лаборатория 2'],
   ];
   /* Оценки: [студент, преподаватель, дисциплина, балл] */
   const DEMO_GRADES = [
@@ -140,6 +158,18 @@ function createDemo({ getDB, saveDB, nid, setPasswordSync, setPasswordAsync = nu
       if (db.schedule.some((r) => r.subjectId === s.id && r.group === group && r.day === day && r.start === start)) continue;
       db.schedule.push({ id: nid('sc'), subjectId: s.id, teacherId: t.id, type, group, day, start, end, room });
       changed = true;
+    }
+    if (!importedAccounts.length) {
+      const accessMod = require('./access');
+      const teacherCohorts = { 'teacher@demo.kz': ['ISU-26-1', 'BT-26-1'], 'teacher2@demo.kz': ['ISU-26-1'], 'teacher3@demo.kz': ['BT-26-1'] };
+      for (const [email, extra] of Object.entries(teacherCohorts)) {
+        const t = users[email];
+        if (!t) continue;
+        const cur = accessMod.groupsOf(t);
+        if (cur !== null && extra.some((g) => !cur.includes(g))) {
+          accessMod.setGroups(t, [...new Set([...cur, ...extra])]);
+        }
+      }
     }
     if (importedAccounts.length) {
       // Remove placeholder subjects made by older DEMO seeding; keep user-authored chat history untouched.
@@ -216,6 +246,38 @@ function createDemo({ getDB, saveDB, nid, setPasswordSync, setPasswordAsync = nu
       if (db.grades.some((g) => g.studentId === users[se].id && g.subjectId === s.id)) continue;
       db.grades.push({ id: nid('gr'), studentId: users[se].id, subjectId: s.id, teacherId: users[te].id, score, date: today });
       changed = true;
+    }
+    if (!importedAccounts.length) {
+      const cohortSubMap = {
+        'ISU-26-1': [['teacher@demo.kz', 'english'], ['teacher@demo.kz', 'math'], ['teacher2@demo.kz', 'python']],
+        'BT-26-1': [['teacher3@demo.kz', 'biochem'], ['teacher3@demo.kz', 'microbio']],
+      };
+      for (const cs of COHORT_STUDENTS) {
+        const stu = users[`${cs.login.toLowerCase()}@demo.kz`];
+        const subPairs = cohortSubMap[cs.group] || [];
+        if (!stu) continue;
+        for (let idx = 0; idx < subPairs.length; idx++) {
+          const [te, disc] = subPairs[idx];
+          const base = cs.scores[idx];
+          if (base == null) continue;
+          const sub = subOf(te, disc);
+          for (const wk of COHORT_GRADE_WEEKS) {
+            const demoKey = `cohort:${cs.login}:${disc}:w${wk.week}`;
+            if (db.grades.some((g) => g.demoKey === demoKey)) continue;
+            db.grades.push({
+              id: nid('gr'),
+              studentId: stu.id,
+              subjectId: sub.id,
+              teacherId: users[te].id,
+              score: clampScore(base + wk.delta),
+              date: wk.date,
+              week: wk.week,
+              demoKey,
+            });
+            changed = true;
+          }
+        }
+      }
     }
     if (!importedAccounts.length) {
       // математика и политология ведутся только в ИСУ: оценки студента, переведённого в БТ, по ним убираем
