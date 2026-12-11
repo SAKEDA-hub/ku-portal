@@ -10,6 +10,14 @@
  */
 const TG = { groups: [], group: '', dir: '', q: '', students: [] };
 
+function currentRatingWeek() {
+  const now = new Date();
+  const y = now.getUTCFullYear(), mo = now.getUTCMonth(), d = now.getUTCDate();
+  const ts = Date.UTC(y, mo, d);
+  const start = mo >= 8 ? Date.UTC(y, 8, 1) : mo <= 5 ? Date.UTC(y, 0, 15) : Date.UTC(y, 6, 1);
+  return Math.max(1, Math.min(15, Math.floor((ts - start) / (7 * 86400000)) + 1));
+}
+
 async function viewTGrades() {
   stopPoll();
   app.innerHTML = `${miniHead('Выставить оценки')}<div id="pagebody"><div class="load">${t('Загрузка…')}</div></div>${navHTML()}`;
@@ -21,10 +29,17 @@ async function viewTGrades() {
   if (!subs.items.length) { pb.innerHTML = `<div class="card next-empty">${t('У вас пока нет предметов.')}</div>`; return; }
   if (!groups.items.length) { pb.innerHTML = `<div class="card next-empty">${t('За вами пока не закреплены группы. Их назначает администратор портала.')}</div>`; return; }
   Object.assign(TG, { groups: groups.items, group: '', dir: '', q: '', students: [] });
+  const curW = currentRatingWeek();
+  const weekOpts = Array.from({ length: 15 }, (_, idx) => {
+    const w = idx + 1;
+    return `<option value="${w}"${w === curW ? ' selected' : ''}>${esc(t('Неделя {n}', { n: w }))}</option>`;
+  }).join('');
   pb.innerHTML = `
     <div class="card">
       <label class="lbl" for="gSubj">${t('Предмет')}</label>
       <select class="inp" id="gSubj">${subs.items.map((s) => `<option value="${esc(s.id)}">${esc(tv(s.name))}</option>`).join('')}</select>
+      <label class="lbl" for="gWeek">${t('Неделя')}</label>
+      <select class="inp" id="gWeek">${weekOpts}</select>
       <label class="lbl" for="gDir">${t('Направление')}</label>
       <input class="inp" id="gDir" placeholder="${t('Например: ИСУ')}" autocomplete="off">
       <label class="lbl">${t('Группа')}</label>
@@ -93,7 +108,8 @@ async function putTGrade(b, box) {
   if (!raw || !(score >= 0 && score <= 100)) { toast(t('Балл — число от 0 до 100'), true); return; }
   b.disabled = true;
   try {
-    await api('/teacher/grades', { method: 'POST', body: { studentId: sid, subjectId: v('gSubj'), score } });
+    const week = Number(v('gWeek'));
+    await api('/teacher/grades', { method: 'POST', body: { studentId: sid, subjectId: v('gSubj'), score, ...(week >= 1 && week <= 15 ? { week } : {}) } });
     toast(t('Оценка выставлена')); b.textContent = '✓';
   } catch (e) { toast(e.message, true); b.disabled = false; }
 }

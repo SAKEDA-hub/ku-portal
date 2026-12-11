@@ -1068,22 +1068,179 @@ async function viewGrades() {
       </div>`;
   } catch (e) { document.getElementById('pagebody').innerHTML = `<div class="load">${esc(e.message)}</div>`; }
 }
+function shortFio(fio) {
+  const parts = String(fio || '').trim().split(/\s+/).filter(Boolean);
+  if (parts.length >= 2) return `${parts[0]} ${parts[1].charAt(0).toUpperCase()}.`;
+  return parts[0] || '';
+}
+function ratingTone(score) {
+  if (score == null) return 'none';
+  return score >= 75 ? 'good' : score >= 50 ? 'mid' : 'low';
+}
+function fmtRatingScore(score) {
+  if (score == null) return '—';
+  const n = Math.round(Number(score) * 10) / 10;
+  return Number.isInteger(n) ? String(n) : n.toFixed(1);
+}
+function ratingRingSVG(score) {
+  const r = 34, c = 2 * Math.PI * r;
+  const val = score == null ? 0 : Math.max(0, Math.min(100, Number(score)));
+  const tone = ratingTone(score);
+  return `<svg class="rt-ring rt-${tone}" width="88" height="88" viewBox="0 0 88 88" aria-label="${esc(score == null ? '—' : String(val))}">
+    <circle cx="44" cy="44" r="${r}" fill="none" class="rt-ring-track" stroke-width="9.5"/>
+    ${score == null ? '' : `<circle cx="44" cy="44" r="${r}" fill="none" class="rt-ring-arc" stroke-width="9.5" stroke-linecap="round"
+      stroke-dasharray="${(c * val) / 100} ${c}" transform="rotate(-90 44 44)"/>`}
+    <text x="44" y="51" text-anchor="middle" class="rt-ring-val ${score == null ? 'rt-ring-null' : ''}">${esc(fmtRatingScore(score))}</text>
+  </svg>`;
+}
+function openRatingSubjectModal(sub) {
+  const tone = ratingTone(sub.score);
+  const totalPct = sub.score == null ? 0 : Math.max(0, Math.min(100, Number(sub.score)));
+  const weeks = Array.isArray(sub.weeks) && sub.weeks.length === 15
+    ? sub.weeks
+    : Array.from({ length: 15 }, (_, idx) => ({ week: idx + 1, score: null, date: null, count: 0 }));
+  const gradedWeeks = weeks.filter((w) => w.score != null).length;
+  const weeksHTML = weeks.map((w) => {
+    const wt = ratingTone(w.score);
+    const pct = w.score == null ? 0 : Math.max(0, Math.min(100, Number(w.score)));
+    const tip = w.date ? ` title="${esc(fmtDay(w.date))}"` : '';
+    return `<div class="rt-wk${w.score != null ? ' has-score' : ''}"${tip}>
+      <div class="rt-wk-row">
+        <span class="rt-wk-lbl">${esc(t('Неделя {n}', { n: w.week }))}</span>
+        <span class="rt-wk-val rt-${wt}">${w.score == null ? '<span class="rt-wk-dash">-</span>' : esc(fmtRatingScore(w.score))}</span>
+      </div>
+      <div class="rt-bar rt-wk-bar rt-${wt}"><i style="width:${pct}%"></i></div>
+    </div>`;
+  }).join('');
+
+  const ov = document.createElement('div');
+  ov.className = 'mdl-ov rt-sheet-ov';
+  ov.innerHTML = `<div class="mdl rt-sheet" role="dialog" aria-modal="true" aria-label="${esc(tv(sub.name))}">
+    <div class="rt-handle" aria-hidden="true"></div>
+    <div class="rt-sh-h">
+      <b>${esc(tv(sub.name))}</b>
+      <button type="button" class="mdl-x rt-sh-x" data-x aria-label="${t('Закрыть')}">${svg('x')}</button>
+    </div>
+    <div class="rt-sh-b">
+      <div class="rt-sh-meta">
+        <div class="rt-sh-teach-lbl">${t('Преподаватель:')}</div>
+        <div class="rt-sh-teach">${esc(sub.teacher || '—')}</div>
+      </div>
+      <div class="rt-sh-sec">
+        <span>${t('Рейтинги за неделю:')}</span>
+        <span class="rt-sh-count">${esc(t('Оценено недель: {n} из 15', { n: gradedWeeks }))}</span>
+      </div>
+      <div class="rt-weeks">${weeksHTML}</div>
+    </div>
+    <div class="rt-sh-foot">
+      <div class="rt-total-box">
+        <div class="rt-total-row">
+          <div class="rt-info">
+            <div class="rt-total-title">${t('Общая оценка')}</div>
+            <div class="rt-total-sub">${sub.score == null ? t('Оценок пока нет') : esc(t('Оценено недель: {n} из 15', { n: gradedWeeks }))}</div>
+          </div>
+          <div class="rt-score rt-${tone}">
+            ${sub.score == null
+              ? '<span class="rt-dash">—</span>'
+              : `<span class="rt-num">${esc(fmtRatingScore(sub.score))}</span>`}
+          </div>
+        </div>
+        <div class="rt-bar rt-total-bar rt-${tone}"><i style="width:${totalPct}%"></i></div>
+      </div>
+    </div>
+  </div>`;
+  const prevOverflow = document.body.style.overflow;
+  document.body.style.overflow = 'hidden';
+  const close = () => {
+    ov.remove();
+    document.removeEventListener('keydown', onKey);
+    document.body.style.overflow = prevOverflow;
+  };
+  const onKey = (e) => { if (e.key === 'Escape') close(); };
+  ov.addEventListener('click', (e) => { if (e.target === ov || e.target.closest('[data-x]')) close(); });
+  document.addEventListener('keydown', onKey);
+  document.body.appendChild(ov);
+}
+function openGroupRatingModal(d) {
+  const rowsHTML = d.rows && d.rows.length
+    ? d.rows.map((r) => `
+      <div class="lstrow ${r.id === S.user.id ? 'me' : ''}" style="cursor:default">
+        <div>${r.pos}. ${esc(r.fio)}${r.online ? `<span class="online-dot" title="${t('В сети')}"></span>` : ''}</div>
+        <div class="r" style="color:var(--accent-deep);font-weight:700">${r.avg == null ? '—' : esc(fmtRatingScore(r.avg))}</div>
+      </div>`).join('')
+    : `<div class="next-empty">${t('В группе пока нет студентов.')}</div>`;
+  modal(t('Рейтинг группы'), `
+    <div class="tx" style="margin-bottom:10px">${esc(t('Группа {g}', { g: d.group }))} · ${d.selfPos ? esc(t('Вы на {n}-м месте из {total}', { n: d.selfPos, total: d.total })) : esc(t('Пока нет оценок в группе'))}</div>
+    ${d.selfHidden ? `<div class="tx" style="margin-bottom:10px">${t('Вы скрыты из рейтинга: одногруппники вас не видят. Изменить — Кабинет → Конфиденциальность.')}</div>` : ''}
+    <div>${rowsHTML}</div>`);
+}
 async function viewRating() {
   stopPoll();
-  app.innerHTML = `${miniHead('Рейтинг')}<div id="pagebody"><div class="load">${t('Загрузка…')}</div></div>${navHTML()}`;
+  app.innerHTML = `
+    <div class="rt-head">
+      <a class="rt-back" href="#/" aria-label="${t('Назад')}">${svg('back')}</a>
+      <h1 class="rt-title">${esc(t('Рейтинг'))}</h1>
+      ${S.user ? bellHTML() : ''}
+    </div>
+    <div id="pagebody" class="rt-page"><div class="load">${t('Загрузка…')}</div></div>
+    ${navHTML()}`;
   try {
     const d = await api('/rating');
+    const subjects = Array.isArray(d.subjects) ? d.subjects : [];
+    const cardsHTML = subjects.length
+      ? `<div class="rt-list">${subjects.map((s, idx) => {
+        const tone = ratingTone(s.score);
+        const pct = s.score == null ? 0 : Math.max(0, Math.min(100, Number(s.score)));
+        return `<button type="button" class="card rt-card" data-rt-idx="${idx}">
+          <div class="rt-row">
+            <div class="rt-info">
+              <div class="rt-name">${esc(tv(s.name))}</div>
+              ${s.score == null ? `<div class="rt-empty">${t('Оценок пока нет')}</div>` : ''}
+            </div>
+            <div class="rt-right">
+              <div class="rt-score rt-${tone}">
+                ${s.score == null
+                  ? '<span class="rt-dash">—</span>'
+                  : `<span class="rt-num">${esc(fmtRatingScore(s.score))}</span><span class="rt-slash">/</span>`}
+              </div>
+              <span class="rt-go" aria-hidden="true">${svg('chev')}</span>
+            </div>
+          </div>
+          <div class="rt-bar rt-${tone}"><i style="width:${pct}%"></i></div>
+        </button>`;
+      }).join('')}</div>`
+      : `<div class="card next-empty">${t('Предметов пока нет.')}</div>`;
+
+    const groupSub = d.selfPos
+      ? `${t('Группа {g}', { g: d.group })} · ${t('Вы на {n}-м месте из {total}', { n: d.selfPos, total: d.total })}`
+      : `${t('Группа {g}', { g: d.group })} · ${t('Пока нет оценок в группе')}`;
+
     document.getElementById('pagebody').innerHTML = `
-      <div class="card"><div class="stud-fio">${esc(t('Группа {g}', { g: d.group }))}</div>
-      <div class="stud-group">${d.selfPos ? t('Вы на {n}-м месте из {total}', { n: d.selfPos, total: d.total }) : t('Пока нет оценок в группе')}</div>
-      ${d.selfHidden ? `<div class="tx" style="margin-top:6px">${t('Вы скрыты из рейтинга: одногруппники вас не видят. Изменить — Кабинет → Конфиденциальность.')}</div>` : ''}</div>
-      <div class="card">
-        ${d.rows.length ? d.rows.map((r, i) => `
-          <div class="lstrow ${r.id === S.user.id ? 'me' : ''}" style="cursor:default">
-            <div>${r.pos}. ${esc(r.fio)}${r.online ? `<span class="online-dot" title="${t('В сети')}"></span>` : ''}</div>
-            <div class="r" style="color:var(--accent-deep);font-weight:700">${r.avg == null ? '—' : r.avg}</div>
-          </div>`).join('') : `<div class="next-empty">${t('В группе пока нет студентов.')}</div>`}
-      </div>`;
+      <div class="card rt-hero">
+        <div class="rt-hero-info">
+          <div class="rt-fio">${esc(shortFio(S.user.fio))}</div>
+          <div class="rt-group">${esc(d.group || S.user.group || '')}</div>
+          <span class="rt-pill">${t('Общий балл за семестр')}</span>
+        </div>
+        <div class="ring-wrap">${ratingRingSVG(d.selfAvg)}</div>
+      </div>
+      ${cardsHTML}
+      <button type="button" class="card rt-group-card" id="openGroupRating">
+        <div class="rt-info">
+          <div class="rt-group-title">${t('Рейтинг группы')}</div>
+          <div class="rt-group-sub">${esc(groupSub)}</div>
+        </div>
+        <span class="rt-go" aria-hidden="true">${svg('chev')}</span>
+      </button>`;
+
+    document.querySelectorAll('[data-rt-idx]').forEach((btn) => {
+      btn.onclick = () => {
+        const sub = subjects[Number(btn.dataset.rtIdx)];
+        if (sub) openRatingSubjectModal(sub);
+      };
+    });
+    const grpBtn = document.getElementById('openGroupRating');
+    if (grpBtn) grpBtn.onclick = () => openGroupRatingModal(d);
   } catch (e) { document.getElementById('pagebody').innerHTML = `<div class="load">${esc(e.message)}</div>`; }
 }
 

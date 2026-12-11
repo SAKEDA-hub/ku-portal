@@ -4,6 +4,19 @@
  * преподаватель — свои предметы, студенты закреплённых групп, выставление оценок, добавление занятий.
  * Группы преподавателю назначает администратор (teacherHasGroup). handle(...) возвращает false, если запрос не о учёбе.
  */
+function gradeWeek(g) {
+  const explicit = Number(g && g.week);
+  if (Number.isInteger(explicit) && explicit >= 1 && explicit <= 15) return explicit;
+  const raw = String((g && g.date) || '').trim();
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(raw);
+  if (!m) return 1;
+  const y = Number(m[1]), mo = Number(m[2]) - 1, d = Number(m[3]);
+  const ts = Date.UTC(y, mo, d);
+  const start = mo >= 8 ? Date.UTC(y, 8, 1) : mo <= 5 ? Date.UTC(y, 0, 15) : Date.UTC(y, 6, 1);
+  const w = Math.floor((ts - start) / (7 * 86400000)) + 1;
+  return Math.max(1, Math.min(15, w));
+}
+
 function createStudy(ctx) {
   const { getDB, saveDB, ok, bad, audit, nid, isOnline, settingsOf, pushInbox, subjName, teacherFio, avgOf, nextLesson,
     detectDiscipline, teacherHasGroup, teacherGroups, WEEKDAYS } = ctx;
@@ -44,7 +57,57 @@ function createStudy(ctx) {
         .sort((a, b) => (b.avg ?? -1) - (a.avg ?? -1))
         .map((r, i) => Object.assign(r, { pos: i + 1 }));
       const self = rows.find((r) => r.id === u.id);
-      return ok(res, { group: u.group, selfPos: self ? self.pos : null, selfAvg: self ? self.avg : null, total: rows.length, selfHidden: !settingsOf(u).showInRating, rows });
+      const myGrades = db.grades.filter((g) => g.studentId === u.id);
+      const subjectIds = [];
+      const seenSubj = new Set();
+      const addSubj = (sid) => {
+        if (!sid || seenSubj.has(sid)) return;
+        seenSubj.add(sid);
+        subjectIds.push(sid);
+      };
+      db.schedule.filter((s) => s.group === u.group).forEach((s) => addSubj(s.subjectId));
+      myGrades.forEach((g) => addSubj(g.subjectId));
+      const subjects = subjectIds.map((sid) => {
+        const subObj = db.subjects.find((x) => x.id === sid);
+        const subGrades = myGrades
+          .filter((g) => g.subjectId === sid)
+          .map((g) => ({
+            id: g.id,
+            score: Number(g.score || 0),
+            teacher: teacherFio(g.teacherId),
+            date: g.date,
+            week: gradeWeek(g),
+          }))
+          .sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')));
+        const weeks = Array.from({ length: 15 }, (_, idx) => {
+          const w = idx + 1;
+          const wg = subGrades.filter((g) => g.week === w);
+          const wScore = wg.length
+            ? Math.round((wg.reduce((a, g) => a + g.score, 0) / wg.length) * 10) / 10
+            : null;
+          return { week: w, score: wScore, date: wg[0] ? wg[0].date : null, count: wg.length };
+        });
+        const teacher = (subObj && subObj.teacherId ? teacherFio(subObj.teacherId) : '')
+          || (subGrades[0] && subGrades[0].teacher) || '—';
+        return {
+          id: sid,
+          name: subjName(sid),
+          teacher,
+          score: avgOf(u.id, sid),
+          count: subGrades.length,
+          grades: subGrades,
+          weeks,
+        };
+      });
+      return ok(res, {
+        group: u.group,
+        selfPos: self ? self.pos : null,
+        selfAvg: self ? self.avg : null,
+        total: rows.length,
+        selfHidden: !settingsOf(u).showInRating,
+        rows,
+        subjects,
+      });
     }
 
     /* ---------- Преподаватель ---------- */
@@ -75,7 +138,7 @@ function createStudy(ctx) {
     }
 
     if (p === '/api/teacher/grades' && req.method === 'POST' && u.role === 'teacher') {
-      const { studentId = '', subjectId = '', score = 0 } = body;
+      const { studentId = '', subjectId = '', score = 0, week } = body;
       const st = db.users.find((x) => x.id === studentId && x.role === 'student');
       const sub = db.subjects.find((x) => x.id === subjectId && x.teacherId === u.id);
       const sc = Number(score);
@@ -84,6 +147,8 @@ function createStudy(ctx) {
       if (!teacherGroups(u).includes(st.group)) return bad(res, 403, 'Эта группа не закреплена за вами. Её назначает администратор портала');
       if (!(sc >= 0 && sc <= 100)) return bad(res, 400, 'Балл — число от 0 до 100');
       const g = { id: nid('gr'), studentId, subjectId, teacherId: u.id, score: sc, date: new Date().toISOString().slice(0, 10) };
+      const wk = Number(week);
+      if (Number.isInteger(wk) && wk >= 1 && wk <= 15) g.week = wk;
       db.grades.push(g);
       pushInbox(st, { type: 'grade', subject: sub.name, score: sc });
       saveDB();

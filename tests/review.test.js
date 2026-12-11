@@ -68,6 +68,13 @@ test('rating hides students who turned it off; teacher grades only groups assign
   assert.deepEqual(students.sort(), [id(S1), id(S2)].sort());
   assert.ok(!(await as(TEACHER, '/api/teacher/students')).value.items.some((x) => x.id === id(LEAD)));
   assert.equal((await grade()).status, 200);
+  assert.equal((await as(TEACHER, '/api/teacher/grades', { studentId: id(S1), subjectId: sub, score: 75, week: 6 })).status, 200);
+  const rAfter = (await as(S1, '/api/rating')).value;
+  const subRow = rAfter.subjects.find((s) => s.id === sub);
+  assert.ok(subRow, 'рейтинг возвращает предметы студента');
+  assert.equal(subRow.weeks.length, 15);
+  assert.equal(subRow.weeks[5].score, 75);
+  assert.equal(subRow.score, 82.5);
   assert.equal((await as(TEACHER, '/api/teacher/grades', { studentId: id(LEAD), subjectId: sub, score: 90 })).status, 403);
   assert.equal((await as(S1, '/api/inbox')).value.items[0].type, 'grade');
 });
