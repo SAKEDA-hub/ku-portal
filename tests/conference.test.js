@@ -4920,3 +4920,170 @@ test('conference serializes negotiatePeer with processSignal on sigChain, self-h
 
   vm.runInContext(`window.__cfSer.C.joined = false;`, sandbox);
 });
+
+test('conference preserves cross-browser SDP compatibility, keeps queued ICE across PC recreate, and prevents recreate death loops', async () => {
+  const vm = require('node:vm');
+  const root = path.join(__dirname, '..');
+  const elements = new Map();
+  const makeEl = (tag, id) => {
+    const cls = new Set();
+    const el = {
+      tagName: String(tag || 'div').toUpperCase(),
+      _id: id || '',
+      get id() { return this._id; },
+      set id(v) { if (this._id) elements.delete(this._id); this._id = v; if (v) elements.set(v, this); },
+      innerHTML: '', textContent: '', value: '', title: '', hidden: false,
+      dataset: {}, style: {}, children: [],
+      classList: { add(...xs) { xs.forEach(x => cls.add(x)); }, remove(...xs) { xs.forEach(x => cls.delete(x)); }, toggle() {}, contains(x) { return cls.has(x); } },
+      setAttribute() {}, remove() {}, focus() {}, play: async () => {}, pause() {},
+      appendChild(ch) { if (ch) this.children.push(ch); return ch; },
+      insertBefore(ch) { return this.appendChild(ch); },
+      addEventListener() {}, querySelector: () => null, querySelectorAll: () => []
+    };
+    if (id) elements.set(id, el);
+    return el;
+  };
+  const bodyEl = makeEl('body');
+  makeEl('div', 'cfTopbar');
+  makeEl('div', 'cfShell');
+
+  const sentSignals = [];
+  const createdPcs = [];
+  let codecPrefsAutoCalls = 0;
+  let rejectSrdWithCodecErr = false;
+
+  class CrossBrowserPC {
+    constructor(cfg) {
+      this.cfg = cfg;
+      this.id = createdPcs.length + 1;
+      createdPcs.push(this);
+      this.signalingState = 'stable';
+      this.connectionState = 'new';
+      this.iceConnectionState = 'new';
+      this.localDescription = null;
+      this.remoteDescription = null;
+      this._senders = [];
+      this.addedIce = [];
+    }
+    createDataChannel() { return { readyState: 'connecting', send() {}, close() {} }; }
+    addTrack(track) {
+      const s = { track, getParameters: () => ({ encodings: [{}] }), setParameters: async () => {}, replaceTrack: async (t) => { s.track = t; } };
+      this._senders.push(s);
+      return s;
+    }
+    getSenders() { return this._senders; }
+    getTransceivers() {
+      return this._senders.map((s, i) => ({
+        sender: s,
+        mid: String(i),
+        direction: 'sendrecv',
+        currentDirection: 'sendrecv',
+        setCodecPreferences() { codecPrefsAutoCalls += 1; }
+      }));
+    }
+    getReceivers() { return []; }
+    async setRemoteDescription(desc) {
+      await new Promise(r => setTimeout(r, 15));
+      if (rejectSrdWithCodecErr && desc && desc.type === 'offer') {
+        const err = new Error("Failed to execute 'setRemoteDescription': Failed to parse codecs correctly.");
+        err.name = 'OperationError';
+        throw err;
+      }
+      this.remoteDescription = desc;
+      this.signalingState = desc && desc.type === 'offer' ? 'have-remote-offer' : 'stable';
+    }
+    async createOffer() { return { type: 'offer', sdp: 'v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\n' }; }
+    async createAnswer() { return { type: 'answer', sdp: 'v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\n' }; }
+    async setLocalDescription(desc) {
+      this.localDescription = desc;
+      this.signalingState = desc && desc.type === 'offer' ? 'have-local-offer' : 'stable';
+    }
+    async addIceCandidate(c) { this.addedIce.push(c); }
+    async getStats() { return new Map(); }
+    close() { this.signalingState = 'closed'; }
+  }
+
+  const sandbox = {
+    console, setTimeout, clearTimeout, setInterval: () => 0, clearInterval: () => {},
+    AbortController, TextDecoder, URL, URLSearchParams, Float32Array,
+    MediaStream: class { constructor(t) { this._t = t || []; } getTracks() { return this._t; } getAudioTracks() { return this._t.filter(x => x.kind === 'audio'); } getVideoTracks() { return this._t.filter(x => x.kind === 'video'); } },
+    RTCPeerConnection: CrossBrowserPC,
+    RTCRtpSender: { getCapabilities: () => ({ codecs: [{ mimeType: 'video/H264' }, { mimeType: 'video/VP8' }] }) },
+    CSS: { escape: (s) => String(s) },
+    fetch: async (url, opts) => {
+      if (String(url).includes('/api/message/conf/signal')) sentSignals.push(JSON.parse(opts.body));
+      return { ok: true, json: async () => ({ ok: true }) };
+    },
+    localStorage: { _m: {}, getItem(k) { return this._m[k] || null; }, setItem(k, v) { this._m[k] = String(v); }, removeItem(k) { delete this._m[k]; } },
+    sessionStorage: { _m: {}, getItem(k) { return this._m[k] || null; }, setItem(k, v) { this._m[k] = String(v); } },
+    navigator: { mediaDevices: null },
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    location: { origin: 'http://127.0.0.1', hostname: '127.0.0.1', pathname: '/ku-message/', href: 'http://127.0.0.1/ku-message/', hash: '#/conf/c_cb' },
+    history: { replaceState() {} },
+    document: {
+      title: '', visibilityState: 'visible', activeElement: null,
+      documentElement: { dataset: {}, lang: 'ru' },
+      body: bodyEl, createElement: (tag) => makeEl(tag), getElementById: (id) => elements.get(id) || null,
+      querySelector: () => null, querySelectorAll: () => [], addEventListener() {}, removeEventListener() {}
+    },
+    addEventListener() {}, removeEventListener() {}
+  };
+  sandbox.window = sandbox; sandbox.self = sandbox;
+  vm.createContext(sandbox);
+  for (const rel of ['public/i18n.js', 'ku-message/core.js']) {
+    vm.runInContext(fs.readFileSync(path.join(root, rel), 'utf8'), sandbox, { filename: rel });
+  }
+  const confCode = fs.readFileSync(path.join(root, 'ku-message/conference.js'), 'utf8')
+    .replace('window.KUConf = {', 'window.__cfCb = { C, ensurePeer, handleSignal, syncPeerTracks };\n  window.KUConf = {');
+  vm.runInContext(confCode, sandbox, { filename: 'ku-message/conference.js' });
+
+  vm.runInContext(`
+    M.token = 'tok';
+    M.user = { id: 'std_1', fio: 'Студент', role: 'student' };
+    window.__cfCb.C.joined = true;
+    window.__cfCb.C.activeId = 'c_cb';
+    window.__cfCb.C.camOn = true;
+    window.__cfCb.C.camStream = new MediaStream([{ id: 'v1', kind: 'video', readyState: 'live' }]);
+    window.__cfCb.C.room = {
+      id: 'c_cb', title: 'Кросс-браузер', subjectTitle: 'Предмет', teacherId: 'tch_1',
+      mode: 'video', status: 'live', createdAt: Date.now() - 1000, participantCount: 2,
+      participants: [
+        { userId: 'tch_1', fio: 'Преподаватель', role: 'teacher', micOn: true, camOn: true, screenOn: false, handRaised: false, joinedAt: 1 },
+        { userId: 'std_1', fio: 'Студент', role: 'student', micOn: false, camOn: true, screenOn: false, handRaised: false, joinedAt: 2 }
+      ]
+    };
+  `, sandbox);
+
+  // 1. ensurePeer uses balanced bundlePolicy and syncPeerTracks never forces setCodecPreferences
+  vm.runInContext(`window.__cfCb.ensurePeer('tch_1');`, sandbox);
+  assert.equal(createdPcs[0].cfg.bundlePolicy, 'balanced', 'RTCPeerConnection must use standard balanced bundlePolicy');
+  assert.equal(codecPrefsAutoCalls, 0, 'syncPeerTracks must not force setCodecPreferences (prevents Firefox/Chromium PT 126 collision)');
+
+  // 2. Queued ICE candidates arriving right after an offer with a new remote pcId must land on the recreated PC (not be dropped!)
+  vm.runInContext(`(() => {
+    const e = window.__cfCb.C.peers.get('tch_1');
+    e.remotePcId = 'old-pc-1';
+    window.__cfCb.handleSignal({ from: 'tch_1', type: 'offer', data: { type: 'offer', sdp: 'v=0\\r\\nnew-offer' }, meta: { pcId: 'new-pc-2' } });
+    window.__cfCb.handleSignal({ from: 'tch_1', type: 'ice', data: { candidate: 'candidate:1 1 udp 1 192.168.1.2 5000 typ host' } });
+  })()`, sandbox);
+  await new Promise(r => setTimeout(r, 80));
+  const newPc = vm.runInContext(`window.__cfCb.C.peers.get('tch_1').pc`, sandbox);
+  assert.equal(createdPcs.length, 2, 'new remote pcId offer must recreate PC once');
+  assert.equal(newPc.addedIce.length, 1, 'queued ICE candidate must be delivered to the newly recreated PC, never dropped');
+  assert.ok(!sentSignals.some(s => s.type === 'answer' && String(s.data.sdp).includes('useinbandfec=1')), 'answer SDP must not be manually munged');
+
+  // 3. Repeated bad offers must NOT trigger an infinite PC recreation loop (cooldown + connected guard)
+  const countBeforeBad = createdPcs.length;
+  rejectSrdWithCodecErr = true;
+  vm.runInContext(`(() => {
+    const e = window.__cfCb.C.peers.get('tch_1');
+    e.pc.connectionState = 'connected';
+    e.pc.iceConnectionState = 'connected';
+    window.__cfCb.handleSignal({ from: 'tch_1', type: 'offer', data: { type: 'offer', sdp: 'v=0\\r\\nbad-offer-1' }, meta: { pcId: 'new-pc-2' } });
+    window.__cfCb.handleSignal({ from: 'tch_1', type: 'offer', data: { type: 'offer', sdp: 'v=0\\r\\nbad-offer-2' }, meta: { pcId: 'new-pc-2' } });
+  })()`, sandbox);
+  await new Promise(r => setTimeout(r, 80));
+  assert.equal(createdPcs.length, countBeforeBad, 'rejected renegotiation offer on a connected PC must not tear down or loop-recreate the PC');
+
+  vm.runInContext(`window.__cfCb.C.joined = false;`, sandbox);
+});

@@ -77,6 +77,8 @@
     devices: { mics: [], cams: [] },
     // peerId -> { pc, polite, makingOffer, ignoreOffer, iceQueue, audioSender, camSender, screenSender, dc, remoteTrackKinds, remoteTracks }
     peers: new Map(),
+    sigChains: new Map(),      // peerId -> Promise chain (переживает пересоздание PC, не теряет ICE!)
+    peerRecreateAt: new Map(), // peerId -> timestamp последнего пересоздания PC (защита от цикла)
     remoteAudio: new Map(),  // peerId -> MediaStream
     remoteCam: new Map(),    // peerId -> MediaStream
     remoteScreen: new Map(), // peerId -> MediaStream
@@ -1986,6 +1988,8 @@
 
     for (const [uid] of C.peers) closePeer(uid);
     C.peers.clear();
+    C.sigChains.clear();
+    C.peerRecreateAt.clear();
     C.remoteAudio.clear();
     C.remoteCam.clear();
     C.remoteScreen.clear();
@@ -2347,6 +2351,8 @@
     }
     if (ev === 'peer_left' && d.userId) {
       closePeer(d.userId);
+      C.sigChains.delete(d.userId);
+      C.peerRecreateAt.delete(d.userId);
       C.remoteAudio.delete(d.userId);
       removeRemoteAudioEl(d.userId);
       C.remoteCam.delete(d.userId);
@@ -2537,15 +2543,34 @@
     };
   }
 
-  function sendSignal(to, type, data, meta) {
+  function enqueuePeerTask(peerId, fn) {
+    if (!peerId || typeof fn !== 'function') return Promise.resolve();
+    const prev = C.sigChains.get(peerId) || Promise.resolve();
+    const next = prev.then(() => fn()).catch(() => {});
+    C.sigChains.set(peerId, next);
+    const cur = C.peers.get(peerId);
+    if (cur) cur.sigChain = next;
+    return next;
+  }
+
+  function sendSignal(to, type, data, meta, sourcePcId) {
     if (!C.joined || !C.activeId) return;
     const body = { confId: C.activeId, to, type, data };
     if (meta) body.meta = meta;
+    const pcId = sourcePcId || (meta && typeof meta.pcId === 'string' ? meta.pcId : '');
     const isCritical = type === 'offer' || type === 'answer' || type === 'meta';
     const postOnce = () => {
       if (!C.joined || !C.activeId || body.confId !== C.activeId) return Promise.resolve();
+      if (pcId) {
+        const curEntry = C.peers.get(to);
+        if (curEntry && curEntry.pcId && curEntry.pcId !== pcId) return Promise.resolve();
+      }
       const attempt = (retryIdx) => api('/message/conf/signal', { method: 'POST', body }).catch(() => {
         if (!isCritical || retryIdx >= 2 || !C.joined || body.confId !== C.activeId) return;
+        if (pcId) {
+          const curEntry = C.peers.get(to);
+          if (curEntry && curEntry.pcId && curEntry.pcId !== pcId) return;
+        }
         const waitMs = retryIdx === 0 ? 350 : 900;
         return new Promise(r => setTimeout(r, waitMs)).then(() => {
           if (!C.joined || body.confId !== C.activeId) return;
@@ -2574,8 +2599,8 @@
     if (entry.outIceTimer) { clearTimeout(entry.outIceTimer); entry.outIceTimer = null; }
     if (!entry.outIceBatch || !entry.outIceBatch.length) return;
     const batch = entry.outIceBatch.splice(0, entry.outIceBatch.length);
-    if (batch.length === 1) sendSignal(peerId, 'ice', batch[0]);
-    else sendSignal(peerId, 'ice_batch', { candidates: batch });
+    if (batch.length === 1) sendSignal(peerId, 'ice', batch[0], null, entry.pcId);
+    else sendSignal(peerId, 'ice_batch', { candidates: batch }, null, entry.pcId);
   }
 
   function queueIceCandidate(peerId, entry, cand) {
@@ -2627,12 +2652,12 @@
       if (!C.joined || C.peers.get(peerId) !== entry) return;
       const restart = Boolean(entry.pendingIceRestart);
       entry.pendingIceRestart = false;
-      // Строгая сериализация negotiatePeer и processSignal в единой очереди sigChain:
-      // pc.createOffer() и pc.setRemoteDescription() никогда не выполняются одновременно
-      // (исключает InvalidStateError и внутренний баг Chromium BUNDLE extmap id=1 collision!).
-      entry.sigChain = (entry.sigChain || Promise.resolve())
-        .then(() => negotiatePeer(peerId, entry, restart))
-        .catch(() => {});
+      // Строгая сериализация negotiatePeer и processSignal в единой очереди sigChains по peerId:
+      // pc.createOffer() и pc.setRemoteDescription() никогда не выполняются одновременно.
+      enqueuePeerTask(peerId, () => {
+        if (!C.joined || C.peers.get(peerId) !== entry) return;
+        return negotiatePeer(peerId, entry, restart);
+      });
     }, delayMs);
   }
 
@@ -2651,6 +2676,8 @@
       entry.pendingNegotiation = false;
       entry.pendingIceRestart = false;
       entry.negotiatedVersion = entry.trackVersion || 0;
+      // Чистый стандартный createOffer -> setLocalDescription(offer) без ручной правки SDP:
+      // совместим с Chrome, Firefox, Safari/iOS и не ломает кросс-браузерный парсинг SDP.
       if (typeof pc.createOffer === 'function') {
         const offer = await pc.createOffer(forceIceRestart ? { iceRestart: true } : undefined);
         if (!C.joined || C.peers.get(peerId) !== entry || pc.signalingState !== 'stable') {
@@ -2658,26 +2685,14 @@
           if (forceIceRestart) entry.pendingIceRestart = true;
           return;
         }
-        const tunedSdp = offer && offer.sdp ? enhanceSdpForQuality(offer.sdp) : '';
-        const tuned = (offer && offer.sdp && tunedSdp && tunedSdp !== offer.sdp)
-          ? { type: offer.type || 'offer', sdp: tunedSdp }
-          : offer;
-        try {
-          await pc.setLocalDescription(tuned);
-        } catch (sldErr) {
-          if (tuned !== offer && pc.signalingState === 'stable') {
-            await pc.setLocalDescription(offer);
-          } else {
-            throw sldErr;
-          }
-        }
+        await pc.setLocalDescription(offer);
       } else {
         await pc.setLocalDescription();
       }
       if (!C.joined || C.peers.get(peerId) !== entry) return;
       if (pc.localDescription) {
         entry.lastOfferAt = Date.now();
-        sendSignal(peerId, 'offer', { sdp: pc.localDescription.sdp, type: pc.localDescription.type }, buildTrackMeta(entry));
+        sendSignal(peerId, 'offer', { sdp: pc.localDescription.sdp, type: pc.localDescription.type }, buildTrackMeta(entry), entry.pcId);
       }
     } catch (err) {
       if (typeof console !== 'undefined' && console.warn) {
@@ -2685,7 +2700,9 @@
       }
       // Самовосстановление при повреждённом SDP/BUNDLE состоянии RTCPeerConnection (например InvalidAccessError)
       const now = Date.now();
-      if (err && err.name === 'InvalidAccessError' && C.joined && C.peers.get(peerId) === entry && now - (entry.lastRecreateAt || 0) >= 4000) {
+      const lastRec = Math.max(entry.lastRecreateAt || 0, C.peerRecreateAt.get(peerId) || 0);
+      if (err && err.name === 'InvalidAccessError' && C.joined && C.peers.get(peerId) === entry && now - lastRec >= 6000) {
+        C.peerRecreateAt.set(peerId, now);
         closePeer(peerId);
         const fresh = ensurePeer(peerId);
         if (fresh) fresh.lastRecreateAt = now;
@@ -2814,7 +2831,6 @@
         if (ensureSenderTransmitting(pc, entry.camSender)) structureChanged = true;
       } else if (!entry.camSender) {
         entry.camSender = pc.addTrack(wantCam, C.camStream);
-        applyVideoCodecPreferences(pc, entry.camSender, 'cam');
         applyCamSenderParams(entry.camSender, undefined, { netTier: entry.netTier || 'good' });
         structureChanged = true;
       }
@@ -2851,7 +2867,6 @@
         if (ensureSenderTransmitting(pc, entry.screenSender)) structureChanged = true;
       } else if (!entry.screenSender) {
         entry.screenSender = pc.addTrack(wantScreen, C.screenStream);
-        applyVideoCodecPreferences(pc, entry.screenSender, 'screen');
         applyScreenSenderParams(entry.screenSender, undefined, { netTier: entry.netTier || 'good' });
         structureChanged = true;
       }
@@ -3133,7 +3148,7 @@
     try {
       pc = new RTCPeerConnection({
         iceServers: safeIce,
-        bundlePolicy: 'max-bundle',
+        bundlePolicy: 'balanced',
         rtcpMuxPolicy: 'require',
         iceCandidatePoolSize: 1
       });
@@ -3154,7 +3169,7 @@
       negTimer: null,
       trackVersion: 0,
       negotiatedVersion: 0,
-      sigChain: Promise.resolve(),
+      sigChain: C.sigChains.get(peerId) || Promise.resolve(),
       outSigChain: Promise.resolve(),
       createdAt: Date.now(),
       lastOfferAt: 0,
@@ -3330,23 +3345,28 @@
   }
 
   function recreatePeerForIncomingOffer(peerId, incomingPcId) {
+    C.peerRecreateAt.set(peerId, Date.now());
     closePeer(peerId);
     const fresh = ensurePeer(peerId);
     if (!fresh) return null;
     if (fresh.negTimer) { clearTimeout(fresh.negTimer); fresh.negTimer = null; }
-    if (!fresh.polite && fresh.dc) fresh.pendingNegotiation = true;
+    fresh.lastRecreateAt = Date.now();
     if (incomingPcId) fresh.remotePcId = incomingPcId;
     return fresh;
   }
 
   function handleSignal(sig) {
     if (!sig || !sig.from || !sig.type) return Promise.resolve();
-    const entry = ensurePeer(sig.from);
-    if (!entry) return Promise.resolve();
+    if (!ensurePeer(sig.from)) return Promise.resolve();
 
-    // Последовательно обрабатываем все сигналы каждого пира, чтобы offer/answer/ice никогда не конфликтовали!
-    entry.sigChain = entry.sigChain.then(() => processSignal(sig, entry)).catch(() => {});
-    return entry.sigChain;
+    // Последовательно обрабатываем все сигналы по peerId (не по старой ссылке entry):
+    // при пересоздании PC queued ICE-кандидаты попадают уже в новый PC, а не теряются!
+    return enqueuePeerTask(sig.from, () => {
+      if (!C.joined) return;
+      const cur = ensurePeer(sig.from);
+      if (!cur) return;
+      return processSignal(sig, cur);
+    });
   }
 
   async function processSignal(sig, entry) {
@@ -3408,11 +3428,10 @@
         if (entry.ignoreOffer) return;
 
         // Если пришёл входящий offer и мы его принимаем — отменяем ещё не стартовавший локальный negTimer,
-        // чтобы после ответа спокойно отправить 1 чистый offer (без glare и без гонок)
+        // чтобы после ответа не было glare и лишнего раунда SDP
         if (desc.type === 'offer' && entry.negTimer) {
           clearTimeout(entry.negTimer);
           entry.negTimer = null;
-          if (!polite || hasOfferableMedia(entry)) entry.pendingNegotiation = true;
         }
 
         // Если вежливый пир откатил свой offer (glare) — после ответа обязательно пересогласуем свои треки!
@@ -3421,12 +3440,13 @@
         try {
           await pc.setRemoteDescription(desc);
         } catch (srdErr) {
+          const canRecreate = !sig._retriedReset && !isPeerConnected(entry) && (Date.now() - (C.peerRecreateAt.get(sig.from) || 0) >= 8000);
           if (polite && desc.type === 'offer' && pc.signalingState === 'have-local-offer') {
             try {
               await pc.setRemoteDescription({ type: 'rollback' });
               await pc.setRemoteDescription(desc);
             } catch (rbErr) {
-              if (!sig._retriedReset) {
+              if (canRecreate) {
                 const fresh = recreatePeerForIncomingOffer(sig.from, incomingPcId);
                 if (fresh) {
                   sig._retriedReset = true;
@@ -3435,8 +3455,8 @@
               }
               throw rbErr;
             }
-          } else if (desc.type === 'offer' && !sig._retriedReset) {
-            // Защита от несовпадения порядка m-lines при рассинхронизации пиров — пересоздаём PC и сразу принимаем offer
+          } else if (desc.type === 'offer' && canRecreate) {
+            // Защита от несовпадения порядка m-lines при рассинхронизации пиров (с кулдауном от цикла пересозданий)
             const fresh = recreatePeerForIncomingOffer(sig.from, incomingPcId);
             if (fresh) {
               sig._retriedReset = true;
@@ -3452,25 +3472,17 @@
           if (typeof pc.createAnswer === 'function') {
             const ans = await pc.createAnswer();
             if (!C.joined || C.peers.get(sig.from) !== entry || pc.signalingState !== 'have-remote-offer') return;
-            const tunedSdp = ans && ans.sdp ? enhanceSdpForQuality(ans.sdp) : '';
-            const tuned = (ans && ans.sdp && tunedSdp && tunedSdp !== ans.sdp)
-              ? { type: ans.type || 'answer', sdp: tunedSdp }
-              : ans;
-            try {
-              await pc.setLocalDescription(tuned);
-            } catch (sldErr) {
-              if (tuned !== ans && pc.signalingState === 'have-remote-offer') {
-                await pc.setLocalDescription(ans);
-              } else {
-                throw sldErr;
-              }
-            }
+            await pc.setLocalDescription(ans);
           } else {
             await pc.setLocalDescription();
           }
           if (!C.joined || C.peers.get(sig.from) !== entry) return;
+          // Если все локальные треки уже вошли в отправленный answer — не запускаем лишний второй раунд offer!
+          if (!offerCollision && !hasUnnegotiatedLocalSender(entry)) {
+            entry.negotiatedVersion = entry.trackVersion || 0;
+          }
           if (pc.localDescription) {
-            sendSignal(sig.from, 'answer', { sdp: pc.localDescription.sdp, type: pc.localDescription.type }, buildTrackMeta(entry));
+            sendSignal(sig.from, 'answer', { sdp: pc.localDescription.sdp, type: pc.localDescription.type }, buildTrackMeta(entry), entry.pcId);
           }
         }
         while (entry.iceQueue.length) {
@@ -4792,7 +4804,7 @@
               entry.lastOfferAt = now;
               sendSignal(p.userId, 'offer', { sdp: pc.localDescription.sdp, type: pc.localDescription.type }, buildTrackMeta(entry));
             } else {
-              entry.sigChain = (entry.sigChain || Promise.resolve()).then(async () => {
+              enqueuePeerTask(p.userId, async () => {
                 if (!C.joined || C.peers.get(p.userId) !== entry || pc.signalingState !== 'have-local-offer') return;
                 try {
                   if (typeof pc.setRemoteDescription === 'function') {
@@ -4800,16 +4812,18 @@
                     scheduleNegotiation(p.userId, entry, true);
                   }
                 } catch {
-                  if (now - (entry.lastRecreateAt || 0) >= 18000) {
+                  if (now - Math.max(entry.lastRecreateAt || 0, C.peerRecreateAt.get(p.userId) || 0) >= 18000) {
+                    C.peerRecreateAt.set(p.userId, now);
                     closePeer(p.userId);
                     const fresh = ensurePeer(p.userId);
                     if (fresh) fresh.lastRecreateAt = now;
                   }
                 }
-              }).catch(() => {});
+              });
             }
           } else if (pc.signalingState === 'stable') {
-            if ((entry.iceRestartCount || 0) >= 2 && ageMs >= 20000 && now - (entry.lastRecreateAt || 0) >= 20000) {
+            if ((entry.iceRestartCount || 0) >= 2 && ageMs >= 20000 && now - Math.max(entry.lastRecreateAt || 0, C.peerRecreateAt.get(p.userId) || 0) >= 20000) {
+              C.peerRecreateAt.set(p.userId, now);
               closePeer(p.userId);
               const fresh = ensurePeer(p.userId);
               if (fresh) fresh.lastRecreateAt = now;
@@ -4835,13 +4849,13 @@
           sendSignal(p.userId, 'offer', { sdp: pc.localDescription.sdp, type: pc.localDescription.type }, buildTrackMeta(entry));
         } else if (typeof pc.setRemoteDescription === 'function') {
           entry.stuckOfferCount = 0;
-          entry.sigChain = (entry.sigChain || Promise.resolve()).then(async () => {
+          enqueuePeerTask(p.userId, async () => {
             if (!C.joined || C.peers.get(p.userId) !== entry || pc.signalingState !== 'have-local-offer') return;
             try {
               await pc.setRemoteDescription({ type: 'rollback' });
               if (C.joined && C.peers.get(p.userId) === entry) scheduleNegotiation(p.userId, entry, false);
             } catch {}
-          }).catch(() => {});
+          });
         }
       } else if (pc.signalingState === 'stable') {
         entry.stuckOfferCount = 0;
