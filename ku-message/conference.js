@@ -102,6 +102,9 @@
     rejoining: false,
     drawer: '',        // '' | 'people' | 'chat' | 'devices'
     popover: '',       // '' | 'react' | 'host' | 'more'
+    tileMenuId: '',    // '' или userId участника, для которого открыто меню «⋮» на вебке
+    tileMenuAnchor: null,
+    unmuteRequest: null, // { by: string } — запрос преподавателя включить микрофон
     pinnedId: '',      // '' или userId
     expanded: false,
     mobilePage: 0,
@@ -414,11 +417,60 @@
     return Boolean(C.room && M && M.user && C.room.teacherId === M.user.id);
   }
 
+  function canUserShareScreen(uid) {
+    if (!C.room || !uid) return false;
+    if (uid === C.room.teacherId) return true;
+    const denied = Array.isArray(C.room.screenDeniedIds) ? C.room.screenDeniedIds : [];
+    if (denied.includes(uid)) return false;
+    const allowed = Array.isArray(C.room.screenAllowedIds) ? C.room.screenAllowedIds : [];
+    return Boolean(C.room.allowStudentScreen || allowed.includes(uid));
+  }
+
   function canShareScreen() {
     if (!C.room || !M || !M.user) return false;
-    if (isHost()) return true;
-    const allowed = Array.isArray(C.room.screenAllowedIds) ? C.room.screenAllowedIds : [];
-    return Boolean(C.room.allowStudentScreen || allowed.includes(M.user.id));
+    return canUserShareScreen(M.user.id);
+  }
+
+  function isUserMicLocked(uid) {
+    if (!C.room || !uid || uid === C.room.teacherId) return false;
+    const blocked = Array.isArray(C.room.micBlockedIds) ? C.room.micBlockedIds : [];
+    return blocked.includes(uid);
+  }
+
+  function isMyMicLocked() {
+    if (!C.room || !M || !M.user) return false;
+    if (isHost()) return false;
+    return Boolean(C.room.micLocked || isUserMicLocked(M.user.id));
+  }
+
+  // Компактное отображение ФИО на вебках: «Фамилия Имя» без длинного отчества,
+  // с авто-уточнением инициала при совпадении тёзок (полное ФИО и группа — по наведению и в меню ⋮).
+  function shortFio(fio, allParticipants) {
+    const clean = String(fio || '').trim().replace(/\s+/g, ' ');
+    if (!clean) return '';
+    const parts = clean.split(' ');
+    if (parts.length === 1) return parts[0];
+    let base = `${parts[0]} ${parts[1]}`;
+    if (parts.length >= 3 && Array.isArray(allParticipants) && allParticipants.length > 1) {
+      const baseLow = base.toLowerCase();
+      let dup = 0;
+      for (const p of allParticipants) {
+        const pw = String((p && p.fio) || '').trim().split(/\s+/);
+        if (pw.length >= 2 && `${pw[0]} ${pw[1]}`.toLowerCase() === baseLow) dup += 1;
+      }
+      if (dup > 1 && parts[2][0]) {
+        return `${base} ${parts[2][0]}.`;
+      }
+    }
+    if (base.length > 22 && parts[1][0]) {
+      return `${parts[0]} ${parts[1][0]}.`;
+    }
+    return base;
+  }
+
+  function syncInCallLayout(inCall) {
+    const km = document.getElementById('km');
+    if (km && km.classList) km.classList.toggle('cf-in-call', Boolean(inCall));
   }
 
   function liveTrack(stream, kind) {
@@ -589,9 +641,9 @@
           if (r.isBanned) {
             return `<div class="row cf-banned-list-row" aria-disabled="true" title="${t('Преподаватель отстранил вас от этого занятия')}">
               <span class="sq cf-sq banned">${svg('ban')}</span>
-              <span class="row-b">
-                <span class="row-t"><b>${esc(r.title)}</b><small>${esc(timeOf(r.createdAt))}</small></span>
-                <span class="row-s"><span>${esc(tv(r.subjectTitle))}</span><span class="cf-ban-pill">${t('Отстранён')}</span></span>
+              <span class="row-t">
+                <span class="row-1"><b>${esc(r.title)}</b><small>${esc(timeOf(r.createdAt))}</small></span>
+                <span class="row-2"><span class="row-s">${esc(tv(r.subjectTitle))}</span><span class="cf-ban-pill">${t('Отстранён')}</span></span>
               </span>
             </div>`;
           }
@@ -802,6 +854,9 @@
       updateMiniBar();
       return;
     }
+
+    syncInCallLayout(false);
+    updateMiniBar();
 
     const main = document.getElementById('main');
     if (main) {
@@ -1124,7 +1179,7 @@
             </div>
             <div class="cf-kpi">
               <span class="cf-kpi-lbl">${t('Активность')}</span>
-              <b class="cf-kpi-val">${st.chatCount || 0} <small>· ${st.handsTotal || 0}</small></b>
+              <b class="cf-kpi-val cf-kpi-act"><span>${svg('chat')} ${st.chatCount || 0}</span><small>✋ ${st.handsTotal || 0}</small></b>
               <span class="cf-kpi-sub">${t('Сообщ. в чате · поднятых рук')}</span>
             </div>
           </div>
@@ -1596,6 +1651,9 @@
       C.handRaised = false;
       C.drawer = '';
       C.popover = '';
+      C.tileMenuId = '';
+      C.tileMenuAnchor = null;
+      C.unmuteRequest = null;
       C.pinnedId = '';
       C.mobilePage = 0;
       C.mobileGalleryOnScreen = false;
@@ -1614,6 +1672,12 @@
       C.viewedId = confId;
       C.joined = true;
       C.shellMounted = false;
+      if (isMyMicLocked() && C.micOn) {
+        stopStream(C.audioStream);
+        C.audioStream = null;
+        C.micOn = false;
+        toast(t('Преподаватель запретил вам включать микрофон'), true);
+      }
 
       connectEvents(confId);
       startTimers();
@@ -1689,7 +1753,11 @@
     }
     C.handRaised = false;
     C.popover = '';
+    C.tileMenuId = '';
+    C.tileMenuAnchor = null;
+    C.unmuteRequest = null;
     C.pinnedId = '';
+    syncInCallLayout(false);
     C.mobilePage = 0;
     C.mobileGalleryOnScreen = false;
     C.screenInGrid = false;
@@ -1752,7 +1820,7 @@
     }
   }
 
-  function showConfConfirm(title, text, btnLabel, onConfirm) {
+  function showConfConfirm(title, text, btnLabel, onConfirm, extraOpt) {
     const host = document.getElementById('cfShell');
     if (!host) {
       confirmDlg(title, text, onConfirm, btnLabel);
@@ -1762,18 +1830,24 @@
     if (old) old.remove();
     const ov = document.createElement('div');
     ov.className = 'cf-confirm-ov';
-    ov.innerHTML = `<div class="cf-confirm-card" role="alertdialog" aria-modal="true">
+    const hasExtra = Boolean(extraOpt && extraOpt.label && typeof extraOpt.onClick === 'function');
+    ov.innerHTML = `<div class="cf-confirm-card ${hasExtra ? 'has-extra' : ''}" role="alertdialog" aria-modal="true">
       <b>${esc(title)}</b>
       <p>${esc(text)}</p>
-      <div class="cf-confirm-acts">
-        <button type="button" class="btn" id="cfConfirmCancel">${t('Отмена')}</button>
+      <div class="cf-confirm-acts ${hasExtra ? 'stacked' : ''}">
         <button type="button" class="btn danger cf-confirm-go" id="cfConfirmOk">${esc(btnLabel)}</button>
+        ${hasExtra ? `<button type="button" class="btn cf-confirm-sub" id="cfConfirmLeave">${esc(extraOpt.label)}</button>` : ''}
+        <button type="button" class="btn" id="cfConfirmCancel">${t('Отмена')}</button>
       </div>
     </div>`;
     const close = () => ov.remove();
     ov.onclick = (e) => { if (e.target === ov) close(); };
     ov.querySelector('#cfConfirmCancel').onclick = close;
     ov.querySelector('#cfConfirmOk').onclick = () => { close(); return onConfirm(); };
+    if (hasExtra) {
+      const subBtn = ov.querySelector('#cfConfirmLeave');
+      if (subBtn) subBtn.onclick = () => { close(); return extraOpt.onClick(); };
+    }
     host.appendChild(ov);
   }
 
@@ -1785,7 +1859,7 @@
       ? t('Конференция завершится сразу, а запись автоматически сохранится в фоне и станет доступна для скачивания.')
       : t('Все участники будут отключены, а конференция перейдёт в список завершённых.');
     showConfConfirm(
-      t('Завершить конференцию для всех?'),
+      t('Завершить конференцию?'),
       confirmMsg,
       t('Завершить для всех'),
       async () => {
@@ -1829,6 +1903,10 @@
         } finally {
           C.ending = false;
         }
+      },
+      {
+        label: t('Выйти без завершения'),
+        onClick: () => leaveConference(false)
       }
     );
   }
@@ -2060,6 +2138,7 @@
       C.remoteScreen.delete(d.userId);
       removeAnalyser(d.userId);
       clearPeerVoiceState(d.userId, false);
+      if (C.tileMenuId === d.userId) closeTileMenu();
       C.room.participants = (C.room.participants || []).filter(p => p.userId !== d.userId);
       C.room.participantCount = C.room.participants.length;
       C.room.screenSharerId = C.room.participants.find(p => p.screenOn)?.userId || '';
@@ -2114,7 +2193,14 @@
     if (ev === 'conf_update') {
       C.room.allowStudentScreen = Boolean(d.allowStudentScreen);
       C.room.screenAllowedIds = Array.isArray(d.screenAllowedIds) ? d.screenAllowedIds : [];
+      C.room.screenDeniedIds = Array.isArray(d.screenDeniedIds) ? d.screenDeniedIds : [];
+      C.room.micBlockedIds = Array.isArray(d.micBlockedIds) ? d.micBlockedIds : [];
       C.room.canShareScreen = canShareScreen();
+      C.room.micLocked = isMyMicLocked();
+      if (C.room.micLocked) {
+        C.unmuteRequest = null;
+        if (C.micOn) setMic(false, true);
+      }
       if (typeof d.allowRecording === 'boolean') C.room.allowRecording = d.allowRecording;
       if (typeof d.recordingActive === 'boolean') C.room.recordingActive = d.recordingActive;
       if (typeof d.recordingStartedAt === 'number') C.room.recordingStartedAt = d.recordingStartedAt;
@@ -2123,9 +2209,46 @@
       return;
     }
     if (ev === 'force_mute') {
+      const locked = Boolean(d && d.locked);
+      if (locked && M && M.user && M.user.id) {
+        const list = Array.isArray(C.room.micBlockedIds) ? C.room.micBlockedIds : (C.room.micBlockedIds = []);
+        if (!list.includes(M.user.id)) list.push(M.user.id);
+        C.room.micLocked = true;
+        C.unmuteRequest = null;
+      }
       if (C.micOn) {
         setMic(false, true);
-        toast(t('Преподаватель выключил ваш микрофон'));
+        toast(t(locked ? 'Преподаватель запретил вам включать микрофон' : 'Преподаватель выключил ваш микрофон'));
+      } else if (locked) {
+        toast(t('Преподаватель запретил вам включать микрофон'));
+        patchActiveRoom();
+      }
+      return;
+    }
+    if (ev === 'mic_unlocked') {
+      if (M && M.user && M.user.id && Array.isArray(C.room.micBlockedIds)) {
+        C.room.micBlockedIds = C.room.micBlockedIds.filter(id => id !== M.user.id);
+      }
+      C.room.micLocked = false;
+      toast(t('Преподаватель разрешил вам включать микрофон'));
+      patchActiveRoom();
+      return;
+    }
+    if (ev === 'request_unmute') {
+      if (M && M.user && M.user.id && Array.isArray(C.room.micBlockedIds)) {
+        C.room.micBlockedIds = C.room.micBlockedIds.filter(id => id !== M.user.id);
+      }
+      C.room.micLocked = false;
+      if (!C.micOn) {
+        C.unmuteRequest = { by: (d && d.by) || (C.room && C.room.teacherFio) || '' };
+        renderUnmutePrompt();
+      }
+      return;
+    }
+    if (ev === 'force_stop_cam') {
+      if (C.camOn) {
+        stopLocalCamFromServer();
+        toast(t('Преподаватель выключил вашу камеру'));
       }
       return;
     }
@@ -3105,6 +3228,10 @@
   }
 
   async function setMic(on, fromServer) {
+    if (on && !fromServer && isMyMicLocked()) {
+      toast(t('Преподаватель запретил вам включать микрофон'), true);
+      return;
+    }
     if (on && C.busyMic && !fromServer) return;
     if (on) {
       C.busyMic = true;
@@ -3118,6 +3245,7 @@
         }
         C.audioStream.getAudioTracks().forEach(tr => { tr.enabled = true; });
         C.micOn = true;
+        C.unmuteRequest = null;
       } finally {
         C.busyMic = false;
       }
@@ -3144,6 +3272,19 @@
     if (!fromServer) {
       try { await syncMyState(); } catch (e) { if (e && e.message) toast(e.message, true); }
     }
+  }
+
+  function stopLocalCamFromServer() {
+    stopStream(C.camStream);
+    C.camStream = null;
+    C.camOn = false;
+    if (C.room && Array.isArray(C.room.participants) && M && M.user && M.user.id) {
+      const me = C.room.participants.find(p => p.userId === M.user.id);
+      if (me) me.camOn = false;
+    }
+    syncAllPeerTracks();
+    patchActiveRoom();
+    updateMiniBar();
   }
 
   async function toggleCamera() {
@@ -3369,7 +3510,8 @@
       ctx.fillText(ini, cx, cy + 1);
       ctx.font = `600 ${Math.max(13, Math.round(r * 0.32))}px system-ui, -apple-system, sans-serif`;
       ctx.fillStyle = 'rgba(255,255,255,.92)';
-      ctx.fillText(String(p.fio || '').slice(0, 34), cx, cy + r + Math.round(28 * k));
+      const recPeople = (C.room && C.room.participants) || [];
+      ctx.fillText(shortFio(p.fio, recPeople).slice(0, 26), cx, cy + r + Math.round(28 * k));
     }
 
     if (p) {
@@ -3378,18 +3520,22 @@
       ctx.lineWidth = speaking ? Math.max(3, Math.round(5 * k)) : 2;
       ctx.strokeRect(x + 1, y + 1, w - 2, h - 2);
       if (hasFrame) {
-        const label = String(p.fio || '').slice(0, 30);
-        const fontPx = Math.max(13, Math.round(20 * k));
-        const boxH = Math.round(34 * k);
-        const padX = Math.round(14 * k);
+        const recPeople = (C.room && C.room.participants) || [];
+        const label = shortFio(p.fio, recPeople).slice(0, 24);
+        const fontPx = Math.max(12, Math.round(18 * k));
+        const boxH = Math.round(30 * k);
+        const padX = Math.round(12 * k);
         ctx.font = `600 ${fontPx}px system-ui, -apple-system, sans-serif`;
-        const tw = Math.min(w - padX * 2, ctx.measureText(label).width + Math.round(24 * k));
-        ctx.fillStyle = 'rgba(15,20,25,.78)';
-        ctx.fillRect(x + padX, y + h - boxH - padX, tw, boxH);
+        const tw = Math.min(w - padX * 2, ctx.measureText(label).width + Math.round(22 * k));
+        ctx.fillStyle = 'rgba(15,20,25,.68)';
+        ctx.beginPath();
+        if (typeof ctx.roundRect === 'function') ctx.roundRect(x + padX, y + h - boxH - padX, tw, boxH, Math.round(8 * k));
+        else ctx.rect(x + padX, y + h - boxH - padX, tw, boxH);
+        ctx.fill();
         ctx.fillStyle = '#ffffff';
         ctx.textAlign = 'left';
         ctx.textBaseline = 'middle';
-        ctx.fillText(label, x + padX + Math.round(12 * k), y + h - padX - boxH / 2);
+        ctx.fillText(label, x + padX + Math.round(11 * k), y + h - padX - boxH / 2);
       }
     }
     ctx.restore();
@@ -3909,7 +4055,9 @@
       });
       if (res && res.room) {
         C.room.allowStudentScreen = res.room.allowStudentScreen;
-        C.room.screenAllowedIds = res.room.screenAllowedIds;
+        C.room.screenAllowedIds = Array.isArray(res.room.screenAllowedIds) ? res.room.screenAllowedIds : [];
+        C.room.screenDeniedIds = Array.isArray(res.room.screenDeniedIds) ? res.room.screenDeniedIds : [];
+        C.room.micBlockedIds = Array.isArray(res.room.micBlockedIds) ? res.room.micBlockedIds : [];
         C.room.canShareScreen = canShareScreen();
         if (typeof res.room.allowRecording === 'boolean') C.room.allowRecording = res.room.allowRecording;
         if (typeof res.room.recordingActive === 'boolean') C.room.recordingActive = res.room.recordingActive;
@@ -3919,6 +4067,7 @@
       }
       if ((action === 'kick_user' || action === 'ban_user') && extra && extra.targetId) {
         const tid = extra.targetId;
+        if (C.tileMenuId === tid) closeTileMenu();
         closePeer(tid);
         C.remoteAudio.delete(tid);
         removeRemoteAudioEl(tid);
@@ -3936,6 +4085,10 @@
       else if (action === 'revoke_screen') toast(t('Доступ к экрану отозван'));
       else if (action === 'mute_all') toast(t('Микрофоны всех студентов выключены'));
       else if (action === 'mute_user') toast(t('Микрофон участника выключен'));
+      else if (action === 'lock_mic') toast(t('Микрофон участника заблокирован'));
+      else if (action === 'unlock_mic') toast(t('Микрофон участника разблокирован'));
+      else if (action === 'request_unmute') toast(t('Запрос на включение микрофона отправлен'));
+      else if (action === 'stop_cam') toast(t('Камера участника выключена'));
       else if (action === 'lower_hand') toast(t('Рука участника опущена'));
       else if (action === 'lower_all_hands') toast(t('Все поднятые руки опущены'));
       else if (action === 'kick_user') toast(t('Участник удалён из конференции'));
@@ -4342,11 +4495,15 @@
     const badge = document.getElementById('cfStageBadge');
     if (!stagePeer) return;
     const isLiveSpk = C.speaking.has(stagePeer.userId);
+    const allPeople = (C.room && C.room.participants) || [];
+    const display = shortFio(stagePeer.fio, allPeople);
+    const fullTip = [stagePeer.fio, stagePeer.userId === (C.room && C.room.teacherId) ? t('Преподаватель') : stagePeer.group].filter(Boolean).join(' · ');
     if (stage) stage.classList.toggle('is-speaking', isLiveSpk);
     if (badge) {
       const spkTag = isLiveSpk ? `<i class="cf-speak-dot" aria-hidden="true"></i>` : '';
       const icName = isPinned ? 'pin' : (stagePeer.micOn === false ? 'micOff' : 'mic');
-      badge.innerHTML = `${spkTag}${svg(icName)} <span class="cf-sb-name"><b>${esc(stagePeer.fio)}</b>${isLiveSpk ? ` · ${t('Говорит')}` : (stagePeer.group ? ` (${esc(stagePeer.group)})` : '')}</span>`;
+      badge.title = fullTip;
+      badge.innerHTML = `${spkTag}${svg(icName)} <span class="cf-sb-name"><b>${esc(display)}</b>${isLiveSpk ? ` · ${t('Говорит')}` : ''}</span>`;
     }
   }
 
@@ -4924,7 +5081,7 @@
                   <button type="button" class="cf-stage-hand-btn" id="cfStageHandBtn" title="${t('Поднятая рука')}" hidden>✋</button>
                   <button type="button" class="cf-stage-chip" id="cfStageToScreenBtn" hidden>${svg('screen')}<span>${t('К экрану')}</span></button>
                   <button type="button" class="cf-glass-ib" id="cfStageUnpinBtn" title="${t('Открепить')}" hidden>${svg('x')}</button>
-                  <button type="button" class="cf-glass-ib" id="cfStageFsBtn" title="${t('На весь экран')}">${svg('expand')}</button>
+                  <button type="button" class="cf-glass-ib cf-tile-more-stage" id="cfStageMoreBtn" title="${t('Управление участником')}" aria-label="${t('Управление участником')}" aria-haspopup="menu" hidden>${svg('moreV')}</button>
                 </div>
               </div>
               <video id="cfStageVideo" class="cf-stage-video" autoplay playsinline muted hidden></video>
@@ -4941,6 +5098,8 @@
         </div>
         <div class="cf-drawer-host" id="cfDrawerHost"></div>
       </div>
+      <div class="cf-unmute-host" id="cfUnmuteHost"></div>
+      <div class="cf-tile-menu-host" id="cfTileMenuHost"></div>
       <footer class="cf-dock-wrap">
         <div class="cf-popover-host" id="cfPopoverHost"></div>
         <div class="cf-dock" id="cfDock"></div>
@@ -4948,18 +5107,10 @@
     </div>`;
 
     C.shellMounted = true;
+    syncInCallLayout(true);
     applyExpandedState();
     applyConfPrefs();
 
-    const fsBtn = document.getElementById('cfStageFsBtn');
-    if (fsBtn) {
-      fsBtn.onclick = () => {
-        const st = document.getElementById('cfStage');
-        if (!st) return;
-        if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
-        else if (st.requestFullscreen) st.requestFullscreen().catch(() => {});
-      };
-    }
     const unpinBtn = document.getElementById('cfStageUnpinBtn');
     if (unpinBtn) {
       unpinBtn.onclick = () => { C.pinnedId = ''; resetStageZoom(); patchHeaderAndDock(); patchStageAndGrid(); syncMediaElements(); };
@@ -4975,6 +5126,14 @@
     bindSplitter(document.getElementById('cfSplitter'), document.getElementById('cfStageBody'));
     bindStageGestures(document.getElementById('cfStage'), document.getElementById('cfStageVideo'));
     bindMobileSwipe(document.getElementById('cfStageArea'));
+    const shellEl = document.getElementById('cfShell');
+    if (shellEl && typeof shellEl.addEventListener === 'function') {
+      shellEl.addEventListener('click', (e) => {
+        const tgt = e && e.target;
+        const inMenu = Boolean(tgt && typeof tgt.closest === 'function' && tgt.closest('.cf-tile-menu, [data-cf-tile-menu], #cfStageMoreBtn'));
+        if (C.tileMenuId && !inMenu) closeTileMenu();
+      });
+    }
     const stageArea = document.getElementById('cfStageArea');
     if (stageArea && typeof stageArea.addEventListener === 'function') {
       stageArea.addEventListener('click', () => {
@@ -4986,6 +5145,203 @@
     }
   }
 
+  function closeTileMenu() {
+    C.tileMenuId = '';
+    C.tileMenuAnchor = null;
+    const hostEl = document.getElementById('cfTileMenuHost');
+    if (hostEl) hostEl.innerHTML = '';
+    const shell = document.getElementById('cfShell');
+    if (shell && typeof shell.querySelectorAll === 'function') {
+      shell.querySelectorAll('.cf-tile.menu-open').forEach(el => el.classList.remove('menu-open'));
+      shell.querySelectorAll('.cf-tile-more.open, #cfStageMoreBtn.open').forEach(el => el.classList.remove('open'));
+    }
+  }
+
+  function openTileMenu(uid, anchorEl) {
+    if (!isHost() || !C.room || !uid || uid === C.room.teacherId) {
+      closeTileMenu();
+      return;
+    }
+    if (C.tileMenuId === uid) {
+      closeTileMenu();
+      return;
+    }
+    if (C.popover) {
+      C.popover = '';
+      patchHeaderAndDock();
+    }
+    C.tileMenuId = uid;
+    C.tileMenuAnchor = anchorEl || null;
+    renderTileMenu();
+  }
+
+  function renderTileMenu() {
+    const hostEl = document.getElementById('cfTileMenuHost');
+    const shell = document.getElementById('cfShell');
+    if (!hostEl || !shell) return;
+    if (!C.tileMenuId || !isHost() || !C.room) {
+      hostEl.innerHTML = '';
+      return;
+    }
+    const r = C.room;
+    const p = (r.participants || []).find(x => x.userId === C.tileMenuId);
+    if (!p || p.userId === r.teacherId) {
+      closeTileMenu();
+      return;
+    }
+
+    if (typeof shell.querySelectorAll === 'function') {
+      shell.querySelectorAll('.cf-tile.menu-open').forEach(el => el.classList.remove('menu-open'));
+      shell.querySelectorAll('.cf-tile-more.open, #cfStageMoreBtn.open').forEach(el => el.classList.remove('open'));
+    }
+    let anchor = C.tileMenuAnchor;
+    if (!anchor || anchor.hidden || anchor.isConnected === false) {
+      const stageBtn = document.getElementById('cfStageMoreBtn');
+      if (stageBtn && !stageBtn.hidden && stageBtn.dataset.cfTileMenu === p.userId) {
+        anchor = stageBtn;
+      } else {
+        const tileBtn = shell.querySelector(`.cf-tile-more[data-cf-tile-menu="${CSS.escape(p.userId)}"]`);
+        if (tileBtn && !tileBtn.hidden) anchor = tileBtn;
+      }
+      C.tileMenuAnchor = anchor || null;
+    }
+    if (anchor && anchor.classList) anchor.classList.add('open');
+    const tileEl = shell.querySelector(`.cf-tile[data-cf-tile="${CSS.escape(p.userId)}"]`);
+    if (tileEl && tileEl.classList) tileEl.classList.add('menu-open');
+
+    const micLocked = isUserMicLocked(p.userId);
+    const hasScr = canUserShareScreen(p.userId);
+    const isPinned = C.pinnedId === p.userId;
+    const isMob = isMobileViewport();
+
+    hostEl.innerHTML = `
+      ${isMob ? '<div class="cf-tm-backdrop" id="cfTmBackdrop"></div>' : ''}
+      <div class="cf-tile-menu ${isMob ? 'is-sheet' : ''}" id="cfTileMenu" role="menu" data-uid="${esc(p.userId)}">
+        <div class="cf-tm-head">
+          <span class="ava sm" style="--h:${hue(p.userId)}">${initials(p.fio)}</span>
+          <div class="cf-tm-meta">
+            <b>${esc(p.fio)}</b>
+            <small>${esc(p.group || t('Студент'))}</small>
+          </div>
+          ${isMob ? `<button type="button" class="ib sm" id="cfTmClose" aria-label="${t('Закрыть')}">${svg('x')}</button>` : ''}
+        </div>
+        <div class="cf-tm-status">
+          <span class="cf-tm-chip ${micLocked ? 'locked' : p.micOn ? 'on' : ''}">${svg(micLocked ? 'lock' : p.micOn ? 'mic' : 'micOff')}<span>${esc(micLocked ? t('Микрофон запрещён') : p.micOn ? t('Микрофон вкл') : t('Микрофон выкл'))}</span></span>
+          ${hasScr ? `<span class="cf-tm-chip on">${svg('screen')}<span>${t('Экран разрешён')}</span></span>` : ''}
+        </div>
+        <div class="cf-tm-list">
+          ${p.micOn ? `
+            <button type="button" class="cf-tm-item" role="menuitem" data-tm-act="mute_user">${svg('micOff')}<span>${t('Выключить микрофон')}</span></button>
+          ` : (!micLocked ? `
+            <button type="button" class="cf-tm-item" role="menuitem" data-tm-act="request_unmute">${svg('mic')}<span>${t('Попросить включить микрофон')}</span></button>
+          ` : '')}
+          <button type="button" class="cf-tm-item ${micLocked ? 'active' : ''}" role="menuitem" data-tm-act="${micLocked ? 'unlock_mic' : 'lock_mic'}">${svg(micLocked ? 'unlock' : 'lock')}<span>${t(micLocked ? 'Разрешить микрофон' : 'Запретить микрофон')}</span></button>
+          ${p.camOn ? `
+            <button type="button" class="cf-tm-item" role="menuitem" data-tm-act="stop_cam">${svg('videoOff')}<span>${t('Выключить камеру')}</span></button>
+          ` : ''}
+          <button type="button" class="cf-tm-item ${hasScr ? 'active' : ''}" role="menuitem" data-tm-act="${hasScr ? 'revoke_screen' : 'grant_screen'}">${svg(hasScr ? 'screenOff' : 'screen')}<span>${t(hasScr ? 'Отозвать демку экрана' : 'Разрешить демку экрана')}</span></button>
+          <button type="button" class="cf-tm-item ${isPinned ? 'active' : ''}" role="menuitem" data-tm-act="pin">${svg('pin')}<span>${t(isPinned ? 'Открепить' : 'Закрепить на экране')}</span></button>
+          ${p.handRaised ? `
+            <button type="button" class="cf-tm-item" role="menuitem" data-tm-act="lower_hand">${svg('hand')}<span>${t('Опустить руку')}</span></button>
+          ` : ''}
+          <div class="cf-tm-sep"></div>
+          <button type="button" class="cf-tm-item warn" role="menuitem" data-tm-act="kick_user">${svg('userMinus')}<span>${t('Удалить из конференции')}</span></button>
+          <button type="button" class="cf-tm-item danger" role="menuitem" data-tm-act="ban_user">${svg('ban')}<span>${t('Отстранить от занятия')}</span></button>
+        </div>
+      </div>
+    `;
+
+    const menu = hostEl.querySelector('#cfTileMenu');
+    if (menu && !isMob && anchor && typeof anchor.getBoundingClientRect === 'function' && typeof shell.getBoundingClientRect === 'function') {
+      const a = anchor.getBoundingClientRect();
+      const s = shell.getBoundingClientRect();
+      if (s && s.width > 0 && s.height > 0 && a && (a.width > 0 || a.height > 0)) {
+        const mw = menu.offsetWidth || 264;
+        const mh = menu.offsetHeight || 310;
+        let left = a.right - s.left - mw;
+        if (left < 8) left = Math.min(a.left - s.left, s.width - mw - 8);
+        left = Math.max(8, Math.min(s.width - mw - 8, left));
+        let top = a.bottom - s.top + 6;
+        const maxBottom = s.height - 72;
+        if (top + mh > maxBottom) {
+          top = a.top - s.top - mh - 6;
+        }
+        top = Math.max(52, Math.min(Math.max(52, maxBottom - mh), top));
+        menu.style.left = Math.round(left) + 'px';
+        menu.style.top = Math.round(top) + 'px';
+      }
+    }
+
+    const backdrop = hostEl.querySelector('#cfTmBackdrop');
+    if (backdrop) backdrop.onclick = () => closeTileMenu();
+    const closeBtn = hostEl.querySelector('#cfTmClose');
+    if (closeBtn) closeBtn.onclick = () => closeTileMenu();
+
+    hostEl.querySelectorAll('[data-tm-act]').forEach(btn => {
+      btn.onclick = (e) => {
+        if (e && e.stopPropagation) e.stopPropagation();
+        const act = btn.dataset.tmAct;
+        closeTileMenu();
+        if (act === 'pin') {
+          C.pinnedId = C.pinnedId === p.userId ? '' : p.userId;
+          C.screenInGrid = false;
+          C.mobileGalleryOnScreen = false;
+          C.filmPage = 0;
+          resetStageZoom();
+          patchHeaderAndDock();
+          patchStageAndGrid();
+          syncMediaElements();
+          return;
+        }
+        if (act === 'kick_user') {
+          showConfConfirm(
+            t('Удалить участника из конференции?'),
+            t('{fio} будет отключён(а) от текущего эфира, но сможет подключиться снова.', { fio: p.fio }),
+            t('Удалить из эфира'),
+            () => moderate('kick_user', { targetId: p.userId })
+          );
+          return;
+        }
+        if (act === 'ban_user') {
+          showConfConfirm(
+            t('Отстранить от занятия?'),
+            t('{fio} будет удалён(а) из конференции и не сможет вернуться на это занятие, пока вы не снимете ограничение.', { fio: p.fio }),
+            t('Отстранить'),
+            () => moderate('ban_user', { targetId: p.userId })
+          );
+          return;
+        }
+        moderate(act, { targetId: p.userId });
+      };
+    });
+  }
+
+  function renderUnmutePrompt() {
+    const hostEl = document.getElementById('cfUnmuteHost');
+    if (!hostEl) return;
+    if (!C.unmuteRequest || C.micOn || isMyMicLocked() || isHost()) {
+      hostEl.innerHTML = '';
+      return;
+    }
+    hostEl.innerHTML = `
+      <div class="cf-unmute-card" id="cfUnmutePrompt" role="alertdialog" aria-live="polite">
+        <span class="cf-unmute-ic">${svg('mic')}</span>
+        <div class="cf-unmute-txt">
+          <b>${t('Преподаватель просит вас включить микрофон')}</b>
+          ${C.unmuteRequest.by ? `<small>${esc(C.unmuteRequest.by)}</small>` : ''}
+        </div>
+        <div class="cf-unmute-acts">
+          <button type="button" class="btn sm pri" id="cfUnmuteAccept">${t('Включить микрофон')}</button>
+          <button type="button" class="btn sm" id="cfUnmuteDecline">${t('Позже')}</button>
+        </div>
+      </div>
+    `;
+    const acc = hostEl.querySelector('#cfUnmuteAccept');
+    if (acc) acc.onclick = () => { C.unmuteRequest = null; renderUnmutePrompt(); setMic(true, false); };
+    const dec = hostEl.querySelector('#cfUnmuteDecline');
+    if (dec) dec.onclick = () => { C.unmuteRequest = null; renderUnmutePrompt(); };
+  }
+
   function patchActiveRoom() {
     if (!C.joined || !C.room) return;
     if (C.viewedId !== C.activeId || !/^#\/conf\//.test(location.hash)) return;
@@ -4993,9 +5349,11 @@
       C.shellMounted = false;
       mountActiveShell();
     }
+    syncInCallLayout(true);
     patchHeaderAndDock();
     patchStageAndGrid();
     patchDrawer();
+    renderUnmutePrompt();
     syncMediaElements();
   }
 
@@ -5159,17 +5517,21 @@
       topbar.querySelector('#cfBtnExpand').onclick = () => toggleFullConference();
     }
 
-    // Нижняя панель управления: на ПК — классическая строка Zoom, на телефоне — 5 крупных удобных кнопок + шторка «Ещё»
+    // Нижняя панель управления: на ПК — компактная строка Zoom/Teams без дублирующих кнопок, на телефоне — 5 кнопок + шторка «Ещё»
     const dock = document.getElementById('cfDock');
     if (dock) {
       const moreOpen = C.popover === 'more';
       const canFlipCam = Boolean(C.camOn && C.devices && C.devices.cams && C.devices.cams.length > 1);
       const canRec = Boolean(host && r.allowRecording !== false);
-      const moreAlert = Boolean(handsCount || C.handRaised || C.screenOn || C.rec.active || C.drawer === 'people' || C.drawer === 'devices' || C.popover === 'react' || C.popover === 'host');
+      const micLocked = isMyMicLocked();
+      const moreAlert = Boolean(handsCount || (!host && C.handRaised) || C.screenOn || C.rec.active || C.drawer === 'people' || C.drawer === 'devices' || C.popover === 'react' || C.popover === 'host');
       dock.innerHTML = `
         <div class="cf-dock-group cf-dock-left">
-          <button type="button" class="cf-d-btn ${C.micOn ? 'on' : 'muted'}" id="cfMicBtn" title="${t(C.micOn ? 'Выключить микрофон (M)' : 'Включить микрофон (M)')}">
-            <span class="cf-d-ic">${svg(C.micOn ? 'mic' : 'micOff')}</span>
+          <button type="button" class="cf-d-btn ${micLocked ? 'muted locked-mic' : C.micOn ? 'on' : 'muted'}" id="cfMicBtn" title="${t(micLocked ? 'Микрофон запрещён преподавателем' : C.micOn ? 'Выключить микрофон (M)' : 'Включить микрофон (M)')}">
+            <span class="cf-d-ic">
+              ${svg(C.micOn ? 'mic' : 'micOff')}
+              ${micLocked ? `<em class="cf-d-lock" aria-hidden="true">${svg('lock')}</em>` : ''}
+            </span>
             <span class="cf-d-lbl">${t('Микрофон')}</span>
           </button>
 
@@ -5188,7 +5550,7 @@
             <span class="cf-d-lbl">${t('Чат')}</span>
           </button>
 
-          <button type="button" class="cf-d-btn only-cf-m ${moreOpen ? 'active-tab' : ''} ${C.handRaised ? 'hand' : ''}" id="cfMoreBtn" aria-expanded="${moreOpen}" title="${t('Ещё')}">
+          <button type="button" class="cf-d-btn only-cf-m ${moreOpen ? 'active-tab' : ''} ${!host && C.handRaised ? 'hand' : ''}" id="cfMoreBtn" aria-expanded="${moreOpen}" title="${t('Ещё')}">
             <span class="cf-d-ic">
               ${svg('more')}
               ${moreAlert ? `<em class="cf-d-more-dot">${handsCount ? handsCount : ''}</em>` : ''}
@@ -5211,10 +5573,12 @@
               <span class="cf-d-lbl">${t(C.screenOn ? 'Стоп экран' : 'Экран')}</span>
             </button>
 
-            <button type="button" class="cf-d-btn ${C.handRaised ? 'hand' : ''}" id="cfHandBtn" title="${t(C.handRaised ? 'Опустить руку (H)' : 'Поднять руку (H)')}">
-              <span class="cf-d-ic">${svg('hand')}</span>
-              <span class="cf-d-lbl">${t(C.handRaised ? 'Опустить' : 'Рука')}</span>
-            </button>
+            ${!host ? `
+              <button type="button" class="cf-d-btn ${C.handRaised ? 'hand' : ''}" id="cfHandBtn" title="${t(C.handRaised ? 'Опустить руку (H)' : 'Поднять руку (H)')}">
+                <span class="cf-d-ic">${svg('hand')}</span>
+                <span class="cf-d-lbl">${t(C.handRaised ? 'Опустить' : 'Рука')}</span>
+              </button>
+            ` : ''}
 
             ${canRec ? `
               <button type="button" class="cf-d-btn cf-d-rec ${C.rec.active ? 'rec-on' : ''} ${C.rec.uploading ? 'busy' : ''}" id="cfRecBtn" ${C.rec.uploading ? 'disabled' : ''} title="${t(C.rec.uploading ? 'Сохранение записи…' : C.rec.active ? 'Остановить и сохранить запись' : 'Начать запись конференции')}">
@@ -5246,24 +5610,14 @@
               <span class="cf-d-ic">${svg('sliders')}</span>
               <span class="cf-d-lbl">${t('Настройки')}</span>
             </button>
-
-            ${host ? `
-              <button type="button" class="cf-d-btn only-cf-m muted" id="cfMoreLeaveBtn" title="${t('Выйти из конференции, не завершая её')}">
-                <span class="cf-d-ic">${svg('phoneOff')}</span>
-                <span class="cf-d-lbl">${t('Выйти')}</span>
-              </button>
-            ` : ''}
           </div>
         </div>
 
         <div class="cf-dock-group cf-dock-right">
           ${host ? `
-            <button type="button" class="cf-zoom-end" id="cfEndAllBtn" title="${t('Завершить конференцию для всех')}">
+            <button type="button" class="cf-zoom-end" id="cfEndAllBtn" title="${t('Завершить или выйти из конференции')}">
               <span class="cf-end-ic only-cf-m">${svg('phoneOff')}</span>
               <span>${t('Завершить')}</span>
-            </button>
-            <button type="button" class="cf-zoom-leave-sub" id="cfLeaveBtn" title="${t('Выйти из конференции, не завершая её')}">
-              ${svg('phoneOff')}
             </button>
           ` : `
             <button type="button" class="cf-zoom-end" id="cfLeaveBtn" title="${t('Выйти из конференции')}">
@@ -5279,7 +5633,8 @@
       dock.querySelector('#cfBtnPeople').onclick = () => { C.popover = ''; C.drawer = C.drawer === 'people' ? '' : 'people'; patchHeaderAndDock(); patchDrawer(); };
       dock.querySelector('#cfBtnChat').onclick = () => { C.popover = ''; C.drawer = C.drawer === 'chat' ? '' : 'chat'; if (C.drawer === 'chat') C.unreadChat = 0; patchHeaderAndDock(); patchDrawer(); };
       dock.querySelector('#cfScreenBtn').onclick = () => { C.popover = ''; patchHeaderAndDock(); toggleScreenShare(); };
-      dock.querySelector('#cfHandBtn').onclick = () => { C.popover = ''; patchHeaderAndDock(); toggleHand(); };
+      const handBtn = dock.querySelector('#cfHandBtn');
+      if (handBtn) handBtn.onclick = () => { C.popover = ''; patchHeaderAndDock(); toggleHand(); };
       const recBtn = dock.querySelector('#cfRecBtn');
       if (recBtn) {
         recBtn.onclick = () => {
@@ -5290,11 +5645,10 @@
       }
       dock.querySelector('#cfReactBtn').onclick = () => { C.popover = C.popover === 'react' ? '' : 'react'; patchHeaderAndDock(); };
       dock.querySelector('#cfBtnDevices').onclick = async () => { C.popover = ''; C.drawer = C.drawer === 'devices' ? '' : 'devices'; await refreshDevices(); patchHeaderAndDock(); patchDrawer(); };
-      dock.querySelector('#cfLeaveBtn').onclick = () => leaveConference(false);
+      const leaveBtn = dock.querySelector('#cfLeaveBtn');
+      if (leaveBtn) leaveBtn.onclick = () => leaveConference(false);
       const flipBtn = dock.querySelector('#cfFlipCamBtn');
       if (flipBtn) flipBtn.onclick = () => { C.popover = ''; patchHeaderAndDock(); switchCameraDevice(); };
-      const moreLeave = dock.querySelector('#cfMoreLeaveBtn');
-      if (moreLeave) moreLeave.onclick = () => { C.popover = ''; leaveConference(false); };
       const endBtn = dock.querySelector('#cfEndAllBtn');
       if (endBtn) endBtn.onclick = () => { C.popover = ''; endConferenceForAll(); };
       const hostBtn = dock.querySelector('#cfHostScreenPerm');
@@ -5405,6 +5759,7 @@
     const unpinBtn = document.getElementById('cfStageUnpinBtn');
     const toScreenBtn = document.getElementById('cfStageToScreenBtn');
     const stageHandBtn = document.getElementById('cfStageHandBtn');
+    const stageMoreBtn = document.getElementById('cfStageMoreBtn');
     const stageVid = document.getElementById('cfStageVideo');
     const stagePh = document.getElementById('cfStagePh');
 
@@ -5413,10 +5768,14 @@
       if (showScreenOnStage) {
         nextTargetKey = 'screen:' + sharer.userId;
         const qTag = sharer.userId === myId ? ` · ${C.prefs.screenQuality === 'max' ? '4K' : C.prefs.screenQuality === 'balanced' ? '720p' : '1080p'}` : '';
-        if (badge) badge.innerHTML = `${svg('screen')} <span class="cf-sb-name"><b>${esc(sharer.fio)}</b> · ${t('Демонстрация экрана')}${qTag}</span>`;
+        if (badge) {
+          badge.title = sharer.fio;
+          badge.innerHTML = `${svg('screen')} <span class="cf-sb-name"><b>${esc(shortFio(sharer.fio, allPeople))}</b> · ${t('Демонстрация экрана')}${qTag}</span>`;
+        }
         if (unpinBtn) unpinBtn.hidden = true;
         if (toScreenBtn) toScreenBtn.hidden = true;
         if (stageHandBtn) stageHandBtn.hidden = true;
+        if (stageMoreBtn) { stageMoreBtn.hidden = true; stageMoreBtn.classList.remove('open'); }
         if (stageVid) {
           stageVid.muted = true;
           stageVid.classList.remove('mirror');
@@ -5432,6 +5791,16 @@
         updateStageSpeakerBadge(stagePeer, Boolean(pinnedPeer));
         if (unpinBtn) unpinBtn.hidden = !pinnedPeer;
         if (toScreenBtn) toScreenBtn.hidden = !(pinnedPeer && sharer);
+        if (stageMoreBtn) {
+          const canModStage = Boolean(host && stagePeer.userId !== r.teacherId);
+          stageMoreBtn.hidden = !canModStage;
+          stageMoreBtn.dataset.cfTileMenu = canModStage ? stagePeer.userId : '';
+          stageMoreBtn.classList.toggle('open', canModStage && C.tileMenuId === stagePeer.userId);
+          stageMoreBtn.onclick = (e) => {
+            if (e && e.stopPropagation) e.stopPropagation();
+            if (canModStage) openTileMenu(stagePeer.userId, stageMoreBtn);
+          };
+        }
         if (stageHandBtn) {
           const canLowerStage = stagePeer.userId === myId || host;
           stageHandBtn.hidden = !stagePeer.handRaised;
@@ -5464,6 +5833,7 @@
       if (stagePh) stagePh.hidden = true;
       if (toScreenBtn) toScreenBtn.hidden = true;
       if (stageHandBtn) stageHandBtn.hidden = true;
+      if (stageMoreBtn) { stageMoreBtn.hidden = true; stageMoreBtn.classList.remove('open'); }
     }
 
     if (C.stageZoom.targetKey !== nextTargetKey) {
@@ -5596,8 +5966,8 @@
             <span class="grow"></span>
             <button type="button" class="cf-pin-btn on cf-scr-focus-btn" title="${t('Развернуть экран')}">${svg('expand')}</button>
           </div>
-          <div class="cf-tile-foot">
-            <span class="cf-tile-name">${esc(sharer.fio)} · ${t('Демонстрация экрана')}</span>
+          <div class="cf-tile-foot" title="${esc(sharer.fio)} · ${t('Демонстрация экрана')}">
+            <span class="cf-tile-name">${esc(shortFio(sharer.fio, people))} · ${t('Экран')}</span>
           </div>
         `;
         const focusBtn = scrTile.querySelector('.cf-scr-focus-btn');
@@ -5628,6 +5998,8 @@
       const isMe = p.userId === myId;
       const isTeacher = p.userId === r.teacherId;
       const isPinned = C.pinnedId === p.userId;
+      const micLocked = isUserMicLocked(p.userId);
+      const hasPersonalScr = !isTeacher && host && canUserShareScreen(p.userId) && !r.allowStudentScreen;
       const rank = handRank.get(p.userId) || 0;
       const canLowerHand = isMe || host;
       let tile = grid.querySelector(`[data-cf-tile="${CSS.escape(p.userId)}"]`);
@@ -5642,23 +6014,17 @@
           </div>
           <div class="cf-tile-top">
             <span class="cf-scr-pill" hidden>${svg('screen')} ${t('Экран')}</span>
-            <button type="button" class="cf-pin-btn" title="${t('Увеличить камеру')}">${svg('pin')}</button>
+            <span class="cf-pin-badge" title="${t('Закреплён')}" hidden>${svg('pin')}</span>
             <span class="grow"></span>
             <button type="button" class="cf-hand-pill" title="${t('Поднятая рука')}" hidden><span class="cf-hp-ic" aria-hidden="true">✋</span><b class="cf-hand-num"></b><span class="cf-hp-x" aria-hidden="true">✕</span></button>
+            <button type="button" class="cf-tile-more" data-cf-tile-menu="${esc(p.userId)}" title="${t('Управление участником')}" aria-label="${t('Управление участником')}" aria-haspopup="menu" hidden>${svg('moreV')}</button>
           </div>
           <div class="cf-tile-foot">
             <span class="cf-mic-ic"></span>
-            <span class="cf-tile-name">${esc(p.fio)}${isMe ? ` (${t('Вы')})` : ''}</span>
-            ${isTeacher ? `<span class="cf-role-tag">${t('Преподаватель')}</span>` : (p.group ? `<span class="cf-grp-tag">${esc(p.group)}</span>` : '')}
+            <span class="cf-tile-name"></span>
+            <span class="cf-tile-flags"></span>
           </div>
         `;
-        const pinEl = tile.querySelector('.cf-pin-btn');
-        if (pinEl) {
-          pinEl.onclick = (e) => {
-            if (e && e.stopPropagation) e.stopPropagation();
-            togglePinUser(p.userId);
-          };
-        }
         const handEl = tile.querySelector('.cf-hand-pill');
         if (handEl) {
           handEl.onclick = (e) => {
@@ -5667,9 +6033,16 @@
             else if (isHost()) moderate('lower_hand', { targetId: p.userId });
           };
         }
+        const moreEl = tile.querySelector('.cf-tile-more');
+        if (moreEl) {
+          moreEl.onclick = (e) => {
+            if (e && e.stopPropagation) e.stopPropagation();
+            openTileMenu(p.userId, moreEl);
+          };
+        }
         // Как в Zoom: нажатие прямо на плитку камеры увеличивает / открепляет участника на главной сцене
         tile.onclick = (e) => {
-          if (e && e.target && typeof e.target.closest === 'function' && e.target.closest('button, a')) return;
+          if (e && e.target && typeof e.target.closest === 'function' && e.target.closest('button, a, .cf-tile-menu')) return;
           togglePinUser(p.userId);
         };
         grid.appendChild(tile);
@@ -5683,8 +6056,17 @@
       tile.classList.toggle('speaking', C.speaking.has(p.userId));
       tile.classList.toggle('pinned', isPinned);
       tile.classList.toggle('hand-raised', Boolean(p.handRaised));
+      tile.classList.toggle('mic-locked', micLocked);
+      tile.classList.toggle('menu-open', C.tileMenuId === p.userId);
       const scrPill = tile.querySelector('.cf-scr-pill');
       if (scrPill) scrPill.hidden = !p.screenOn;
+      const pinBadge = tile.querySelector('.cf-pin-badge');
+      if (pinBadge) pinBadge.hidden = !isPinned;
+      const moreBtn = tile.querySelector('.cf-tile-more');
+      if (moreBtn) {
+        moreBtn.hidden = !(host && !isTeacher);
+        moreBtn.classList.toggle('open', C.tileMenuId === p.userId);
+      }
       const handPill = tile.querySelector('.cf-hand-pill');
       if (handPill) {
         handPill.hidden = !p.handRaised;
@@ -5695,15 +6077,32 @@
         const numEl = handPill.querySelector('.cf-hand-num');
         if (numEl) numEl.textContent = (handQueue.length > 1 && rank) ? `#${rank}` : '';
       }
-      const pinBtn = tile.querySelector('.cf-pin-btn');
-      if (pinBtn) pinBtn.classList.toggle('on', isPinned);
       const micIc = tile.querySelector('.cf-mic-ic');
       if (micIc) {
-        const micKey = p.micOn ? '1' : '0';
+        const micKey = micLocked ? 'L' : p.micOn ? '1' : '0';
         if (micIc.dataset.micOn !== micKey) {
           micIc.dataset.micOn = micKey;
-          micIc.className = 'cf-mic-ic ' + (p.micOn ? 'on' : 'off');
-          micIc.innerHTML = svg(p.micOn ? 'mic' : 'micOff');
+          micIc.className = 'cf-mic-ic ' + (micLocked ? 'locked' : p.micOn ? 'on' : 'off');
+          micIc.innerHTML = svg(micLocked ? 'lock' : p.micOn ? 'mic' : 'micOff');
+          micIc.title = micLocked ? t('Микрофон запрещён') : p.micOn ? t('Микрофон вкл') : t('Микрофон выкл');
+        }
+      }
+      const foot = tile.querySelector('.cf-tile-foot');
+      if (foot) {
+        foot.title = [p.fio, isTeacher ? t('Преподаватель') : p.group].filter(Boolean).join(' · ');
+      }
+      const nameEl = tile.querySelector('.cf-tile-name');
+      if (nameEl) {
+        const compactName = shortFio(p.fio, people) + (isMe ? ` (${t('Вы')})` : '');
+        if (nameEl.textContent !== compactName) nameEl.textContent = compactName;
+      }
+      const flagsEl = tile.querySelector('.cf-tile-flags');
+      if (flagsEl) {
+        const flagKey = (isTeacher ? 'T' : '') + (hasPersonalScr ? 'S' : '');
+        if (flagsEl.dataset.flags !== flagKey) {
+          flagsEl.dataset.flags = flagKey;
+          flagsEl.innerHTML = (isTeacher ? `<span class="cf-flag-host" title="${t('Преподаватель')}">${svg('crown')}</span>` : '')
+            + (hasPersonalScr ? `<span class="cf-flag-scr" title="${t('Экран разрешён')}">${svg('screen')}</span>` : '');
         }
       }
       // Перемещаем узел ТОЛЬКО если порядок реально изменился; после insertBefore сразу возобновляем <video>, т.к. браузер ставит его на паузу!
@@ -5801,6 +6200,8 @@
         pager.innerHTML = '';
       }
     }
+
+    if (C.tileMenuId) renderTileMenu();
   }
 
   function patchDrawer() {
@@ -5817,7 +6218,6 @@
     const host = isHost();
     const myId = M.user.id;
     const people = sortedParticipants();
-    const allowedSet = new Set(r.screenAllowedIds || []);
 
     if (C.drawer === 'people') {
       const handQueue = raisedHandsQueue();
@@ -5851,7 +6251,8 @@
             ` : ''}
             ${people.map(p => {
               const isT = p.userId === r.teacherId;
-              const hasScr = isT || r.allowStudentScreen || allowedSet.has(p.userId);
+              const micLocked = isUserMicLocked(p.userId);
+              const hasPersonalScr = !isT && host && canUserShareScreen(p.userId) && !r.allowStudentScreen;
               const rank = handRank.get(p.userId);
               return `
                 <div class="cf-p-row ${rank ? 'is-hand' : ''}">
@@ -5860,15 +6261,10 @@
                     <b>${esc(p.fio)}${rank ? ` <span class="cf-p-hand-tag">✋ #${rank}</span>` : ''}</b>
                     <small>${isT ? t('Преподаватель') : esc(p.group || t('Студент'))}${p.screenOn ? ' · ' + t('Экран') : ''}</small>
                   </div>
-                  <span class="cf-p-st ${p.micOn ? 'on' : ''}">${svg(p.micOn ? 'mic' : 'micOff')}</span>
-                  ${host && !isT ? `
-                    <div class="cf-p-acts">
-                      ${p.micOn ? `<button type="button" class="ib sm" data-cf-mute="${esc(p.userId)}" title="${t('Выключить микрофон')}">${svg('micOff')}</button>` : ''}
-                      <button type="button" class="ib sm ${hasScr ? 'on' : ''}" data-cf-scr="${esc(p.userId)}" data-has="${hasScr ? '1' : '0'}" title="${t(hasScr ? 'Отозвать право на экран' : 'Разрешить демонстрацию экрана')}">${svg('screen')}</button>
-                      <button type="button" class="ib sm cf-p-kick" data-cf-kick="${esc(p.userId)}" data-fio="${esc(p.fio)}" title="${t('Удалить из конференции')}">${svg('userMinus')}</button>
-                      <button type="button" class="ib sm cf-p-ban" data-cf-ban="${esc(p.userId)}" data-fio="${esc(p.fio)}" title="${t('Отстранить от занятия')}">${svg('ban')}</button>
-                    </div>
-                  ` : ''}
+                  <div class="cf-p-status-list">
+                    ${(p.screenOn || hasPersonalScr) ? `<span class="cf-p-st scr" title="${t(p.screenOn ? 'Демонстрация экрана' : 'Экран разрешён')}">${svg('screen')}</span>` : ''}
+                    <span class="cf-p-st ${micLocked ? 'locked' : p.micOn ? 'on' : ''}" title="${esc(micLocked ? t('Микрофон запрещён') : p.micOn ? t('Микрофон вкл') : t('Микрофон выкл'))}">${svg(micLocked ? 'lock' : p.micOn ? 'mic' : 'micOff')}</span>
+                  </div>
                 </div>
               `;
             }).join('')}
@@ -5889,6 +6285,7 @@
                 `).join('')}
               </div>
             ` : ''}
+            ${host ? `<div class="cf-drawer-hint">${svg('moreV')}<span>${t('Управление участником (микрофон, экран, удаление) — через ⋮ на его камере')}</span></div>` : ''}
           </div>
         </aside>
       `;
@@ -5903,32 +6300,6 @@
           patchHeaderAndDock();
           patchStageAndGrid();
           syncMediaElements();
-        };
-      });
-      hostEl.querySelectorAll('[data-cf-mute]').forEach(b => { b.onclick = () => moderate('mute_user', { targetId: b.dataset.cfMute }); });
-      hostEl.querySelectorAll('[data-cf-scr]').forEach(b => { b.onclick = () => moderate(b.dataset.has === '1' ? 'revoke_screen' : 'grant_screen', { targetId: b.dataset.cfScr }); });
-      hostEl.querySelectorAll('[data-cf-kick]').forEach(b => {
-        b.onclick = () => {
-          const uid = b.dataset.cfKick;
-          const fio = b.dataset.fio || t('Участник');
-          showConfConfirm(
-            t('Удалить участника из конференции?'),
-            t('{fio} будет отключён(а) от текущего эфира, но сможет подключиться снова.', { fio }),
-            t('Удалить из эфира'),
-            () => moderate('kick_user', { targetId: uid })
-          );
-        };
-      });
-      hostEl.querySelectorAll('[data-cf-ban]').forEach(b => {
-        b.onclick = () => {
-          const uid = b.dataset.cfBan;
-          const fio = b.dataset.fio || t('Участник');
-          showConfConfirm(
-            t('Отстранить от занятия?'),
-            t('{fio} будет удалён(а) из конференции и не сможет вернуться на это занятие, пока вы не снимете ограничение.', { fio }),
-            t('Отстранить'),
-            () => moderate('ban_user', { targetId: uid })
-          );
         };
       });
       hostEl.querySelectorAll('[data-cf-unban]').forEach(b => {
@@ -6034,7 +6405,7 @@
               <div class="cf-sc-h">${t('Быстрые клавиши')}</div>
               <div><kbd>M</kbd><span>${t('Включить / выключить микрофон')}</span></div>
               <div><kbd>V</kbd><span>${t('Включить / выключить камеру')}</span></div>
-              <div><kbd>H</kbd><span>${t('Поднять / опустить руку')}</span></div>
+              ${!host ? `<div><kbd>H</kbd><span>${t('Поднять / опустить руку')}</span></div>` : ''}
               <div><kbd>F</kbd><span>${t('На весь экран / обычный вид')}</span></div>
             </div>
           </div>
@@ -6417,6 +6788,7 @@
     updateFloatingUploadBar();
     let pip = document.getElementById('cfMiniBar');
     const onConfScreen = /^#\/conf\//.test(location.hash) && C.viewedId === C.activeId;
+    syncInCallLayout(Boolean(C.joined && C.room && onConfScreen));
     if (!C.joined || !C.room || onConfScreen) {
       if (pip) {
         if (pip._kuCleanupDrag) pip._kuCleanupDrag();
@@ -6505,12 +6877,13 @@
     const sub = pip.querySelector('#cfPipSub'); if (sub) sub.textContent = tv(C.room.subjectTitle || '');
     const mic = pip.querySelector('#cfMiniMic');
     if (mic) {
-      const micLbl = t(C.micOn ? 'Выключить микрофон' : 'Включить микрофон');
-      mic.className = 'cf-pip-ib ' + (C.micOn ? 'on' : 'off');
+      const micLocked = isMyMicLocked();
+      const micLbl = t(micLocked ? 'Микрофон запрещён преподавателем' : C.micOn ? 'Выключить микрофон' : 'Включить микрофон');
+      mic.className = 'cf-pip-ib ' + (micLocked ? 'locked' : C.micOn ? 'on' : 'off');
       mic.title = micLbl;
       mic.setAttribute('aria-label', micLbl);
       mic.setAttribute('aria-pressed', String(Boolean(C.micOn)));
-      mic.innerHTML = svg(C.micOn ? 'mic' : 'micOff');
+      mic.innerHTML = svg(micLocked ? 'lock' : C.micOn ? 'mic' : 'micOff');
     }
   }
 
@@ -6558,8 +6931,10 @@
     const code = e.code;
     if (code === 'KeyM') { e.preventDefault(); setMic(!C.micOn, false); }
     else if (code === 'KeyV') { e.preventDefault(); toggleCamera(); }
-    else if (code === 'KeyH') { e.preventDefault(); toggleHand(); }
+    else if (code === 'KeyH' && !isHost()) { e.preventDefault(); toggleHand(); }
     else if (code === 'KeyF') { e.preventDefault(); toggleFullConference(); }
+    else if (code === 'Escape' && C.tileMenuId) { e.preventDefault(); closeTileMenu(); }
+    else if (code === 'Escape' && C.unmuteRequest) { e.preventDefault(); C.unmuteRequest = null; renderUnmutePrompt(); }
     else if (code === 'Escape' && C.popover) { e.preventDefault(); C.popover = ''; patchHeaderAndDock(); }
     else if (code === 'Escape' && C.expanded) { e.preventDefault(); toggleFullConference(false); }
   });

@@ -353,6 +353,8 @@ function createConferences(ctx) {
             confId: target.id,
             allowStudentScreen: target.allowStudentScreen,
             screenAllowedIds: [...target.screenAllowedIds],
+            screenDeniedIds: target.screenDeniedIds ? [...target.screenDeniedIds] : [],
+            micBlockedIds: target.micBlockedIds ? [...target.micBlockedIds] : [],
             allowRecording: target.allowRecording !== false,
             recordingActive: false,
             recordingStartedAt: 0,
@@ -672,13 +674,14 @@ function createConferences(ctx) {
     }
   }
 
-  function peerPublic(p) {
+  function peerPublic(p, r) {
     return {
       userId: p.userId,
       fio: p.fio,
       role: p.role,
       group: p.group || '',
       micOn: Boolean(p.micOn),
+      micLocked: Boolean(r && r.micBlockedIds && r.micBlockedIds.has(p.userId)),
       camOn: Boolean(p.camOn),
       screenOn: Boolean(p.screenOn),
       handRaised: Boolean(p.handRaised),
@@ -689,13 +692,15 @@ function createConferences(ctx) {
   }
 
   function roomSummary(r, viewer) {
-    const participants = [...r.peers.values()].map(peerPublic);
+    const participants = [...r.peers.values()].map(p => peerPublic(p, r));
     const isHost = Boolean(viewer && viewer.id === r.teacherId);
+    const screenDeniedIds = r.screenDeniedIds ? [...r.screenDeniedIds] : [];
+    const micBlockedIds = r.micBlockedIds ? [...r.micBlockedIds] : [];
     const canShareScreen = Boolean(
       isHost ||
-      r.allowStudentScreen ||
-      (viewer && r.screenAllowedIds.has(viewer.id))
+      (viewer && canUserShareScreen(r, viewer.id))
     );
+    const micLocked = Boolean(!isHost && viewer && r.micBlockedIds && r.micBlockedIds.has(viewer.id));
     const isBanned = Boolean(!isHost && viewer && r.bannedUsers && r.bannedUsers.has(viewer.id));
     const bannedUsers = isHost && r.bannedUsers
       ? [...r.bannedUsers.values()].map(b => ({
@@ -723,7 +728,10 @@ function createConferences(ctx) {
       recordingStartedAt: r.recordingActive ? (r.recordingStartedAt || 0) : 0,
       hasRecording: Boolean(r.recording && r.recording.id),
       screenAllowedIds: [...r.screenAllowedIds],
+      screenDeniedIds,
+      micBlockedIds,
       canShareScreen,
+      micLocked,
       isHost,
       isBanned,
       ...(bannedUsers ? { bannedUsers } : {}),
@@ -754,6 +762,7 @@ function createConferences(ctx) {
   function canUserShareScreen(r, userId) {
     if (!r || !userId) return false;
     if (userId === r.teacherId) return true;
+    if (r.screenDeniedIds && r.screenDeniedIds.has(userId)) return false;
     return Boolean(r.allowStudentScreen || r.screenAllowedIds.has(userId));
   }
 
@@ -897,6 +906,8 @@ function createConferences(ctx) {
           confId: liveRoom.id,
           allowStudentScreen: liveRoom.allowStudentScreen,
           screenAllowedIds: [...liveRoom.screenAllowedIds],
+          screenDeniedIds: liveRoom.screenDeniedIds ? [...liveRoom.screenDeniedIds] : [],
+          micBlockedIds: liveRoom.micBlockedIds ? [...liveRoom.micBlockedIds] : [],
           allowRecording: liveRoom.allowRecording !== false,
           recordingActive: false,
           recordingStartedAt: 0,
@@ -986,6 +997,8 @@ function createConferences(ctx) {
         recordingStartedAt: 0,
         recording: null,
         screenAllowedIds: new Set(),
+        screenDeniedIds: new Set(),
+        micBlockedIds: new Set(),
         bannedUsers: new Map(),
         createdAt: Date.now(),
         endedAt: 0,
@@ -1025,8 +1038,9 @@ function createConferences(ctx) {
 
       const now = Date.now();
       const isHost = u.id === r.teacherId;
+      const isMicLocked = Boolean(!isHost && r.micBlockedIds && r.micBlockedIds.has(u.id));
       const defaultMic = isHost ? true : (r.mode !== 'audio_lecture');
-      const micOn = typeof body.micOn === 'boolean' ? body.micOn : defaultMic;
+      const micOn = isMicLocked ? false : (typeof body.micOn === 'boolean' ? body.micOn : defaultMic);
       const camOn = typeof body.camOn === 'boolean' ? body.camOn : false;
       const existing = r.peers.get(u.id);
       const displayFio = u.fio || [u.lastName, u.firstName, u.middleName].filter(Boolean).join(' ') || u.login || u.id;
@@ -1076,6 +1090,9 @@ function createConferences(ctx) {
 
       const att = ensureAttendanceRec(r, peer);
       if (typeof body.micOn === 'boolean') {
+        if (body.micOn && u.id !== r.teacherId && r.micBlockedIds && r.micBlockedIds.has(u.id)) {
+          return bad(res, 403, 'Преподаватель запретил вам включать микрофон');
+        }
         peer.micOn = body.micOn;
         if (body.micOn && att) att.hadMic = true;
       }
@@ -1125,8 +1142,12 @@ function createConferences(ctx) {
       const action = String(body.action || '');
       const targetId = String(body.targetId || '');
 
+      if (!r.screenDeniedIds) r.screenDeniedIds = new Set();
+      if (!r.micBlockedIds) r.micBlockedIds = new Set();
+
       if (action === 'allow_student_screen') {
         r.allowStudentScreen = Boolean(body.on);
+        r.screenDeniedIds.clear();
         if (!r.allowStudentScreen) {
           for (const peer of r.peers.values()) {
             if (peer.userId !== r.teacherId && peer.screenOn && !r.screenAllowedIds.has(peer.userId)) {
@@ -1138,12 +1159,16 @@ function createConferences(ctx) {
         }
       } else if (action === 'grant_screen') {
         if (!targetId) return bad(res, 400, 'Укажите участника');
+        if (targetId === r.teacherId) return bad(res, 400, 'Некорректное действие для организатора');
+        r.screenDeniedIds.delete(targetId);
         r.screenAllowedIds.add(targetId);
       } else if (action === 'revoke_screen') {
         if (!targetId) return bad(res, 400, 'Укажите участника');
+        if (targetId === r.teacherId) return bad(res, 400, 'Некорректное действие для организатора');
         r.screenAllowedIds.delete(targetId);
+        if (r.allowStudentScreen) r.screenDeniedIds.add(targetId);
         const peer = r.peers.get(targetId);
-        if (peer && peer.screenOn && !r.allowStudentScreen) {
+        if (peer && peer.screenOn) {
           peer.screenOn = false;
           broadcast(r.id, 'force_stop_screen', { confId: r.id, by: u.fio }, c => c.userId === targetId);
           broadcast(r.id, 'peer_state', { confId: r.id, peer: peerPublic(peer) });
@@ -1153,14 +1178,44 @@ function createConferences(ctx) {
         const peer = r.peers.get(targetId);
         if (peer && peer.userId !== r.teacherId) {
           peer.micOn = false;
-          broadcast(r.id, 'force_mute', { confId: r.id, by: u.fio }, c => c.userId === targetId);
+          broadcast(r.id, 'force_mute', { confId: r.id, by: u.fio, locked: false }, c => c.userId === targetId);
+          broadcast(r.id, 'peer_state', { confId: r.id, peer: peerPublic(peer) });
+        }
+      } else if (action === 'lock_mic') {
+        if (!targetId) return bad(res, 400, 'Укажите участника');
+        if (targetId === r.teacherId) return bad(res, 400, 'Нельзя ограничить микрофон организатора');
+        r.micBlockedIds.add(targetId);
+        const peer = r.peers.get(targetId);
+        if (peer) {
+          peer.micOn = false;
+          broadcast(r.id, 'force_mute', { confId: r.id, by: u.fio, locked: true }, c => c.userId === targetId);
+          broadcast(r.id, 'peer_state', { confId: r.id, peer: peerPublic(peer) });
+        }
+      } else if (action === 'unlock_mic') {
+        if (!targetId) return bad(res, 400, 'Укажите участника');
+        r.micBlockedIds.delete(targetId);
+        broadcast(r.id, 'mic_unlocked', { confId: r.id, by: u.fio }, c => c.userId === targetId);
+      } else if (action === 'request_unmute') {
+        if (!targetId) return bad(res, 400, 'Укажите участника');
+        if (targetId === r.teacherId) return bad(res, 400, 'Некорректное действие для организатора');
+        const peer = r.peers.get(targetId);
+        if (!peer) return bad(res, 404, 'Участник не в конференции');
+        if (r.micBlockedIds.has(targetId)) r.micBlockedIds.delete(targetId);
+        broadcast(r.id, 'request_unmute', { confId: r.id, by: u.fio }, c => c.userId === targetId);
+      } else if (action === 'stop_cam') {
+        if (!targetId) return bad(res, 400, 'Укажите участника');
+        if (targetId === r.teacherId) return bad(res, 400, 'Нельзя выключить камеру организатора');
+        const peer = r.peers.get(targetId);
+        if (peer && peer.camOn) {
+          peer.camOn = false;
+          broadcast(r.id, 'force_stop_cam', { confId: r.id, by: u.fio }, c => c.userId === targetId);
           broadcast(r.id, 'peer_state', { confId: r.id, peer: peerPublic(peer) });
         }
       } else if (action === 'mute_all') {
         for (const peer of r.peers.values()) {
           if (peer.userId !== r.teacherId && peer.micOn) {
             peer.micOn = false;
-            broadcast(r.id, 'force_mute', { confId: r.id, by: u.fio }, c => c.userId === peer.userId);
+            broadcast(r.id, 'force_mute', { confId: r.id, by: u.fio, locked: false }, c => c.userId === peer.userId);
             broadcast(r.id, 'peer_state', { confId: r.id, peer: peerPublic(peer) });
           }
         }
@@ -1215,6 +1270,8 @@ function createConferences(ctx) {
         };
         r.bannedUsers.set(targetId, banInfo);
         r.screenAllowedIds.delete(targetId);
+        r.screenDeniedIds.delete(targetId);
+        r.micBlockedIds.delete(targetId);
         if (peer) {
           broadcast(r.id, 'force_kicked', { confId: r.id, by: u.fio, title: r.title, banned: true }, c => c.userId === targetId);
           removePeer(r, targetId, 'banned');
@@ -1232,6 +1289,8 @@ function createConferences(ctx) {
         confId: r.id,
         allowStudentScreen: r.allowStudentScreen,
         screenAllowedIds: [...r.screenAllowedIds],
+        screenDeniedIds: [...r.screenDeniedIds],
+        micBlockedIds: [...r.micBlockedIds],
         allowRecording: r.allowRecording !== false,
         recordingActive: Boolean(r.recordingActive),
         recordingStartedAt: r.recordingActive ? (r.recordingStartedAt || 0) : 0,

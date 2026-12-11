@@ -3269,7 +3269,7 @@ test('conference moderation supports kicking and suspending students with rejoin
     vm.runInContext(fs.readFileSync(path.join(root, rel), 'utf8'), sandbox, { filename: rel });
   }
   const confCode = fs.readFileSync(path.join(root, 'ku-message/conference.js'), 'utf8')
-    .replace('window.KUConf = {', 'window.__cfMod = { C, mountActiveShell, patchActiveRoom, patchHeaderAndDock, patchDrawer, renderPreJoin, onSseEvent, confsListHTML, activeCount, liveForSpace, showRemovedBanner };\n  window.KUConf = {');
+    .replace('window.KUConf = {', 'window.__cfMod = { C, mountActiveShell, patchActiveRoom, patchHeaderAndDock, patchDrawer, openTileMenu, closeTileMenu, renderPreJoin, onSseEvent, confsListHTML, activeCount, liveForSpace, showRemovedBanner };\n  window.KUConf = {');
   vm.runInContext(confCode, sandbox, { filename: 'ku-message/conference.js' });
 
   vm.runInContext(`
@@ -3306,12 +3306,31 @@ test('conference moderation supports kicking and suspending students with rejoin
 
   const drawerHtml = elements.get('cfDrawerHost').innerHTML;
   assert.doesNotMatch(drawerHtml, /cfToggleAllScreen|cfMuteAllBtn|cfLowerAllHandsBtn/, 'People drawer must not duplicate global Controls buttons');
-  assert.match(drawerHtml, /data-cf-kick="stu_1"/, 'People drawer must provide kick button for students');
-  assert.match(drawerHtml, /data-cf-ban="stu_1"/, 'People drawer must provide suspend button for students');
+  assert.doesNotMatch(drawerHtml, /data-cf-mute=|data-cf-scr=|data-cf-kick=|data-cf-ban=/, 'Per-student moderation actions must be moved out of People drawer to webcam 3-dots menu');
   assert.match(drawerHtml, /id="cfBannedBox"[\s\S]*?data-cf-unban="stu_2"/, 'People drawer must list suspended students with restore button');
+  assert.match(drawerHtml, /cf-drawer-hint/, 'People drawer must guide teacher to ⋮ button on participant camera');
   assert.equal((drawerHtml.match(/data-cf-hand="stu_1"/g) || []).length, 1, 'Lower hand button must appear once (in raised-hands queue), not duplicated in main list');
 
-  assert.doesNotMatch(mainEl.innerHTML, /cfStageToGridBtn/, 'Stage bar must not duplicate Grid toggle from topbar');
+  const dockHtml = elements.get('cfDock').innerHTML;
+  assert.doesNotMatch(dockHtml, /id="cfHandBtn"/, 'Host dock must not render unnecessary Raise Hand button');
+  assert.doesNotMatch(dockHtml, /id="cfLeaveBtn"|id="cfMoreLeaveBtn"/, 'Host dock must consolidate End/Leave into a single button');
+  assert.match(dockHtml, /id="cfEndAllBtn"/, 'Host dock must render unified End button');
+
+  assert.doesNotMatch(mainEl.innerHTML, /cfStageToGridBtn|cfStageFsBtn/, 'Stage bar must not duplicate Grid or Fullscreen controls from topbar');
+  assert.match(mainEl.innerHTML, /id="cfStageMoreBtn"/, 'Stage bar must provide 3-dots moderation button for spotlighted student');
+
+  // 3-точечное меню на вебке студента открывает гибкие действия преподавателя (микрофон, запрет микрофона, экран, удаление, отстранение)
+  vm.runInContext(`window.__cfMod.openTileMenu('stu_1');`, sandbox);
+  const tileMenuHtml = elements.get('cfTileMenuHost').innerHTML;
+  assert.match(tileMenuHtml, /id="cfTileMenu"/, 'Opening 3-dots menu must mount floating #cfTileMenu');
+  assert.match(tileMenuHtml, /data-tm-act="mute_user"/, '3-dots menu must include mute action when student mic is on');
+  assert.match(tileMenuHtml, /data-tm-act="lock_mic"/, '3-dots menu must include lock mic action');
+  assert.match(tileMenuHtml, /data-tm-act="grant_screen"/, '3-dots menu must include personal screen-share permission');
+  assert.match(tileMenuHtml, /data-tm-act="kick_user"/, '3-dots menu must include kick action');
+  assert.match(tileMenuHtml, /data-tm-act="ban_user"/, '3-dots menu must include suspend action');
+  assert.match(tileMenuHtml, /data-tm-act="lower_hand"/, '3-dots menu must include lower hand when hand is raised');
+  vm.runInContext(`window.__cfMod.closeTileMenu();`, sandbox);
+  assert.equal(elements.get('cfTileMenuHost').innerHTML, '', 'closeTileMenu must clear floating menu');
 
   // Просмотрщик медиа не содержит дублирующих боковых стрелок рядом с нижними кнопками листания
   const coreSrc = fs.readFileSync(path.join(root, 'ku-message/core.js'), 'utf8');
@@ -3981,4 +4000,399 @@ test('conference connectivity & speaker reliability: ephemeral TURN, SSE speakin
   await new Promise(r => setTimeout(r, 20));
   const joinsAfter = fetchCalls.filter(c => c.url.includes('/api/message/conf/join')).length;
   assert.equal(joinsAfter, joinsBefore + 1, 'SSE reconnect missing self from room must trigger silent /join recovery');
+});
+
+test('flexible teacher moderation APIs: lock/unlock mic, request_unmute, stop_cam, and per-student revoke_screen override', async (t) => {
+  const app = installation(t, true);
+  await app.start();
+  const baseMatch = /KU Portal: (http:\/\/127\.0\.0\.1:\d+)/.exec(app.output());
+  assert.ok(baseMatch);
+  const baseUrl = baseMatch[1];
+
+  const creds = demoCredentials(app);
+  const teacher = await loginPortal(app, 'teacher@demo.kz', creds['teacher@demo.kz']);
+  const stu1 = await loginPortal(app, 'student@demo.kz', creds['student@demo.kz']);
+  const stu2 = await loginPortal(app, 'student2@demo.kz', creds['student2@demo.kz']);
+  const tList = await app.request('/api/message/list', { token: teacher.token });
+  const sharedSpace = tList.value.spaces.find(s => Array.isArray(s.groups) && s.groups.length >= 2) || tList.value.spaces[0];
+
+  const created = await app.request('/api/message/conf/create', {
+    token: teacher.token,
+    body: { ch: sharedSpace.id, mode: 'video', title: 'Гибкая модерация' }
+  });
+  assert.equal(created.status, 200);
+  const confId = created.value.room.id;
+
+  await app.request('/api/message/conf/join', { token: teacher.token, body: { confId, micOn: true, camOn: true } });
+  await app.request('/api/message/conf/join', { token: stu1.token, body: { confId, micOn: true, camOn: true } });
+  await app.request('/api/message/conf/join', { token: stu2.token, body: { confId, micOn: true, camOn: false } });
+
+  const sseAbort = new AbortController();
+  const sseRes = await fetch(`${baseUrl}/api/message/conf/events?id=${encodeURIComponent(confId)}`, {
+    headers: { Authorization: 'Bearer ' + stu1.token },
+    signal: sseAbort.signal
+  });
+  assert.equal(sseRes.status, 200);
+  const reader = sseRes.body.getReader();
+  const dec = new TextDecoder();
+  await reader.read(); // connected
+
+  const readUntil = async (needle) => {
+    let buf = '';
+    for (let i = 0; i < 8; i++) {
+      const ch = await reader.read();
+      if (ch.value) buf += dec.decode(ch.value, { stream: true });
+      if (ch.done || buf.includes(needle)) break;
+    }
+    return buf;
+  };
+
+  // 1. Запрет микрофона конкретному студенту (lock_mic): выключает микрофон, шлёт force_mute(locked:true), блокирует /state и /join
+  const lockRes = await app.request('/api/message/conf/moderate', {
+    token: teacher.token,
+    body: { confId, action: 'lock_mic', targetId: stu1.user.id }
+  });
+  assert.equal(lockRes.status, 200);
+  assert.ok(lockRes.value.room.micBlockedIds.includes(stu1.user.id), 'micBlockedIds must include locked student');
+  const stu1Locked = lockRes.value.room.participants.find(p => p.userId === stu1.user.id);
+  assert.equal(stu1Locked.micOn, false, 'locking mic must immediately turn student mic off');
+  assert.equal(stu1Locked.micLocked, true, 'participant summary must expose micLocked=true');
+
+  const lockEv = await readUntil('force_mute');
+  assert.match(lockEv, /event:\s*force_mute/);
+  assert.match(lockEv, /"locked":true/);
+
+  const blockedUnmute = await app.request('/api/message/conf/state', {
+    token: stu1.token,
+    body: { confId, micOn: true }
+  });
+  assert.equal(blockedUnmute.status, 403, 'locked student must get 403 when trying to unmute');
+
+  // При повторном входе запрет микрофона сохраняется
+  await app.request('/api/message/conf/leave', { token: stu1.token, body: { confId } });
+  const rejoinRes = await app.request('/api/message/conf/join', { token: stu1.token, body: { confId, micOn: true, camOn: true } });
+  assert.equal(rejoinRes.status, 200);
+  assert.equal(rejoinRes.value.room.participants.find(p => p.userId === stu1.user.id).micOn, false, 'locked student rejoining with micOn:true must stay muted');
+
+  // Reopen SSE for stu1 after rejoin
+  sseAbort.abort();
+  const sseAbort2 = new AbortController();
+  const sseRes2 = await fetch(`${baseUrl}/api/message/conf/events?id=${encodeURIComponent(confId)}`, {
+    headers: { Authorization: 'Bearer ' + stu1.token },
+    signal: sseAbort2.signal
+  });
+  const reader2 = sseRes2.body.getReader();
+  await reader2.read();
+  const readUntil2 = async (needle) => {
+    let buf = '';
+    for (let i = 0; i < 8; i++) {
+      const ch = await reader2.read();
+      if (ch.value) buf += dec.decode(ch.value, { stream: true });
+      if (ch.done || buf.includes(needle)) break;
+    }
+    return buf;
+  };
+
+  // 2. Разблокировка микрофона (unlock_mic) + просьба включить микрофон (request_unmute)
+  const unlockRes = await app.request('/api/message/conf/moderate', {
+    token: teacher.token,
+    body: { confId, action: 'unlock_mic', targetId: stu1.user.id }
+  });
+  assert.equal(unlockRes.status, 200);
+  assert.equal(unlockRes.value.room.micBlockedIds.includes(stu1.user.id), false);
+  const unlockEv = await readUntil2('mic_unlocked');
+  assert.match(unlockEv, /event:\s*mic_unlocked/);
+
+  const reqUnmuteRes = await app.request('/api/message/conf/moderate', {
+    token: teacher.token,
+    body: { confId, action: 'request_unmute', targetId: stu1.user.id }
+  });
+  assert.equal(reqUnmuteRes.status, 200);
+  const reqEv = await readUntil2('request_unmute');
+  assert.match(reqEv, /event:\s*request_unmute/);
+
+  const allowedUnmute = await app.request('/api/message/conf/state', {
+    token: stu1.token,
+    body: { confId, micOn: true }
+  });
+  assert.equal(allowedUnmute.status, 200, 'unlocked student must be able to unmute');
+
+  // 3. Выключение камеры студента преподавателем (stop_cam)
+  const stopCamRes = await app.request('/api/message/conf/moderate', {
+    token: teacher.token,
+    body: { confId, action: 'stop_cam', targetId: stu1.user.id }
+  });
+  assert.equal(stopCamRes.status, 200);
+  assert.equal(stopCamRes.value.room.participants.find(p => p.userId === stu1.user.id).camOn, false);
+  const camEv = await readUntil2('force_stop_cam');
+  assert.match(camEv, /event:\s*force_stop_cam/);
+
+  // 4. Фикс бага revoke_screen: когда глобальный allowStudentScreen=true, отзыв права у stu1
+  //    запрещает экран ТОЛЬКО stu1 (screenDeniedIds), останавливает его текущую демку, но stu2 по-прежнему может шарить экран!
+  const allowAll = await app.request('/api/message/conf/moderate', {
+    token: teacher.token,
+    body: { confId, action: 'allow_student_screen', on: true }
+  });
+  assert.equal(allowAll.status, 200);
+  const stu1ScrOn = await app.request('/api/message/conf/state', {
+    token: stu1.token,
+    body: { confId, screenOn: true }
+  });
+  assert.equal(stu1ScrOn.status, 200);
+
+  const revRes = await app.request('/api/message/conf/moderate', {
+    token: teacher.token,
+    body: { confId, action: 'revoke_screen', targetId: stu1.user.id }
+  });
+  assert.equal(revRes.status, 200);
+  assert.ok(revRes.value.room.screenDeniedIds.includes(stu1.user.id), 'revoke_screen under global allow must add student to screenDeniedIds');
+  assert.equal(revRes.value.room.participants.find(p => p.userId === stu1.user.id).screenOn, false, 'revoke_screen must stop active screen share');
+  const stopScrEv = await readUntil2('force_stop_screen');
+  assert.match(stopScrEv, /event:\s*force_stop_screen/);
+
+  const stu1ScrRetry = await app.request('/api/message/conf/state', {
+    token: stu1.token,
+    body: { confId, screenOn: true }
+  });
+  assert.equal(stu1ScrRetry.status, 403, 'revoked student must stay blocked even when global allowStudentScreen is true');
+
+  const stu2Scr = await app.request('/api/message/conf/state', {
+    token: stu2.token,
+    body: { confId, screenOn: true }
+  });
+  assert.equal(stu2Scr.status, 200, 'other students must keep screen permission when only one student was revoked');
+
+  // Персональная выдача grant_screen снимает индивидуальный запрет
+  const reGrant = await app.request('/api/message/conf/moderate', {
+    token: teacher.token,
+    body: { confId, action: 'grant_screen', targetId: stu1.user.id }
+  });
+  assert.equal(reGrant.status, 200);
+  assert.equal(reGrant.value.room.screenDeniedIds.includes(stu1.user.id), false);
+
+  // Преподаватель не может заблокировать микрофон или камеру самому себе
+  const selfLock = await app.request('/api/message/conf/moderate', {
+    token: teacher.token,
+    body: { confId, action: 'lock_mic', targetId: teacher.user.id }
+  });
+  assert.equal(selfLock.status, 400);
+  const selfCam = await app.request('/api/message/conf/moderate', {
+    token: teacher.token,
+    body: { confId, action: 'stop_cam', targetId: teacher.user.id }
+  });
+  assert.equal(selfCam.status, 400);
+
+  sseAbort2.abort();
+});
+
+test('compact FIO pills with disambiguation, focus-mode .cf-in-call space expansion, unified End/Leave dialog, and student unmute/cam events', async () => {
+  const vm = require('node:vm');
+  const root = path.join(__dirname, '..');
+  const elements = new Map();
+
+  const makeEl = (tag, id) => {
+    const cls = new Set();
+    const attrs = {};
+    const el = {
+      tagName: String(tag || 'div').toUpperCase(),
+      _id: id || '',
+      get id() { return this._id; },
+      set id(v) { if (this._id) elements.delete(this._id); this._id = v; if (v) elements.set(v, this); },
+      _html: '',
+      get innerHTML() { return this._html; },
+      set innerHTML(v) {
+        this._html = String(v);
+        const re = /<(div|header|footer|section|aside|button|video|span|input|select|em|b|small)\b([^>]*)>/gi;
+        let m;
+        while ((m = re.exec(this._html))) {
+          const idM = /\bid="([^"]+)"/.exec(m[2]);
+          if (idM && !elements.has(idM[1])) {
+            const sub = makeEl(m[1], idM[1]);
+            if (/\bhidden\b/.test(m[2])) sub.hidden = true;
+            const dtm = /data-cf-tile-menu="([^"]+)"/.exec(m[2]);
+            if (dtm) sub.dataset.cfTileMenu = dtm[1];
+            elements.set(idM[1], sub);
+          }
+        }
+      },
+      textContent: '',
+      value: '',
+      title: '',
+      hidden: false,
+      disabled: false,
+      dataset: {},
+      style: {},
+      children: [],
+      classList: {
+        add(...xs) { xs.forEach(x => cls.add(x)); },
+        remove(...xs) { xs.forEach(x => cls.delete(x)); },
+        toggle(x, f) { const on = f === undefined ? !cls.has(x) : Boolean(f); if (on) cls.add(x); else cls.delete(x); return on; },
+        contains(x) { return cls.has(x); }
+      },
+      get className() { return [...cls].join(' '); },
+      set className(v) { cls.clear(); String(v || '').split(/\s+/).filter(Boolean).forEach(x => cls.add(x)); },
+      setAttribute(k, v) { attrs[k] = String(v); },
+      getAttribute(k) { return attrs[k] || null; },
+      remove() {
+        if (this._id && elements.get(this._id) === this) elements.delete(this._id);
+        if (this.parentNode && Array.isArray(this.parentNode.children)) {
+          this.parentNode.children = this.parentNode.children.filter(c => c !== this);
+        }
+      },
+      focus() {}, play: async () => {}, pause() {},
+      appendChild(ch) { if (ch) { this.children.push(ch); ch.parentNode = this; if (ch.id) elements.set(ch.id, ch); } return ch; },
+      insertBefore(ch) { return this.appendChild(ch); },
+      addEventListener() {},
+      querySelector(sel) {
+        if (sel.startsWith('#')) return elements.get(sel.slice(1)) || null;
+        if (sel === '.cf-tile-foot') {
+          if (!this._foot) this._foot = makeEl('div');
+          return this._foot;
+        }
+        if (sel === '.cf-tile-name') {
+          if (!this._nameEl) this._nameEl = makeEl('span');
+          return this._nameEl;
+        }
+        if (sel === '.cf-tile-flags') {
+          if (!this._flagsEl) this._flagsEl = makeEl('span');
+          return this._flagsEl;
+        }
+        if (sel === '.cf-tile-more') {
+          if (!this._moreEl) this._moreEl = makeEl('button');
+          return this._moreEl;
+        }
+        if (sel === '.cf-mic-ic') {
+          if (!this._micEl) this._micEl = makeEl('span');
+          return this._micEl;
+        }
+        const tileM = /^\[data-cf-tile="([^"]+)"\]$/.exec(sel);
+        if (tileM) return this.children.find(c => c.dataset && c.dataset.cfTile === tileM[1]) || null;
+        return null;
+      },
+      querySelectorAll() { return []; }
+    };
+    if (id) elements.set(id, el);
+    return el;
+  };
+
+  const bodyEl = makeEl('body', 'body');
+  makeEl('div', 'main');
+  makeEl('div', 'app');
+  makeEl('div', 'list');
+  const kmEl = makeEl('div', 'km');
+
+  const sandbox = {
+    console, setTimeout, clearTimeout, setInterval: () => 0, clearInterval: () => {},
+    AbortController, TextDecoder, URL, URLSearchParams,
+    CSS: { escape: (s) => String(s) },
+    fetch: async () => ({ ok: true, json: async () => ({ ok: true }) }),
+    localStorage: { _m: {}, getItem(k) { return this._m[k] || null; }, setItem(k, v) { this._m[k] = String(v); }, removeItem(k) { delete this._m[k]; } },
+    sessionStorage: { _m: {}, getItem(k) { return this._m[k] || null; }, setItem(k, v) { this._m[k] = String(v); } },
+    navigator: { mediaDevices: null },
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    location: { origin: 'http://127.0.0.1:3000', hostname: '127.0.0.1', pathname: '/ku-message/', href: 'http://127.0.0.1:3000/ku-message/', hash: '#/conf/c_ui' },
+    history: { replaceState() {} },
+    document: {
+      title: '', visibilityState: 'visible', activeElement: null,
+      documentElement: { dataset: {}, lang: 'ru' },
+      body: bodyEl,
+      createElement: (tag) => makeEl(tag),
+      getElementById: (id) => elements.get(id) || null,
+      querySelector: () => null, querySelectorAll: () => [],
+      addEventListener() {}, removeEventListener() {}
+    },
+    addEventListener() {}, removeEventListener() {}
+  };
+  sandbox.window = sandbox; sandbox.self = sandbox;
+  vm.createContext(sandbox);
+  for (const rel of ['public/i18n.js', 'ku-message/core.js']) {
+    vm.runInContext(fs.readFileSync(path.join(root, rel), 'utf8'), sandbox, { filename: rel });
+  }
+  const confCode = fs.readFileSync(path.join(root, 'ku-message/conference.js'), 'utf8')
+    .replace('window.KUConf = {', 'window.__cfUi = { C, shortFio, mountActiveShell, patchActiveRoom, endConferenceForAll, onSseEvent, setMic, updateMiniBar, leaveConference };\n  window.KUConf = {');
+  vm.runInContext(confCode, sandbox, { filename: 'ku-message/conference.js' });
+
+  // 1. shortFio: 3-word names shrink cleanly, duplicates disambiguate with patronymic initial
+  const fioResults = vm.runInContext(`
+    const people = [
+      { userId: 't1', fio: 'Мусина Айгүл Қайратқызы' },
+      { userId: 's1', fio: 'Жүнісов Әлихан Нұрланұлы' },
+      { userId: 's2', fio: 'Омарова Дана Серікқызы' },
+      { userId: 's3', fio: 'Омарова Дана Маратқызы' }
+    ];
+    ({
+      teacher: window.__cfUi.shortFio(people[0].fio, people),
+      unique: window.__cfUi.shortFio(people[1].fio, people),
+      dup1: window.__cfUi.shortFio(people[2].fio, people),
+      dup2: window.__cfUi.shortFio(people[3].fio, people)
+    });
+  `, sandbox);
+  assert.equal(fioResults.teacher, 'Мусина Айгүл');
+  assert.equal(fioResults.unique, 'Жүнісов Әлихан');
+  assert.equal(fioResults.dup1, 'Омарова Дана С.');
+  assert.equal(fioResults.dup2, 'Омарова Дана М.');
+
+  // 2. Focus mode .cf-in-call activates while viewing live conference and restores sidebar on navigate-away
+  vm.runInContext(`
+    M.token = 'tok';
+    M.user = { id: 't1', fio: 'Мусина Айгүл Қайратқызы', role: 'teacher' };
+    window.__cfUi.C.joined = true;
+    window.__cfUi.C.activeId = 'c_ui';
+    window.__cfUi.C.viewedId = 'c_ui';
+    window.__cfUi.C.room = {
+      id: 'c_ui', ch: 's:eng', title: 'Английский', subjectTitle: 'Английский', teacherId: 't1',
+      mode: 'video', status: 'live', allowRecording: true, allowStudentScreen: false,
+      screenAllowedIds: [], screenDeniedIds: [], micBlockedIds: [], createdAt: Date.now() - 3000, participantCount: 2,
+      participants: [
+        { userId: 't1', fio: 'Мусина Айгүл Қайратқызы', role: 'teacher', micOn: true, camOn: false, screenOn: false, handRaised: false, joinedAt: 1 },
+        { userId: 's1', fio: 'Жүнісов Әлихан Нұрланұлы', role: 'student', group: 'ИСУ2026-1', micOn: true, camOn: false, screenOn: false, handRaised: false, joinedAt: 2 }
+      ]
+    };
+    window.__cfUi.mountActiveShell();
+    window.__cfUi.patchActiveRoom();
+  `, sandbox);
+  assert.equal(kmEl.classList.contains('cf-in-call'), true, 'active conference view must enable .cf-in-call focus mode');
+
+  const gridEl = elements.get('cfGrid');
+  const stuTile = gridEl.children.find(c => c.dataset.cfTile === 's1');
+  assert.ok(stuTile, 'student tile must be mounted');
+  assert.equal(stuTile._nameEl.textContent, 'Жүнісов Әлихан', 'tile pill must display compact FIO');
+  assert.equal(stuTile._foot.title, 'Жүнісов Әлихан Нұрланұлы · ИСУ2026-1', 'tile pill tooltip must keep full FIO and group');
+  assert.equal(stuTile._moreEl.hidden, false, 'teacher must see 3-dots button on student webcam tile');
+  const tchTile = gridEl.children.find(c => c.dataset.cfTile === 't1');
+  assert.equal(tchTile._moreEl.hidden, true, 'teacher tile itself must NOT show 3-dots moderation button');
+
+  // 3. Единый диалог завершения/выхода преподавателя (без второй красной кнопки в доке)
+  vm.runInContext(`window.__cfUi.endConferenceForAll();`, sandbox);
+  assert.ok(elements.get('cfConfirmOk'), 'unified End dialog must offer End for all (#cfConfirmOk)');
+  assert.ok(elements.get('cfConfirmLeave'), 'unified End dialog must offer Leave without ending (#cfConfirmLeave)');
+  elements.get('cfConfirmCancel').onclick();
+
+  // Уход в другой раздел мессенджера выключает .cf-in-call (возвращает сайдбар и показывает PiP)
+  sandbox.location.hash = '#/';
+  vm.runInContext(`window.__cfUi.updateMiniBar();`, sandbox);
+  assert.equal(kmEl.classList.contains('cf-in-call'), false, 'navigating away from active conference must restore sidebar');
+
+  // 4. Клиент студента: блокировка микрофона, запрос на включение микрофона (#cfUnmutePrompt), и принудительное выключение камеры
+  sandbox.location.hash = '#/conf/c_ui';
+  vm.runInContext(`
+    M.user = { id: 's1', fio: 'Жүнісов Әлихан Нұрланұлы', role: 'student' };
+    window.__cfUi.C.micOn = true;
+    window.__cfUi.C.camOn = true;
+    window.__cfUi.mountActiveShell();
+    window.__cfUi.patchActiveRoom();
+    window.__cfUi.onSseEvent('force_mute', { by: 'Мусина Айгүл Қайратқызы', locked: true });
+  `, sandbox);
+  assert.equal(vm.runInContext('window.__cfUi.C.micOn', sandbox), false, 'force_mute must mute student locally');
+  assert.match(elements.get('cfDock').innerHTML, /locked-mic/, 'dock mic button must reflect locked state');
+
+  vm.runInContext(`
+    window.__cfUi.onSseEvent('mic_unlocked', { by: 'Мусина Айгүл Қайратқызы' });
+    window.__cfUi.onSseEvent('request_unmute', { by: 'Мусина Айгүл Қайратқызы' });
+  `, sandbox);
+  assert.match(elements.get('cfUnmuteHost').innerHTML, /id="cfUnmutePrompt"/, 'request_unmute must show floating unmute prompt to student');
+  assert.match(elements.get('cfUnmuteHost').innerHTML, /id="cfUnmuteAccept"/, 'unmute prompt must offer one-click Unmute button');
+
+  vm.runInContext(`window.__cfUi.onSseEvent('force_stop_cam', { by: 'Мусина Айгүл Қайратқызы' });`, sandbox);
+  assert.equal(vm.runInContext('window.__cfUi.C.camOn', sandbox), false, 'force_stop_cam must turn off student camera');
 });

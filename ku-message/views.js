@@ -219,7 +219,7 @@ function startApp() {
     const b = e.target.closest('button[data-t]'); if (!b) return;
     if (b.dataset.t === 'settings') { location.hash = '#/settings'; return; }
     M.tab = b.dataset.t; M.q = ''; document.getElementById('q').value = '';
-    if (/^#\/settings/.test(location.hash)) location.hash = '#/'; else { paintRail(); paintList(); }
+    if (/^#\/settings/.test(location.hash) || (document.getElementById('km') && document.getElementById('km').classList.contains('cf-in-call'))) location.hash = '#/'; else { paintRail(); paintList(); }
   };
   document.getElementById('q').oninput = (e) => { M.q = e.target.value.trim().toLowerCase(); paintList(); };
   window.onhashchange = route;
