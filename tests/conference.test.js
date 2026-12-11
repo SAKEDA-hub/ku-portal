@@ -1062,7 +1062,7 @@ test('Zoom-style raise-hand queue, lower_all_hands moderation, low-latency WebRT
   assert.equal(fakeAudioReceiver.jitterBufferTarget, 50);
   assert.equal(lastScreenParams.degradationPreference, 'maintain-resolution', '1-on-1 screen share keeps crisp resolution');
   assert.equal(lastScreenParams.encodings[0].scaleResolutionDownBy, 1.0);
-  assert.equal(lastScreenParams.encodings[0].maxBitrate, 2_800_000, 'high screen preset caps per-peer bitrate cleanly');
+  assert.equal(lastScreenParams.encodings[0].maxBitrate, 4_200_000, 'high screen preset caps per-peer bitrate cleanly');
   assert.equal(lastCamParams.encodings[0].maxBitrate, 1_100_000, '1-on-1 camera uses smooth 1.1 Mbps budget');
 
   // При 6 собеседниках в P2P-сетке битрейт, fps и деградация автоматически адаптируются под нагрузку
@@ -1072,8 +1072,8 @@ test('Zoom-style raise-hand queue, lower_all_hands moderation, low-latency WebRT
     window.__cfZoom.applyCamSenderParams(window.__camTx, 6);
     window.__cfZoom.C.screenOn = false;
   `, sandbox);
-  assert.ok(lastScreenParams.encodings[0].maxBitrate <= 800_000, 'multi-peer screen share scales per-peer bitrate down');
-  assert.ok(lastScreenParams.encodings[0].maxFramerate <= 12, 'multi-peer screen share lowers fps to avoid encoder saturation');
+  assert.ok(lastScreenParams.encodings[0].maxBitrate <= 1_200_000, 'multi-peer screen share scales per-peer bitrate down');
+  assert.ok(lastScreenParams.encodings[0].maxFramerate <= 24, 'multi-peer screen share lowers fps to avoid encoder saturation');
   assert.equal(lastScreenParams.degradationPreference, 'balanced', 'multi-peer screen share avoids 1fps stalls');
   assert.ok(lastCamParams.encodings[0].maxBitrate <= 200_000, 'camera scales down strongly when sharing screen to many peers');
   assert.ok(lastCamParams.encodings[0].scaleResolutionDownBy >= 2.0);
@@ -1096,7 +1096,7 @@ test('Zoom-style raise-hand queue, lower_all_hands moderation, low-latency WebRT
   assert.equal(sandbox.document.documentElement.dataset.mode, 'dark');
   assert.equal(sandbox.document.documentElement.dataset.surface, 'midnight');
   assert.equal(sandbox.document.documentElement.dataset.palette, 'violet');
-  assert.equal(lastScreenParams.encodings[0].maxBitrate, 4_500_000);
+  assert.equal(lastScreenParams.encodings[0].maxBitrate, 6_000_000);
   assert.equal(JSON.parse(ls.getItem('ku_conf_prefs_v1')).screenQuality, 'max');
   // В режиме Speaker View сцена и Zoom-разделитель автоматически активируются
   assert.equal(elements.get('cfStage').hidden, false);
@@ -4563,6 +4563,9 @@ test('WebRTC quality upgrades: Opus FEC/DTX SDP, H.264/VP9 codec preferences, sp
     spk3: window.__cfQ.computeCamEncoding(3, false, { prioritySpeaker: true, netTier: 'good' }),
     spk6: window.__cfQ.computeCamEncoding(6, false, { prioritySpeaker: true, netTier: 'good' }),
     poor3: window.__cfQ.computeCamEncoding(3, false, { prioritySpeaker: false, netTier: 'poor' }),
+    scr1: window.__cfQ.computeScreenEncoding(null, 1, { netTier: 'good' }),
+    scr3: window.__cfQ.computeScreenEncoding(null, 3, { netTier: 'good' }),
+    scrFair: window.__cfQ.computeScreenEncoding(null, 2, { netTier: 'fair' }),
     scrPoor: window.__cfQ.computeScreenEncoding(null, 2, { netTier: 'poor' })
   })`, sandbox);
   assert.equal(enc.base3.scaleResolutionDownBy, 1.0, '3-peer cameras must stay crisp 720p (1.0x)');
@@ -4570,6 +4573,10 @@ test('WebRTC quality upgrades: Opus FEC/DTX SDP, H.264/VP9 codec preferences, sp
   assert.ok(enc.spk3.maxBitrate > enc.base3.maxBitrate, 'active speaker must receive higher camera bitrate');
   assert.equal(enc.spk6.scaleResolutionDownBy, 1.0, 'active speaker in 6-peer call must stay full 720p on main stage');
   assert.ok(enc.poor3.maxBitrate < enc.base3.maxBitrate, 'poor network tier must step down camera bitrate to protect voice');
+  assert.equal(enc.scr1.maxFramerate, 60, 'default 1080p screen share must run smoothly at 60 fps 1-on-1');
+  assert.ok(enc.scr1.maxBitrate >= 4_000_000, 'default 1080p screen share must provide crisp >=4 Mbps bitrate');
+  assert.equal(enc.scr3.maxFramerate, 30, '3-peer screen share must stay smooth at 30 fps');
+  assert.ok(enc.scrFair.maxFramerate >= 24, 'fair network tier must stay smooth at >=24 fps');
   assert.ok(enc.scrPoor.maxFramerate <= 10, 'poor network tier must cap screen fps smoothly');
 
   // 4. Live stats telemetry -> poor tier detection -> adaptive sender params -> degraded pill -> frozen frame recovery -> online ICE restart

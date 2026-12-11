@@ -18,9 +18,9 @@
   const PREFS_KEY = 'ku_conf_prefs_v1';
   const PIP_POS_KEY = 'ku_conf_pip_pos';
   const SCREEN_QUALITY_PRESETS = {
-    max: { label: 'Максимум (до 4K, 60 fps)', maxWidth: 3840, maxHeight: 2160, idealWidth: 2560, idealHeight: 1440, idealFps: 30, maxFps: 60, bitrate: 4_500_000, totalBudget: 6_500_000, minPeerBitrate: 700_000 },
-    high: { label: 'Высокое (1080p, 30 fps)', maxWidth: 1920, maxHeight: 1080, idealWidth: 1920, idealHeight: 1080, idealFps: 30, maxFps: 30, bitrate: 2_800_000, totalBudget: 4_800_000, minPeerBitrate: 550_000 },
-    balanced: { label: 'Эконом (720p, 24 fps)', maxWidth: 1280, maxHeight: 720, idealWidth: 1280, idealHeight: 720, idealFps: 20, maxFps: 24, bitrate: 1_600_000, totalBudget: 2_600_000, minPeerBitrate: 400_000 }
+    max: { label: 'Максимум (до 4K, 60 fps)', maxWidth: 3840, maxHeight: 2160, idealWidth: 2560, idealHeight: 1440, idealFps: 60, maxFps: 60, bitrate: 6_000_000, totalBudget: 9_000_000, minPeerBitrate: 900_000 },
+    high: { label: 'Высокое (1080p, 60 fps)', maxWidth: 1920, maxHeight: 1080, idealWidth: 1920, idealHeight: 1080, idealFps: 60, maxFps: 60, bitrate: 4_200_000, totalBudget: 7_200_000, minPeerBitrate: 750_000 },
+    balanced: { label: 'Эконом (720p, 30 fps)', maxWidth: 1280, maxHeight: 720, idealWidth: 1280, idealHeight: 720, idealFps: 30, maxFps: 30, bitrate: 2_200_000, totalBudget: 3_800_000, minPeerBitrate: 500_000 }
   };
   const REC_QUALITY_PRESETS = {
     compact: { label: 'Эконом (720p, 10 fps · ~3 МБ/мин)', width: 1280, height: 720, fps: 10, videoBitrate: 450_000, fallbackBitrates: [350_000], audioBitrate: 32_000 },
@@ -391,24 +391,32 @@
     };
   }
 
+  function screenContentHintFor(presetKey) {
+    // 'motion' в режимах high/max убирает рывки при прокрутке, движении курсора и видео (а 4.2–6 Мбит/с держат текст чётким);
+    // 'detail' оставляем для экономного режима balanced, чтобы беречь трафик на статичных слайдах.
+    return presetKey === 'balanced' ? 'detail' : 'motion';
+  }
+
   function computeScreenEncoding(preset, peerCount, opts) {
     const p = preset || SCREEN_QUALITY_PRESETS.high;
     const n = Math.max(1, Number(peerCount) || 1);
     const tier = (opts && opts.netTier) || 'good';
-    const netMul = tier === 'poor' ? 0.55 : tier === 'fair' ? 0.78 : 1.0;
+    const netMul = tier === 'poor' ? 0.55 : tier === 'fair' ? 0.80 : 1.0;
     const totalBudget = p.totalBudget || p.bitrate;
-    const minPeer = p.minPeerBitrate || 400_000;
+    const minPeer = p.minPeerBitrate || 500_000;
     const rawBitrate = Math.max(minPeer, Math.min(p.bitrate, Math.round(totalBudget / n)));
-    const maxBitrate = Math.max(320_000, Math.round(rawBitrate * netMul));
+    const maxBitrate = Math.max(360_000, Math.round(rawBitrate * netMul));
     let maxFramerate = n === 1
       ? p.maxFps
       : n === 2
-        ? Math.min(p.maxFps, p.idealFps)
+        ? Math.min(p.maxFps, Math.max(p.idealFps, 45))
         : n <= 4
-          ? Math.min(p.idealFps, 15)
-          : Math.min(p.idealFps, 12);
+          ? Math.min(p.maxFps, 30)
+          : n <= 6
+            ? Math.min(p.maxFps, 24)
+            : Math.min(p.maxFps, 18);
     if (tier === 'poor') maxFramerate = Math.min(maxFramerate, 10);
-    else if (tier === 'fair') maxFramerate = Math.min(maxFramerate, 15);
+    else if (tier === 'fair') maxFramerate = Math.min(maxFramerate, 24);
     const scaleResolutionDownBy = (n >= 7 || (tier === 'poor' && n >= 3)) ? 1.5 : 1.0;
     // При 1–3 собеседниках и хорошей сети держим строгое нативное разрешение (чёткий текст/код);
     // при большей аудитории или просадке сети позволяем balanced-адаптацию без подвисаний.
@@ -517,9 +525,10 @@
   function applyActiveScreenConstraints() {
     const scrTr = liveTrack(C.screenStream, 'video');
     if (!scrTr) return;
-    const preset = SCREEN_QUALITY_PRESETS[C.prefs.screenQuality] || SCREEN_QUALITY_PRESETS.high;
+    const presetKey = C.prefs.screenQuality || 'high';
+    const preset = SCREEN_QUALITY_PRESETS[presetKey] || SCREEN_QUALITY_PRESETS.high;
     if ('contentHint' in scrTr) {
-      try { scrTr.contentHint = 'detail'; } catch {}
+      try { scrTr.contentHint = screenContentHintFor(presetKey); } catch {}
     }
     if (typeof scrTr.applyConstraints === 'function') {
       const cfg = computeScreenEncoding(preset, activePeerCount());
@@ -780,7 +789,7 @@
         const s = await navigator.mediaDevices.getDisplayMedia(c);
         const tr = liveTrack(s, 'video');
         if (!tr) { stopStream(s); continue; }
-        try { if ('contentHint' in tr) tr.contentHint = 'detail'; } catch {}
+        try { if ('contentHint' in tr) tr.contentHint = screenContentHintFor(C.prefs.screenQuality || 'high'); } catch {}
         return s;
       } catch (e) {
         if (e && (e.name === 'NotAllowedError' || e.name === 'AbortError' || e.name === 'PermissionDeniedError')) return null;
@@ -3699,9 +3708,11 @@
         if (C.screenOn) stopScreenShare(false);
       };
       try {
-        await syncMyState();
+        // Запускаем WebRTC-отправку экрана сразу, не дожидаясь HTTP-ответа /state — экономит ~150–300 мс на старте демки
+        const stateSync = syncMyState();
         syncAllPeerTracks();
         rebalanceAllPeerEncodings();
+        await stateSync;
         toast(t('Демонстрация экрана запущена (камера продолжает работать отдельно)'));
       } catch (e) {
         toast(e.message, true);
@@ -4696,10 +4707,11 @@
           // Оцениваем битрейт BWE (availableOutgoingBitrate) ТОЛЬКО когда реально идёт видеопоток:
           // в аудио/DataChannel-звонках Chromium держит стартовый BWE = 300 кбит/с, что не является плохим сигналом!
           const videoActive = Boolean(hasVidOut || (hasVidIn && expectVid) || C.camOn || C.screenOn);
+          const constrainedBw = Boolean(bwLimited && (availOutBps === 0 || availOutBps < 1_200_000));
           let sampleTier = 'good';
           if ((rttMs >= 450) || (lossPct >= 8) || (videoActive && availOutBps > 0 && availOutBps < 220_000)) {
             sampleTier = 'poor';
-          } else if ((rttMs >= 220) || (lossPct >= 3.5) || (videoActive && (bwLimited || (availOutBps > 0 && availOutBps < 650_000)))) {
+          } else if ((rttMs >= 220) || (lossPct >= 3.5) || (videoActive && (constrainedBw || (availOutBps > 0 && availOutBps < 650_000)))) {
             sampleTier = 'fair';
           }
           const curTier = entry.netTier || 'good';
