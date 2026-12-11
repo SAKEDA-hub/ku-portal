@@ -132,14 +132,37 @@ test('teacher attendance: auto-detects live multi-group lecture, saves Anki/list
   assert.match(sheetXml, /Отсутствует/);
 });
 
-test('cohort seed creates 10 ISU-26-1 and 10 BT-26-1 students with login===password, schedule, and weekly grades', async (t) => {
+test('cohort seed creates 4 teachers (TCH2601..TCH2604) and 20 students (ISU-26-1, BT-26-1) with login===password, schedule, attendance, and weekly grades', async (t) => {
   const app = installation(t, true);
   await app.start();
+
+  for (const login of ['TCH2601', 'TCH2602', 'TCH2603', 'TCH2604']) {
+    const res = await app.request('/api/auth/login', { body: { identifier: login, password: login } });
+    assert.equal(res.status, 200, `${login} must log in with password === login`);
+    assert.equal(res.value.user.role, 'teacher');
+  }
+
+  // TCH2601 ведёт общую лекцию по английскому для обеих групп (Пн 09:00–10:30) — в посещаемости сразу 20 студентов
+  const t1Login = await app.request('/api/auth/login', { body: { identifier: 'TCH2601', password: 'TCH2601' } });
+  const t1Ctx = await app.request('/api/teacher/attendance/context?day=0&time=09:15&date=2026-12-14', { token: t1Login.value.token });
+  assert.equal(t1Ctx.status, 200);
+  assert.equal(t1Ctx.value.suggested.matchKind, 'live');
+  assert.deepEqual(t1Ctx.value.suggested.groups, ['BT-26-1', 'ISU-26-1']);
+  const t1Qs = new URLSearchParams({
+    date: '2026-12-14',
+    subjectId: t1Ctx.value.suggested.subjectId,
+    groups: t1Ctx.value.suggested.groups.join(','),
+    slotKey: t1Ctx.value.suggested.slotKey,
+  });
+  const t1Sess = await app.request('/api/teacher/attendance/session?' + t1Qs.toString(), { token: t1Login.value.token });
+  assert.equal(t1Sess.status, 200);
+  assert.equal(t1Sess.value.students.length, 20, 'joint lecture must include all 20 students from ISU-26-1 and BT-26-1');
+
   const isuLogin = await app.request('/api/auth/login', { body: { identifier: 'ISU6656', password: 'ISU6656' } });
   assert.equal(isuLogin.status, 200);
   assert.equal(isuLogin.value.user.group, 'ISU-26-1');
   const isuSched = await app.request('/api/schedule', { token: isuLogin.value.token });
-  assert.ok(isuSched.value.items.length >= 3, 'ISU-26-1 must have scheduled classes');
+  assert.ok(isuSched.value.items.length >= 4, 'ISU-26-1 must have scheduled classes');
   const isuRating = await app.request('/api/rating', { token: isuLogin.value.token });
   assert.equal(isuRating.value.total, 10, 'ISU-26-1 must have 10 students in group rating');
   assert.ok(isuRating.value.subjects.some((s) => s.weeks.filter((w) => w.score != null).length >= 3));
@@ -147,6 +170,9 @@ test('cohort seed creates 10 ISU-26-1 and 10 BT-26-1 students with login===passw
   const btLogin = await app.request('/api/auth/login', { body: { identifier: 'BT3321', password: 'BT3321' } });
   assert.equal(btLogin.status, 200);
   assert.equal(btLogin.value.user.group, 'BT-26-1');
+  const btSched = await app.request('/api/schedule', { token: btLogin.value.token });
+  assert.ok(btSched.value.items.length >= 5, 'BT-26-1 must have scheduled classes');
   const btRating = await app.request('/api/rating', { token: btLogin.value.token });
   assert.equal(btRating.value.total, 10, 'BT-26-1 must have 10 students in group rating');
+  assert.ok(btRating.value.subjects.some((s) => s.weeks.filter((w) => w.score != null).length >= 3));
 });

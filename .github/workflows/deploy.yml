@@ -101,7 +101,7 @@ jobs:
           printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
           remote() { sshpass -e ssh -o StrictHostKeyChecking=yes -o ConnectTimeout=20 "${ACCOUNT}@${HOST}" "$@"; }
           printf 'KU_PG_RUNTIME_URL=%s\n' "$KU_PG_RUNTIME_URL" | remote 'umask 077; cat > ~/ku-portal-production/deploy-db.env.tmp; chmod 600 ~/ku-portal-production/deploy-db.env.tmp; mv ~/ku-portal-production/deploy-db.env.tmp ~/ku-portal-production/deploy-db.env'
-          remote "set -eu; trap 'rm -f ~/ku-portal-production/deploy-db.env' EXIT; cd ~/ku-portal-mysql-new/KU-Portal; set -a; . ~/ku-portal-production/deploy-db.env; set +a; export KU_PG_MIGRATION_URL=\"\$KU_PG_RUNTIME_URL\" KU_PG_ALLOW_PRODUCTION=1 KU_PG_ALLOW_FRESH_SEED=1 KU_DATA_DIR=\"/home/${ACCOUNT}/ku-portal-production/data\"; node scripts/postgres-bootstrap-staging.js; node scripts/postgres-provision-sample-accounts.js; node scripts/postgres-provision-cohort-accounts.js"
+          remote "set -eu; trap 'rm -f ~/ku-portal-production/deploy-db.env' EXIT; cd ~/ku-portal-mysql-new/KU-Portal; set -a; . ~/ku-portal-production/deploy-db.env; set +a; export KU_PG_MIGRATION_URL=\"\$KU_PG_RUNTIME_URL\" KU_PG_ALLOW_PRODUCTION=1 KU_PG_ALLOW_FRESH_SEED=1 KU_DATA_DIR=\"/home/${ACCOUNT}/ku-portal-production/data\"; node scripts/postgres-bootstrap-staging.js; node scripts/postgres-provision-cohort-accounts.js"
 
       - name: Switch the live site to PostgreSQL and restart
         env:
