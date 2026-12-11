@@ -47,6 +47,9 @@ const I = {
   heart: '<path d="M12 19.5s-7.5-4.4-7.5-10a4.2 4.2 0 0 1 7.5-2.6 4.2 4.2 0 0 1 7.5 2.6c0 5.6-7.5 10-7.5 10z"/>',
   crown: '<path d="m4 8 4 4 4-6.5 4 6.5 4-4-1.6 10H5.6z"/><path d="M5.6 20h12.8"/>',
   calendar: '<rect x="3.5" y="5" width="17" height="15.5" rx="3"/><path d="M8 3.3v3.4M16 3.3v3.4M3.5 10.2h17"/>',
+  clipboard: '<path d="M5.5 4.7h13a1.5 1.5 0 0 1 1.5 1.5v13.3a1.5 1.5 0 0 1-1.5 1.5h-13a1.5 1.5 0 0 1-1.5-1.5V6.2a1.5 1.5 0 0 1 1.5-1.5z"/><path d="M9 3h6v3.4H9z"/><path d="M8.7 13.4l2.2 2.2 4.4-4.6"/>',
+  star: '<path d="M12 3.5l2.6 5.4 6 .8-4.3 4.2 1 6-5.3-2.8-5.3 2.8 1-6-4.3-4.2 6-.8z"/>',
+  building: '<path d="M5 20.5V5a1.5 1.5 0 0 1 1.5-1.5h11A1.5 1.5 0 0 1 19 5v15.5M3.5 20.5h17M9 8h1.5M13.5 8H15M9 12h1.5M13.5 12H15M10.5 20.5v-4h3v4"/>',
   pin: '<path d="M9 4h6l-1 6 3.5 3.5h-11L10 10z"/><path d="M12 13.5V20"/>',
   info: '<circle cx="12" cy="12" r="8.6"/><path d="M12 11v5"/><path d="M12 8v.01"/>',
   megaphone: '<path d="M4 10v4a1 1 0 0 0 1 1h2l5 4V5L7 9H5a1 1 0 0 0-1 1z"/><path d="M16 8.5a5 5 0 0 1 0 7M18.5 6a8.5 8.5 0 0 1 0 12"/>',
@@ -469,10 +472,25 @@ function bindFiles(root) {
 }
 
 /* ------------------------------ Уведомления ------------------------------
-   Источник — /api/inbox портала и SSE /api/message/events: личные сообщения, лекции, практики, задания, конференции.
-   Крупная карточка сверху, запоминающийся звук (в т.ч. в фоновой вкладке) и системное уведомление браузера. */
-const NOTIF = { seen: null, timer: null };
+   Источник — /api/inbox портала и SSE /api/message/events: личные сообщения, лекции, практики, задания, конференции,
+   а также события других порталов (начало экзамена, оценки, расписание, общежитие, обращения).
+   Крупная карточка сверху, запоминающийся звук (в т.ч. в фоновой вкладке), системное уведомление браузера и список с очисткой. */
+const NOTIF = { items: [], unread: 0, seen: null, timer: null, modalRefresh: null };
 const NOTIF_LIVE_CARDS = new Set();
+const DORM_STATUS_TEXT = { new: 'Принята', work: 'В работе', done: 'Выполнена', rejected: 'Отклонена' };
+const HELP_STATUS_TEXT = { new: 'Принято', work: 'В работе', done: 'Решено', rejected: 'Отклонено' };
+function sortNotifs(list) {
+  return (Array.isArray(list) ? list : []).slice().sort((a, b) => (Number(b && b.at) || 0) - (Number(a && a.at) || 0));
+}
+function fmtNotifWhen(ts) {
+  if (!ts) return '—';
+  const d = new Date(ts), loc = { en: 'en-GB', kk: 'kk-KZ' }[getLang()] || 'ru-RU';
+  return d.toLocaleString(loc, { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' });
+}
+function portalHashUrl(hash) {
+  const base = backUrl().replace(/#.*$/, '');
+  return base + (hash || '#/');
+}
 function notifText(n) {
   if (n.type === 'msg') return [t('Новое сообщение'), [n.from, n.text].filter(Boolean).join(': ')];
   if (n.type === 'material') return [t('Новый материал'), `${tv(n.subject)} — ${n.title}`];
@@ -484,21 +502,35 @@ function notifText(n) {
     const body = subj && title && !title.toLowerCase().includes(subj.toLowerCase()) ? `${subj} — ${title}` : (title || subj);
     return [t('Конференция началась'), body];
   }
-  return null;
+  if (n.type === 'exam') return [t('Экзамен открыт'), n.title || ''];
+  if (n.type === 'grade') return [t('Новая оценка'), `${tv(n.subject)} — ${n.score}`];
+  if (n.type === 'schedule') return [t('Изменение в расписании'), `${tv(n.subject)} · ${weekdayName(n.day)} ${n.start}${n.room ? ' · ' + t('ауд.') + ' ' + n.room : ''}`];
+  if (n.type === 'login') return [t('Новый вход в аккаунт'), [n.device, n.ip].filter(Boolean).join(' · ')];
+  if (n.type === 'help') return [t('Ответ на обращение'), [t(HELP_STATUS_TEXT[n.status] || ''), n.reply].filter(Boolean).join(' · ')];
+  if (n.type === 'dorm') return [t('Обращение в общежитие'), [t(DORM_STATUS_TEXT[n.status] || ''), n.category ? tv(n.category) : '', n.reply].filter(Boolean).join(' · ')];
+  return [t('Уведомление'), n.title || ''];
 }
 function notifTarget(n) {
   if (n.type === 'conf') return n.confId ? () => { location.hash = '#/conf/' + encodeURIComponent(n.confId); } : null;
   if (n.type === 'msg' && n.ch) return () => { location.hash = '#/d/' + encodeURIComponent(n.ch); };
   if ((n.type === 'material' || n.type === 'task') && n.ch) return () => { location.hash = '#/s/' + encodeURIComponent(n.ch); };
   if (n.type === 'club' && n.accepted && n.clubId) return () => { location.hash = '#/c/' + encodeURIComponent(n.clubId); };
-  return null;
+  const portalMap = { exam: '#/exam', grade: '#/grades', schedule: '#/schedule', dorm: '#/dorm', help: '#/help', login: '#/profile/security', club: '#/clubs' };
+  const h = portalMap[n.type];
+  return h ? () => { location.href = portalHashUrl(h); } : null;
 }
 function notifMeta(n) {
   if (n.type === 'conf') return { icon: n.kind === 'audio_lecture' ? 'headphones' : n.kind === 'practice' ? 'users' : 'video', tone: 'live', action: t('Подключиться') };
+  if (n.type === 'exam') return { icon: 'clipboard', tone: 'warn', action: t('Перейти к экзамену') };
   if (n.type === 'msg') return { icon: 'chat', tone: 'accent', action: t('Открыть') };
   if (n.type === 'material') return { icon: 'book', tone: 'accent', action: t('Открыть') };
   if (n.type === 'task') return { icon: 'clock', tone: 'warn', action: t('Открыть') };
   if (n.type === 'club') return { icon: 'flag', tone: n.accepted ? 'ok' : 'accent', action: t('Открыть') };
+  if (n.type === 'grade') return { icon: 'star', tone: 'ok', action: t('Открыть') };
+  if (n.type === 'schedule') return { icon: 'calendar', tone: 'warn', action: t('Открыть') };
+  if (n.type === 'dorm') return { icon: 'building', tone: 'accent', action: t('Открыть') };
+  if (n.type === 'help') return { icon: 'info', tone: 'accent', action: t('Открыть') };
+  if (n.type === 'login') return { icon: 'shield', tone: 'warn', action: t('Открыть') };
   return { icon: 'bell', tone: 'accent', action: t('Открыть') };
 }
 let audioCtx = null;
@@ -570,10 +602,13 @@ function chime(kind, dedupId) {
     const ctx = ensureAudioCtx();
     if (!ctx) return;
     const isConf = kind === 'conf';
+    const isExam = kind === 'exam';
     const notes = isConf
       ? [[523.25, 0, 0.28, 0.72], [659.25, 0.1, 0.3, 0.8], [783.99, 0.2, 0.34, 0.88], [1046.5, 0.31, 0.62, 0.96]]
-      : [[659.25, 0, 0.24, 0.78], [830.61, 0.11, 0.28, 0.86], [987.77, 0.22, 0.48, 0.95]];
-    const peak = isConf ? 0.28 : 0.26;
+      : isExam
+        ? [[698.46, 0, 0.24, 0.74], [880.0, 0.1, 0.28, 0.82], [1046.5, 0.2, 0.32, 0.9], [1396.91, 0.31, 0.56, 0.94]]
+        : [[659.25, 0, 0.24, 0.78], [830.61, 0.11, 0.28, 0.86], [987.77, 0.22, 0.48, 0.95]];
+    const peak = isConf || isExam ? 0.28 : 0.26;
     const run = () => playBellNotes(ctx, notes, peak);
     if (ctx.state === 'suspended') ctx.resume().then(run).catch(() => { });
     else run();
@@ -647,8 +682,16 @@ function deliverNotif(n) {
   const p = getPrefs();
   const meta = notifMeta(n);
   const go = notifTarget(n) || undefined;
-  showNotifCard({ title, body, icon: meta.icon, tone: meta.tone, action: meta.action, onClick: go });
-  if (p.sound) chime(n.type === 'conf' ? 'conf' : 'default', n.id);
+  showNotifCard({
+    title,
+    body,
+    icon: meta.icon,
+    tone: meta.tone,
+    action: meta.action,
+    duration: n.type === 'exam' ? 12000 : undefined,
+    onClick: go,
+  });
+  if (p.sound) chime(n.type === 'conf' ? 'conf' : (n.type === 'exam' ? 'exam' : 'default'), n.id);
   if (p.push && 'Notification' in window && Notification.permission === 'granted' && document.visibilityState !== 'visible') {
     try {
       const x = new Notification(title, { body, icon: '../icon-192.png', tag: 'ku-' + (n.id || n.type), renotify: true, silent: !!p.sound });
@@ -656,20 +699,145 @@ function deliverNotif(n) {
     } catch { }
   }
 }
-function handleInboxPush(item) {
+function paintKmBell(pulse) {
+  document.querySelectorAll('[data-km-bell]').forEach((b) => {
+    b.classList.toggle('has-unread', NOTIF.unread > 0);
+    const em = b.querySelector('em');
+    if (em) {
+      em.hidden = !NOTIF.unread;
+      em.textContent = NOTIF.unread > 9 ? '9+' : String(NOTIF.unread || '');
+    }
+    if (pulse) {
+      b.classList.remove('ring');
+      void b.offsetWidth;
+      b.classList.add('ring');
+      setTimeout(() => b.classList.remove('ring'), 750);
+    }
+  });
+}
+function handleInboxPush(item, unread) {
   if (!M.user || !item || !item.id) return;
-  if (!NOTIF.seen) NOTIF.seen = new Set();
-  if (NOTIF.seen.has(item.id)) return;
+  if (!NOTIF.seen) NOTIF.seen = new Set(NOTIF.items.map((x) => x.id));
+  const isNew = !NOTIF.seen.has(item.id);
   NOTIF.seen.add(item.id);
-  if (!item.read) deliverNotif(item);
+  if (!NOTIF.items.some((x) => x.id === item.id)) {
+    NOTIF.items = sortNotifs([item, ...NOTIF.items]).slice(0, 50);
+  }
+  if (typeof unread === 'number') NOTIF.unread = unread;
+  else if (isNew && !item.read) NOTIF.unread += 1;
+  if (isNew && !item.read) deliverNotif(item);
+  paintKmBell(isNew);
+  if (NOTIF.modalRefresh) NOTIF.modalRefresh();
+}
+function handleInboxRead() {
+  NOTIF.unread = 0;
+  NOTIF.items.forEach((x) => { x.read = true; });
+  paintKmBell(false);
+  if (NOTIF.modalRefresh) NOTIF.modalRefresh();
+}
+function handleInboxClear(d) {
+  if (!d) return;
+  if (d.all) {
+    NOTIF.items = [];
+    NOTIF.unread = 0;
+  } else if (d.id) {
+    NOTIF.items = NOTIF.items.filter((x) => x.id !== d.id);
+    NOTIF.unread = typeof d.unread === 'number' ? d.unread : NOTIF.items.filter((x) => !x.read).length;
+  }
+  paintKmBell(false);
+  if (NOTIF.modalRefresh) NOTIF.modalRefresh();
+}
+async function clearKmInbox(id) {
+  await api('/inbox/clear', { method: 'POST', body: id ? { id } : {} });
+  if (id) {
+    NOTIF.items = NOTIF.items.filter((x) => x.id !== id);
+    NOTIF.unread = NOTIF.items.filter((x) => !x.read).length;
+  } else {
+    NOTIF.items = [];
+    NOTIF.unread = 0;
+  }
+  paintKmBell(false);
+  if (NOTIF.modalRefresh) NOTIF.modalRefresh();
+}
+function openInboxModal() {
+  const renderBody = (box, close) => {
+    const list = sortNotifs(NOTIF.items);
+    const needPerm = 'Notification' in window && Notification.permission === 'default';
+    const perm = needPerm
+      ? `<div class="km-inbox-perm" id="kmInboxPerm">
+          <div><b>${t('Уведомления на других вкладках')}</b><span>${t('Разрешите уведомления браузера, чтобы не пропустить экзамены, сообщения и конференции')}</span></div>
+          <button class="btn pri" type="button" id="kmInboxPermBtn">${t('Включить')}</button>
+        </div>` : '';
+    const bar = list.length
+      ? `<div class="km-inbox-bar">
+          <span class="km-inbox-hint">${t('Сначала новые')} · ${list.length}</span>
+          <button class="btn ghost km-inbox-clear" type="button" id="kmInboxClearAll">${svg('trash')}<span>${t('Очистить')}</span></button>
+        </div>` : '';
+    box.innerHTML = perm + bar + (list.length
+      ? `<div class="km-inbox">${list.map((n, i) => {
+        const pair = notifText(n) || [t('Уведомление'), ''];
+        const m = notifMeta(n), go = !!notifTarget(n), tag = go ? 'button' : 'div';
+        return `<div class="km-inbox-row">
+          <${tag} class="km-inbox-it ${n.read ? '' : 'new'} ${go ? 'go' : ''} tone-${m.tone}" ${go ? `type="button" data-kn="${i}"` : ''}>
+            <span class="km-inbox-ic">${svg(m.icon)}</span>
+            <span class="km-inbox-c"><b>${esc(pair[0])}</b>${pair[1] ? `<span>${esc(pair[1])}</span>` : ''}<small>${esc(fmtNotifWhen(n.at))}</small></span>
+          </${tag}>
+          ${n.id ? `<button class="km-inbox-del" type="button" data-kn-del="${esc(n.id)}" title="${t('Убрать уведомление')}" aria-label="${t('Убрать уведомление')}">${svg('x')}</button>` : ''}
+        </div>`;
+      }).join('')}</div>`
+      : `<div class="km-inbox-empty">${t('Новых уведомлений нет')}</div>`);
+    const pb = box.querySelector('#kmInboxPermBtn');
+    if (pb) pb.onclick = async () => {
+      if (!('Notification' in window)) return;
+      const r = await Notification.requestPermission();
+      if (r === 'granted') {
+        setPref('push', true);
+        const w = box.querySelector('#kmInboxPerm'); if (w) w.remove();
+        toast(t('Уведомления браузера включены'));
+      }
+    };
+    const clearBtn = box.querySelector('#kmInboxClearAll');
+    if (clearBtn) clearBtn.onclick = async () => {
+      clearBtn.disabled = true;
+      try { await clearKmInbox(); toast(t('Уведомления очищены')); }
+      catch (e) { clearBtn.disabled = false; toast(e.message, true); }
+    };
+    box.querySelectorAll('[data-kn]').forEach((b) => (b.onclick = () => {
+      const go = notifTarget(list[+b.dataset.kn]);
+      close();
+      if (go) go();
+    }));
+    box.querySelectorAll('[data-kn-del]').forEach((b) => (b.onclick = async (e) => {
+      e.stopPropagation();
+      b.disabled = true;
+      try { await clearKmInbox(b.dataset.knDel); }
+      catch (err) { b.disabled = false; toast(err.message, true); }
+    }));
+  };
+  modal(t('Уведомления'), '', (box, close) => {
+    const refresh = () => {
+      if (!box.isConnected) { NOTIF.modalRefresh = null; return; }
+      renderBody(box, close);
+    };
+    NOTIF.modalRefresh = refresh;
+    refresh();
+  });
+  if (NOTIF.unread) {
+    api('/inbox/read', { method: 'POST', body: {} }).then(() => { handleInboxRead(); }).catch(() => { });
+  }
 }
 async function pollInbox() {
   if (!M.user) return;
   try {
     const d = await api('/inbox');
-    const fresh = NOTIF.seen ? d.items.filter((x) => !x.read && !NOTIF.seen.has(x.id)) : [];
-    NOTIF.seen = new Set(d.items.map((x) => x.id));
+    const items = sortNotifs(d.items);
+    const fresh = NOTIF.seen ? items.filter((x) => !x.read && !NOTIF.seen.has(x.id)) : [];
+    NOTIF.items = items;
+    NOTIF.unread = typeof d.unread === 'number' ? d.unread : items.filter((x) => !x.read).length;
+    NOTIF.seen = new Set(items.map((x) => x.id));
     fresh.reverse().forEach(deliverNotif);
+    paintKmBell(fresh.length > 0);
+    if (NOTIF.modalRefresh) NOTIF.modalRefresh();
   } catch { }
 }
 
@@ -700,6 +868,7 @@ function signOut(expired) {
   try { localStorage.removeItem('kum_token'); } catch { }
   M.token = null; M.user = null;
   if (NOTIF.timer) clearInterval(NOTIF.timer);
+  Object.assign(NOTIF, { items: [], unread: 0, seen: null, timer: null, modalRefresh: null });
   stopTimers();
   viewLogin(expired ? t('Сессия истекла — войдите снова') : '');
 }

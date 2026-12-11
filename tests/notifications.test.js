@@ -393,3 +393,302 @@ test('KU Message readLaunchParams supports deep-linking to /conf/<id>', () => {
   assert.equal(code, 'abc');
   assert.equal(replacedUrl, '/ku-message/#/conf/conf-99ab');
 });
+
+test('inbox returns newest-first, supports single/all clear with SSE sync, and pushes real-time exam start across portals', async (t) => {
+  const app = installation(t, true);
+  await app.start();
+
+  const creds = demoCredentials(app);
+  const teacher = await loginPortal(app, 'teacher@demo.kz', creds['teacher@demo.kz']);
+  const student = await loginPortal(app, 'student@demo.kz', creds['student@demo.kz']);
+
+  const baseUrl = app.output().match(/KU Portal: (http:\/\/127\.0\.0\.1:\d+)/)[1];
+
+  // Получаем список предметов для отправки уведомлений с разным временем
+  const tList = await app.request('/api/message/list', { token: teacher.token });
+  assert.equal(tList.status, 200);
+  const space = tList.value.spaces[0];
+  assert.ok(space && space.id);
+
+  // Преподаватель публикует материал, затем с задержкой запускает конференцию
+  const mat = await app.request('/api/message/material', {
+    token: teacher.token,
+    body: { ch: space.id, kind: 'lecture', title: 'Лекция 1', text: 'Конспект' },
+  });
+  assert.equal(mat.status, 200);
+  await new Promise((r) => setTimeout(r, 25));
+
+  const conf = await app.request('/api/message/conf/create', {
+    token: teacher.token,
+    body: { ch: space.id, mode: 'video', title: 'Конференция по алгоритмам' },
+  });
+  assert.equal(conf.status, 200);
+  await new Promise((r) => setTimeout(r, 25));
+
+  // Открываем экзамен в exam-sync через SSO-handoff от преподавателя и ждём SSE inbox type=exam у студента
+  const sseExamPromise = readSseUntil(
+    baseUrl + '/api/message/events',
+    student.token,
+    (evs) => evs.some((e) => e.event === 'inbox' && e.data.item?.type === 'exam'),
+    5000,
+  );
+  await new Promise((r) => setTimeout(r, 100));
+
+  const handoff = await app.request('/api/exam/handoff', { token: teacher.token, body: {} });
+  assert.equal(handoff.status, 200);
+  const exRedeem = await app.request('/exam-sync/api/portal/redeem', { body: { code: handoff.value.code } });
+  assert.equal(exRedeem.status, 200);
+  const exToken = exRedeem.value.token;
+  const exState = await app.request('/exam-sync/api/state', { token: exToken });
+  assert.equal(exState.status, 200);
+
+  const roomId = 'room-live-notif-1';
+  const now = Date.now();
+  const syncRes = await app.request('/exam-sync/api/sync', {
+    token: exToken,
+    body: {
+      rev: exState.value.rev,
+      changes: {
+        rooms: {
+          del: [],
+          up: [{
+            id: roomId,
+            title: 'Итоговый экзамен по сетям',
+            ownerId: exState.value.user.id,
+            groups: [student.user.group],
+            open: true,
+            startAt: now - 1000,
+            endAt: now + 3600_000,
+            createdAt: now,
+            test: { on: false, testIds: [] },
+            writing: { on: false },
+            speaking: { on: true, max: 10 },
+          }],
+        },
+      },
+    },
+  });
+  assert.equal(syncRes.status, 200);
+
+  const examEvents = await sseExamPromise;
+  const examPush = examEvents.find((e) => e.event === 'inbox' && e.data.item?.type === 'exam');
+  assert.ok(examPush, 'Student should receive real-time SSE inbox notification when exam starts');
+  assert.equal(examPush.data.item.examId, roomId);
+  assert.equal(examPush.data.item.title, 'Итоговый экзамен по сетям');
+
+  // Проверяем сортировку от самых новых к старым в /api/inbox
+  const inboxRes = await app.request('/api/inbox', { token: student.token });
+  assert.equal(inboxRes.status, 200);
+  const items = inboxRes.value.items;
+  assert.ok(items.length >= 3, 'Inbox should contain exam, conf, and material notifications');
+  for (let i = 1; i < items.length; i++) {
+    assert.ok((items[i - 1].at || 0) >= (items[i].at || 0), 'Inbox items must be sorted newest to oldest');
+  }
+  assert.equal(items[0].type, 'exam', 'Newest notification (exam) must be first');
+  assert.equal(items[0].examId, roomId);
+
+  // Проверяем удаление одного уведомления и полную очистку с SSE inbox_clear
+  const sseClearPromise = readSseUntil(
+    baseUrl + '/api/message/events',
+    student.token,
+    (evs) => evs.filter((e) => e.event === 'inbox_clear').length >= 2,
+    5000,
+  );
+  await new Promise((r) => setTimeout(r, 100));
+
+  const firstId = items[0].id;
+  const clearOne = await app.request('/api/inbox/clear', { token: student.token, body: { id: firstId } });
+  assert.equal(clearOne.status, 200);
+
+  const afterOne = await app.request('/api/inbox', { token: student.token });
+  assert.equal(afterOne.status, 200);
+  assert.ok(!afterOne.value.items.some((x) => x.id === firstId), 'Single cleared notification should be removed');
+
+  const clearAll = await app.request('/api/inbox/clear', { token: student.token, body: {} });
+  assert.equal(clearAll.status, 200);
+  assert.equal(clearAll.value.unread, 0);
+
+  const afterAll = await app.request('/api/inbox', { token: student.token });
+  assert.equal(afterAll.status, 200);
+  assert.deepEqual(afterAll.value.items, []);
+  assert.equal(afterAll.value.unread, 0);
+
+  const clearEvents = await sseClearPromise;
+  assert.ok(clearEvents.some((e) => e.event === 'inbox_clear' && e.data.id === firstId));
+  assert.ok(clearEvents.some((e) => e.event === 'inbox_clear' && e.data.all === true && e.data.unread === 0));
+});
+
+test('KU Message and cross-portal widget handle exam/conference alerts, newest-first order, clearing, and translations', () => {
+  const storage = new Map([['ku_token', 'tok-portal'], ['ku_lang', 'ru']]);
+  const localStorage = {
+    getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+    setItem: (k, v) => storage.set(k, String(v)),
+    removeItem: (k) => storage.delete(k),
+  };
+
+  // 1. Проверяем KU Message core.js (экзамены, сортировка, очистка, переводы)
+  const kmSandbox = {
+    console,
+    localStorage,
+    sessionStorage: localStorage,
+    location: { origin: 'https://ku.test', hostname: 'ku.test', pathname: '/ku-message/', href: 'https://ku.test/ku-message/', hash: '' },
+    history: { replaceState() {} },
+    document: {
+      visibilityState: 'visible',
+      documentElement: { dataset: {}, lang: 'ru' },
+      body: { appendChild() {}, children: [] },
+      getElementById: () => null,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      addEventListener() {},
+    },
+    URL,
+    URLSearchParams,
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  kmSandbox.window = kmSandbox;
+  const kmCtx = vm.createContext(kmSandbox);
+  vm.runInContext(fs.readFileSync(path.join(root, 'public/i18n.js'), 'utf8'), kmCtx, { filename: 'public/i18n.js' });
+  vm.runInContext(fs.readFileSync(path.join(root, 'ku-message/core.js'), 'utf8'), kmCtx, { filename: 'ku-message/core.js' });
+
+  const examPair = vm.runInContext(`notifText({ type: 'exam', title: 'Экзамен по БД' })`, kmCtx);
+  assert.deepEqual(Array.from(examPair), ['Экзамен открыт', 'Экзамен по БД']);
+  const sortedIds = vm.runInContext(`sortNotifs([{ id: 'old', at: 100 }, { id: 'mid', at: 200 }, { id: 'new', at: 300 }]).map(x => x.id)`, kmCtx);
+  assert.deepEqual(Array.from(sortedIds), ['new', 'mid', 'old']);
+
+  // Проверка всех новых ключей i18n в EN и KK
+  const missingWarnings = [];
+  const origWarn = console.warn;
+  console.warn = (...args) => missingWarnings.push(args.join(' '));
+  try {
+    vm.runInContext(`
+      for (const lang of ['en', 'kk']) {
+        setLang(lang);
+        t('Очистить'); t('Очистить все'); t('Уведомления очищены');
+        t('Сначала новые'); t('Убрать уведомление'); t('Экзамен начался');
+        t('Перейти к экзамену');
+        t('Разрешите уведомления браузера, чтобы не пропустить экзамены, сообщения и конференции');
+      }
+    `, kmCtx);
+  } finally {
+    console.warn = origWarn;
+  }
+  assert.deepEqual(missingWarnings, [], 'All new notification i18n keys must be translated in EN and KK');
+
+  // 2. Проверяем public/cross-notify.js на странице /exam-sync/ (уведомление о начале конференции + очистка)
+  storage.set('ku_lang', 'ru');
+  function makeEl(tag) {
+    const el = {
+      tagName: tag.toUpperCase(),
+      id: '',
+      className: '',
+      children: [],
+      dataset: {},
+      style: {},
+      attrs: {},
+      _html: '',
+      _text: '',
+      isConnected: true,
+      parentNode: null,
+      classList: {
+        add(...cs) { el.className = [...new Set([...el.className.split(/\s+/).filter(Boolean), ...cs])].join(' '); },
+        remove(...cs) { el.className = el.className.split(/\s+/).filter((x) => x && !cs.includes(x)).join(' '); },
+        toggle(c, on) { if (on) this.add(c); else this.remove(c); },
+      },
+      setAttribute(k, v) { this.attrs[k] = String(v); },
+      addEventListener() {},
+      appendChild(c) { c.parentNode = this; this.children.push(c); return c; },
+      insertBefore(c, ref) { c.parentNode = this; const idx = this.children.indexOf(ref); if (idx >= 0) this.children.splice(idx, 0, c); else this.children.push(c); return c; },
+      remove() { this.isConnected = false; if (this.parentNode) { this.parentNode.children = this.parentNode.children.filter((x) => x !== this); this.parentNode = null; } },
+      querySelector(sel) {
+        if (sel === '.ku-xn-close') return { onclick: null };
+        if (sel === '.ku-xn-bar i') return { style: {} };
+        if (sel === '.ku-xn-mb') return this._mb || (this._mb = makeEl('div'));
+        if (sel === '.ku-xn-badge') return this.children.find((c) => c.className.includes('ku-xn-badge')) || null;
+        return null;
+      },
+      querySelectorAll() { return []; },
+      get firstElementChild() { return this.children[0] || null; },
+      get innerHTML() { return this._html; },
+      set innerHTML(v) { this._html = String(v); },
+      get textContent() { return this._text; },
+      set textContent(v) { this._text = String(v); },
+    };
+    return el;
+  }
+
+  const bodyEl = makeEl('body');
+  const topbarIn = makeEl('div');
+  topbarIn.className = 'tb-in';
+  const xnDoc = {
+    readyState: 'complete',
+    title: 'Онлайн-экзамен',
+    visibilityState: 'visible',
+    documentElement: { dataset: {}, lang: 'ru' },
+    body: bodyEl,
+    createElement: makeEl,
+    getElementById(id) {
+      if (id === 'ku-xn-bell') return topbarIn.children.find((c) => c.id === id) || null;
+      if (id === 'ku-xn-stack') return bodyEl.children.find((c) => c.id === id) || null;
+      return null;
+    },
+    querySelector(sel) {
+      if (sel === '#topbar .tb-in') return topbarIn;
+      return null;
+    },
+    querySelectorAll: () => [],
+    addEventListener() {},
+    removeEventListener() {},
+  };
+
+  const xnSandbox = {
+    console,
+    setTimeout: () => 1,
+    clearTimeout() {},
+    setInterval: () => 1,
+    clearInterval() {},
+    requestAnimationFrame: (fn) => fn(),
+    localStorage,
+    sessionStorage: localStorage,
+    document: xnDoc,
+    location: { origin: 'https://ku.test', hostname: 'ku.test', pathname: '/exam-sync/', href: 'https://ku.test/exam-sync/', hash: '' },
+    URL,
+    URLSearchParams,
+    fetch: async () => ({ ok: true, status: 200, json: async () => ({ items: [], unread: 0 }) }),
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  xnSandbox.window = xnSandbox;
+  const xnCtx = vm.createContext(xnSandbox);
+  vm.runInContext(fs.readFileSync(path.join(root, 'public/cross-notify.js'), 'utf8'), xnCtx, { filename: 'public/cross-notify.js' });
+
+  // Колокольчик смонтирован в шапку exam-sync
+  assert.ok(topbarIn.children.some((c) => c.id === 'ku-xn-bell'), 'Cross-portal bell should mount inside exam-sync topbar');
+
+  // Приходит уведомление о конференции из KU Message, пока пользователь в exam-sync
+  vm.runInContext(`
+    window.KUCrossNotify.onStreamEvent('inbox', {
+      item: { id: 'c-old', type: 'msg', from: 'Иванов', text: 'Привет', at: 1000, read: true },
+      unread: 0
+    });
+    window.KUCrossNotify.onStreamEvent('inbox', {
+      item: { id: 'c-live', type: 'conf', kind: 'video', title: 'Лекция онлайн', subj: 'Сети', confId: 'conf-42', at: 2000, read: false },
+      unread: 1
+    });
+  `, xnCtx);
+
+  const stack = bodyEl.children.find((c) => c.id === 'ku-xn-stack');
+  assert.ok(stack && stack.children.length === 1, 'Conference card should appear while on exam-sync');
+  assert.match(stack.children[0].innerHTML, /Конференция началась/);
+  assert.match(stack.children[0].innerHTML, /Подключиться/);
+
+  const order = vm.runInContext(`window.KUCrossNotify.state.items.map(x => x.id)`, xnCtx);
+  assert.deepEqual(Array.from(order), ['c-live', 'c-old'], 'Cross-portal notification list must be newest-first');
+
+  // SSE inbox_clear очищает список и сбрасывает счётчик
+  vm.runInContext(`window.KUCrossNotify.onStreamEvent('inbox_clear', { all: true, unread: 0 });`, xnCtx);
+  const afterClear = vm.runInContext(`window.KUCrossNotify.state.items.length`, xnCtx);
+  assert.equal(afterClear, 0);
+});

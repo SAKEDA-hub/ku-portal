@@ -346,6 +346,24 @@ textarea.inp { font-family: inherit; resize: vertical; }
 .np-bar i { display: block; height: 100%; width: 100%; background: var(--np-color); }
 
 /* Список уведомлений в модальном окне + баннер разрешения уведомлений браузера */
+.inbox-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  margin-bottom: 10px; padding: 0 2px;
+}
+.inbox-hint { font-size: calc(12px * var(--fs)); color: var(--muted); font-weight: 600; }
+.inbox-clear-btn { display: inline-flex; align-items: center; gap: 5px; color: var(--danger); }
+.inbox-clear-btn svg { width: 14px; height: 14px; }
+.inbox-row { position: relative; display: flex; align-items: stretch; gap: 0; }
+.inbox-row .inbox-it { flex: 1; min-width: 0; padding-right: 36px; }
+.inbox-del {
+  position: absolute; top: 8px; right: 8px;
+  width: 26px; height: 26px; border-radius: 8px; border: 0;
+  background: transparent; color: var(--muted); cursor: pointer;
+  display: inline-flex; align-items: center; justify-content: center;
+  transition: background .14s, color .14s;
+}
+.inbox-del:hover { background: var(--danger-dim); color: var(--danger); }
+.inbox-del svg { width: 14px; height: 14px; }
 .inbox-it { flex-direction: row; align-items: flex-start; gap: 11px; }
 .inbox-ic {
   width: 36px; height: 36px; border-radius: 11px; flex-shrink: 0;

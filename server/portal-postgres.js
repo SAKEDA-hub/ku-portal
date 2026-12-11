@@ -163,7 +163,7 @@ function createPortalPostgres() {
       const fio = (row.attributes && row.attributes.fio) || [row.last_name, row.first_name, row.middle_name].filter(Boolean).join(' ') || row.login || row.email || row.id;
       return { ...row.attributes, id: row.id, role: row.role, login: row.login || '', email: row.email || '', passHash: row.password_hash || '', salt: row.password_salt || '', passAlgo: row.password_algorithm || '',
         group: row.group_code || '', program: row.program || '', fio, firstName: row.first_name || '', lastName: row.last_name || '', middleName: row.middle_name || '', dept: row.department || '', settings: row.settings || {},
-        ...(row.created_at ? { createdAt: millis(row.created_at) } : {}), inbox: [...notifications.values()].filter(item => data.notifications.find(n => n.id === item.id)?.user_id === row.id) };
+        ...(row.created_at ? { createdAt: millis(row.created_at) } : {}), inbox: [...notifications.values()].filter(item => data.notifications.find(n => n.id === item.id)?.user_id === row.id).sort((a, b) => (b.at || 0) - (a.at || 0)) };
     });
     const channelRows = new Map(data.channels.map(row => [row.id, row]));
     const materials = data.materials.map(row => { const channel = data.channels.find(item => item.kind === 'subject' && item.subject_id === row.subject_id); return { ...row.attributes, id: row.id, ch: channel?.id || `s:${row.subject_id}`, teacherId: row.teacher_id || '', kind: row.kind, title: row.title, text: row.body, at: millis(row.published_at), file: linkedFile('material_attachments','material_id',row.id) }; });

@@ -215,8 +215,12 @@ function fmtWhen(ts) {
    миганием заголовка и системным уведомлением браузера). */
 const NOTIF = {
   unread: 0, items: [], seen: null, timer: null, examOpen: null,
-  sseAbort: null, sseRetry: null, titleTimer: null, titleBase: document.title || 'KU Portal — Kozybayev University',
+  sseAbort: null, sseRetry: null, titleTimer: null, modalRefresh: null,
+  titleBase: document.title || 'KU Portal — Kozybayev University',
 };
+function sortNotifs(list) {
+  return (Array.isArray(list) ? list : []).slice().sort((a, b) => (Number(b && b.at) || 0) - (Number(a && a.at) || 0));
+}
 const CONF = { active: [], dismissed: new Set() };
 let currentPage = '';
 const notifTypePref = { grade: 'notifGrades', schedule: 'notifSchedule', exam: 'notifExam' };
@@ -254,7 +258,7 @@ function notifMeta(n) {
   if (n.type === 'msg') return { icon: 'kumsg', tone: 'accent', action: t('Открыть') };
   if (n.type === 'grade') return { icon: 'star', tone: 'ok', action: t('Открыть') };
   if (n.type === 'schedule') return { icon: 'calendar', tone: 'warn', action: t('Открыть') };
-  if (n.type === 'exam') return { icon: 'clipboard', tone: 'warn', action: t('Открыть') };
+  if (n.type === 'exam') return { icon: 'clipboard', tone: 'warn', action: t('Перейти к экзамену') };
   if (n.type === 'material') return { icon: 'book', tone: 'accent', action: t('Открыть') };
   if (n.type === 'task') return { icon: 'clipboard', tone: 'warn', action: t('Открыть') };
   if (n.type === 'club') return { icon: 'ball', tone: n.accepted ? 'ok' : 'accent', action: t('Открыть') };
@@ -349,12 +353,15 @@ function chime(kind, dedupId) {
     if (!claimChimeSlot(dedupId)) return;
     const ctx = ensureAudioCtx();
     if (!ctx) return;
-    // Запоминающийся мелодичный сигнал: для обычных уведомлений — E5→G#5→B5, для конференции — C5→E5→G5→C6
+    // Запоминающийся мелодичный сигнал: для обычных уведомлений — E5→G#5→B5, для конференции — C5→E5→G5→C6, для экзамена — F5→A5→C6→F6
     const isConf = kind === 'conf';
+    const isExam = kind === 'exam';
     const notes = isConf
       ? [[523.25, 0, 0.28, 0.72], [659.25, 0.1, 0.3, 0.8], [783.99, 0.2, 0.34, 0.88], [1046.5, 0.31, 0.62, 0.96]]
-      : [[659.25, 0, 0.24, 0.78], [830.61, 0.11, 0.28, 0.86], [987.77, 0.22, 0.48, 0.95]];
-    const peak = isConf ? 0.28 : 0.26;
+      : isExam
+        ? [[698.46, 0, 0.24, 0.74], [880.0, 0.1, 0.28, 0.82], [1046.5, 0.2, 0.32, 0.9], [1396.91, 0.31, 0.56, 0.94]]
+        : [[659.25, 0, 0.24, 0.78], [830.61, 0.11, 0.28, 0.86], [987.77, 0.22, 0.48, 0.95]];
+    const peak = isConf || isExam ? 0.28 : 0.26;
     const run = () => playBellNotes(ctx, notes, peak);
     if (ctx.state === 'suspended') ctx.resume().then(run).catch(() => { });
     else run();
@@ -479,8 +486,16 @@ function deliver(n) {
   const { title, body } = notifText(n);
   const meta = notifMeta(n);
   const go = notifTarget(n) || undefined;
-  showNotifCard({ title, body, icon: meta.icon, tone: meta.tone, action: meta.action, onClick: go });
-  if (p.notifSound) chime(n.type === 'conf' ? 'conf' : 'default', n.id);
+  showNotifCard({
+    title,
+    body,
+    icon: meta.icon,
+    tone: meta.tone,
+    action: meta.action,
+    duration: n.type === 'exam' ? 12000 : undefined,
+    onClick: go,
+  });
+  if (p.notifSound) chime(n.type === 'conf' ? 'conf' : (n.type === 'exam' ? 'exam' : 'default'), n.id);
   if (document.visibilityState !== 'visible') {
     flashTitle(title);
     if (p.notifPush && 'Notification' in window && Notification.permission === 'granted') {
@@ -560,11 +575,16 @@ async function pollInbox() {
   if (!S.user) return;
   try {
     const d = await api('/inbox');
-    const fresh = NOTIF.seen ? d.items.filter((x) => !x.read && !NOTIF.seen.has(x.id)) : [];
-    NOTIF.items = d.items; NOTIF.unread = d.unread;
-    NOTIF.seen = new Set(d.items.map((x) => x.id));
+    const items = sortNotifs(d.items);
+    const fresh = NOTIF.seen ? items.filter((x) => !x.read && !NOTIF.seen.has(x.id)) : [];
+    NOTIF.items = items; NOTIF.unread = d.unread;
+    NOTIF.seen = new Set(items.map((x) => x.id));
+    if (NOTIF.examOpen) {
+      items.forEach((x) => { if (x.type === 'exam' && x.examId) NOTIF.examOpen.add(x.examId); });
+    }
     fresh.reverse().forEach(deliver); // при первом опросе после входа — только счётчик, без всплывающих
     paintBell(fresh.length > 0);
+    if (NOTIF.modalRefresh) NOTIF.modalRefresh();
   } catch { }
 }
 /* Открытие экзамена: комнаты «Онлайн-экзамена», которые стали открытыми с прошлой проверки */
@@ -575,7 +595,10 @@ async function pollExams() {
     const key = 'ku_exam_open:' + S.user.id;
     let known = NOTIF.examOpen;
     if (!known) { try { known = new Set(JSON.parse(localStorage.getItem(key) || 'null') || open.map((x) => x.id)); } catch { known = new Set(open.map((x) => x.id)); } }
-    open.filter((x) => !known.has(x.id)).forEach((x) => deliver({ type: 'exam', id: 'exam-' + x.id, title: x.title }));
+    open.filter((x) => !known.has(x.id)).forEach((x) => {
+      const alreadyInInbox = NOTIF.items.some((it) => it.type === 'exam' && (it.examId === x.id || it.id === 'exam-' + x.id));
+      if (!alreadyInInbox) deliver({ type: 'exam', id: 'exam-' + x.id, examId: x.id, title: x.title, at: Date.now() });
+    });
     NOTIF.examOpen = new Set(open.map((x) => x.id));
     try { localStorage.setItem(key, JSON.stringify([...NOTIF.examOpen])); } catch { }
   } catch { }
@@ -589,20 +612,37 @@ function onNotifStreamEvent(ev, d) {
     if (!NOTIF.seen) NOTIF.seen = new Set(NOTIF.items.map((x) => x.id));
     const isNew = !NOTIF.seen.has(d.item.id);
     NOTIF.seen.add(d.item.id);
+    if (d.item.type === 'exam' && d.item.examId) {
+      if (!NOTIF.examOpen) NOTIF.examOpen = new Set();
+      NOTIF.examOpen.add(d.item.examId);
+    }
     if (!NOTIF.items.some((x) => x.id === d.item.id)) {
-      NOTIF.items.unshift(d.item);
-      if (NOTIF.items.length > 50) NOTIF.items.length = 50;
+      NOTIF.items = sortNotifs([d.item, ...NOTIF.items]).slice(0, 50);
     }
     if (typeof d.unread === 'number') NOTIF.unread = d.unread;
     else if (isNew) NOTIF.unread += 1;
     if (isNew && !d.item.read) deliver(d.item);
     paintBell(isNew);
+    if (NOTIF.modalRefresh) NOTIF.modalRefresh();
     return;
   }
   if (ev === 'inbox_read') {
     NOTIF.unread = 0;
     NOTIF.items.forEach((x) => { x.read = true; });
     paintBell(false);
+    if (NOTIF.modalRefresh) NOTIF.modalRefresh();
+    return;
+  }
+  if (ev === 'inbox_clear') {
+    if (d.all) {
+      NOTIF.items = [];
+      NOTIF.unread = 0;
+    } else if (d.id) {
+      NOTIF.items = NOTIF.items.filter((x) => x.id !== d.id);
+      NOTIF.unread = typeof d.unread === 'number' ? d.unread : NOTIF.items.filter((x) => !x.read).length;
+    }
+    paintBell(false);
+    if (NOTIF.modalRefresh) NOTIF.modalRefresh();
     return;
   }
   if (ev === 'conf_live' && d.room && d.room.id) {
@@ -688,7 +728,7 @@ function stopNotif() {
   if (NOTIF.sseRetry) clearTimeout(NOTIF.sseRetry);
   if (NOTIF.sseAbort) { try { NOTIF.sseAbort.abort(); } catch { } }
   if (NOTIF.titleTimer) clearInterval(NOTIF.titleTimer);
-  Object.assign(NOTIF, { unread: 0, items: [], seen: null, timer: null, examOpen: null, sseAbort: null, sseRetry: null, titleTimer: null });
+  Object.assign(NOTIF, { unread: 0, items: [], seen: null, timer: null, examOpen: null, sseAbort: null, sseRetry: null, titleTimer: null, modalRefresh: null });
   CONF.active = [];
   CONF.dismissed.clear();
   CHAT.unread = 0;
@@ -704,24 +744,46 @@ document.addEventListener('visibilitychange', () => {
     NOTIF_LIVE_CARDS.forEach((c) => c.pause());
   }
 });
+async function clearInbox(id) {
+  const payload = id ? { id } : {};
+  await api('/inbox/clear', { method: 'POST', body: payload });
+  if (id) {
+    NOTIF.items = NOTIF.items.filter((x) => x.id !== id);
+    NOTIF.unread = NOTIF.items.filter((x) => !x.read).length;
+  } else {
+    NOTIF.items = [];
+    NOTIF.unread = 0;
+  }
+  paintBell(false);
+  if (NOTIF.modalRefresh) NOTIF.modalRefresh();
+}
 function openInbox() {
-  const list = NOTIF.items;
-  const needPermBanner = 'Notification' in window && Notification.permission === 'default';
-  const permBanner = needPermBanner
-    ? `<div class="inbox-perm" id="inboxPerm">
-        <div><b>${t('Уведомления на других вкладках')}</b><span>${t('Разрешите уведомления браузера, чтобы не пропустить сообщения и конференции')}</span></div>
-        <button class="btn sm pri" type="button" id="inboxPermBtn">${t('Включить')}</button>
-      </div>` : '';
-  // уведомление с переходом — кнопка: открывает чат, конференцию, предмет или раздел (notifTarget)
-  modal(t('Уведомления'), permBanner + (list.length
-    ? `<div class="inbox">${list.map((n, i) => {
-      const x = notifText(n), m = notifMeta(n), go = !!notifTarget(n), tag = go ? 'button' : 'div';
-      return `<${tag} class="inbox-it ${n.read ? '' : 'new'} ${go ? 'go' : ''} tone-${m.tone}" ${go ? `type="button" data-n="${i}"` : ''}>
-        <span class="inbox-ic">${svg(m.icon)}</span>
-        <span class="inbox-c"><b>${esc(x.title)}</b>${x.body ? `<span>${esc(x.body)}</span>` : ''}<small>${esc(fmtWhen(n.at))}</small></span>
-      </${tag}>`;
-    }).join('')}</div>`
-    : `<div class="next-empty">${t('Новых уведомлений нет')}</div>`), (box, close) => {
+  const renderInboxBody = (box, close) => {
+    const list = sortNotifs(NOTIF.items);
+    const needPermBanner = 'Notification' in window && Notification.permission === 'default';
+    const permBanner = needPermBanner
+      ? `<div class="inbox-perm" id="inboxPerm">
+          <div><b>${t('Уведомления на других вкладках')}</b><span>${t('Разрешите уведомления браузера, чтобы не пропустить экзамены, сообщения и конференции')}</span></div>
+          <button class="btn sm pri" type="button" id="inboxPermBtn">${t('Включить')}</button>
+        </div>` : '';
+    const bar = list.length
+      ? `<div class="inbox-bar">
+          <span class="inbox-hint">${t('Сначала новые')} · ${list.length}</span>
+          <button class="btn sm ghost inbox-clear-btn" type="button" id="inboxClearAll">${svg('trash')}<span>${t('Очистить')}</span></button>
+        </div>` : '';
+    // уведомление с переходом — кнопка: открывает чат, конференцию, экзамен, предмет или раздел (notifTarget)
+    box.innerHTML = permBanner + bar + (list.length
+      ? `<div class="inbox">${list.map((n, i) => {
+        const x = notifText(n), m = notifMeta(n), go = !!notifTarget(n), tag = go ? 'button' : 'div';
+        return `<div class="inbox-row">
+          <${tag} class="inbox-it ${n.read ? '' : 'new'} ${go ? 'go' : ''} tone-${m.tone}" ${go ? `type="button" data-n="${i}"` : ''}>
+            <span class="inbox-ic">${svg(m.icon)}</span>
+            <span class="inbox-c"><b>${esc(x.title)}</b>${x.body ? `<span>${esc(x.body)}</span>` : ''}<small>${esc(fmtWhen(n.at))}</small></span>
+          </${tag}>
+          ${n.id ? `<button class="inbox-del" type="button" data-n-del="${esc(n.id)}" title="${t('Убрать уведомление')}" aria-label="${t('Убрать уведомление')}">${svg('x')}</button>` : ''}
+        </div>`;
+      }).join('')}</div>`
+      : `<div class="next-empty">${t('Новых уведомлений нет')}</div>`);
     const pb = box.querySelector('#inboxPermBtn');
     if (pb) pb.onclick = async () => {
       if (await askNotifPermission()) {
@@ -730,11 +792,40 @@ function openInbox() {
         toast(t('Уведомления браузера включены'));
       }
     };
+    const clearAllBtn = box.querySelector('#inboxClearAll');
+    if (clearAllBtn) clearAllBtn.onclick = async () => {
+      clearAllBtn.disabled = true;
+      try {
+        await clearInbox();
+        toast(t('Уведомления очищены'));
+      } catch (e) {
+        clearAllBtn.disabled = false;
+        toast(e.message, true);
+      }
+    };
     box.querySelectorAll('[data-n]').forEach((b) => (b.onclick = () => { const go = notifTarget(list[+b.dataset.n]); close(); if (go) go(); }));
+    box.querySelectorAll('[data-n-del]').forEach((b) => (b.onclick = async (e) => {
+      e.stopPropagation();
+      const id = b.dataset.nDel;
+      b.disabled = true;
+      try { await clearInbox(id); } catch (err) { b.disabled = false; toast(err.message, true); }
+    }));
+  };
+  let closeRef = null;
+  closeRef = modal(t('Уведомления'), '', (box, close) => {
+    const refresh = () => {
+      if (!box.isConnected) { NOTIF.modalRefresh = null; return; }
+      renderInboxBody(box, close);
+    };
+    NOTIF.modalRefresh = refresh;
+    refresh();
+    const origClose = close;
+    closeRef = () => { if (NOTIF.modalRefresh === refresh) NOTIF.modalRefresh = null; origClose(); };
   });
   if (NOTIF.unread) {
-    api('/inbox/read', { method: 'POST', body: {} }).then(() => { NOTIF.unread = 0; NOTIF.items.forEach((x) => { x.read = true; }); paintBell(false); }).catch(() => { });
+    api('/inbox/read', { method: 'POST', body: {} }).then(() => { NOTIF.unread = 0; NOTIF.items.forEach((x) => { x.read = true; }); paintBell(false); if (NOTIF.modalRefresh) NOTIF.modalRefresh(); }).catch(() => { });
   }
+  return closeRef;
 }
 /* Проверка: крупная карточка уведомления + новый звук (если включён) + уведомление браузера (если включено и разрешено) */
 function testNotif() {

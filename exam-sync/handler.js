@@ -23,7 +23,7 @@ function valid(snapshot) {
 
 function createExamSync({ base = '/exam-sync', dataFile, demo = false, seedFile = path.join(__dirname, 'seed.json'),
   resolvePortalHandoff = async () => null, validatePortalSession = () => false, verifyPortalPassword = async () => false,
-  getPortalAccounts = () => [] }) {
+  getPortalAccounts = () => [], onRoomsOpened = null }) {
   const directory = path.dirname(dataFile);
   const driver = String(process.env.KU_EXAM_DRIVER || ((process.env.NODE_ENV === 'test' || demo) ? 'json' : 'postgres')).toLowerCase();
   if (!['json', 'postgres'].includes(driver)) throw new Error('KU_EXAM_DRIVER must be json or postgres');
@@ -117,6 +117,53 @@ const canonicalGroup = value => {
   const faculty = ({ ISU:'ИСУ', BT:'БТ' })[m[1]] || m[1];
   return `${faculty}-${String(Number(m[2]) % 100).padStart(2, '0')}-${Number(m[3])}`;
 };
+const isRoomOpenAt = (room, now) => {
+  if (!room || room.closedEarly) return false;
+  const hasRange = Number.isFinite(room.startAt) || Number.isFinite(room.endAt);
+  return hasRange
+    ? (!Number.isFinite(room.startAt) || now >= room.startAt) && (!Number.isFinite(room.endAt) || now < room.endAt)
+    : room.open === true || (room.durMode === 'none' && room.open !== false);
+};
+const roomGroupsOf = room => (Array.isArray(room?.groups) && room.groups.length
+  ? room.groups
+  : Array.isArray(room?.subgroups) ? room.subgroups : []);
+const roomOpenSignature = room => `${Number.isFinite(room?.startAt) ? room.startAt : 0}:${Number.isFinite(room?.endAt) ? room.endAt : 0}:${room?.open === true ? 1 : 0}`;
+const announcedOpenWindows = new Map();
+let announcedReady = false;
+function seedAnnouncedOpenRooms(now = Date.now()) {
+  announcedOpenWindows.clear();
+  for (const room of db.rooms.values()) {
+    if (isRoomOpenAt(room, now)) announcedOpenWindows.set(room.id, roomOpenSignature(room));
+  }
+  announcedReady = true;
+}
+function checkNewlyOpenedRooms(now = Date.now()) {
+  if (!announcedReady) return [];
+  const opened = [];
+  const stillOpen = new Set();
+  for (const room of db.rooms.values()) {
+    if (!isRoomOpenAt(room, now)) continue;
+    stillOpen.add(room.id);
+    const sig = roomOpenSignature(room);
+    if (announcedOpenWindows.get(room.id) !== sig) {
+      announcedOpenWindows.set(room.id, sig);
+      opened.push({
+        id: room.id,
+        title: room.title || '',
+        groups: roomGroupsOf(room).map(canonicalGroup).filter(Boolean),
+        ownerId: room.ownerId || '',
+        openSig: sig,
+      });
+    }
+  }
+  for (const id of [...announcedOpenWindows.keys()]) {
+    if (!stillOpen.has(id)) announcedOpenWindows.delete(id);
+  }
+  if (opened.length && typeof onRoomsOpened === 'function') {
+    try { onRoomsOpened(opened); } catch {}
+  }
+  return opened;
+}
 
   function persist(next, previous = db) {
     const nextRev = rev + 1;
@@ -131,6 +178,7 @@ const canonicalGroup = value => {
         if (!sessionFor(token)) { res.end(); streams.delete(res); }
         else res.write('data: ' + JSON.stringify({ rev }) + '\n\n');
       }
+      checkNewlyOpenedRooms();
     };
     if (postgres) return postgres.save({ snapshot: saved, previous, expectedRevision: rev }).then(finish);
     store.save(saved);
@@ -150,13 +198,18 @@ const canonicalGroup = value => {
     for (const [token, session] of sessions) if (session.uid === uid && token !== except) sessions.delete(token);
     saveSessions();
   }
-  setInterval(() => {
+  const pingTimer = setInterval(() => {
     for (const token of sessions.keys()) sessionFor(token);
     for (const [res, token] of streams) {
       if (!sessionFor(token)) { res.end(); streams.delete(res); }
       else res.write(': ping\n\n');
     }
-  }, 25_000).unref();
+  }, 25_000);
+  pingTimer.unref();
+  const openWatchTimer = setInterval(() => {
+    try { checkNewlyOpenedRooms(); } catch {}
+  }, 10_000);
+  openWatchTimer.unref();
 
   function current(s) {
     const user = db.users.get(s.uid);
@@ -320,6 +373,7 @@ const canonicalGroup = value => {
     } catch (error) { if (error.code !== 'ENOENT') console.error('[exam-sync] базовые экзамены не добавлены:', error.message); }
 
     const finish = () => {
+      seedAnnouncedOpenRooms();
       for (const [event, id] of accountEvents) audit(event, 'operator', id);
       for (const file of processed) fs.unlinkSync(path.join(provisionDir, file));
       if (postgres) return Promise.all([
@@ -538,14 +592,8 @@ const canonicalGroup = value => {
   handle.openRooms = user => {
     const now = Date.now();
     return [...db.rooms.values()].filter(room => {
-      if (!room || room.closedEarly) return false;
-      const hasRange = Number.isFinite(room.startAt) || Number.isFinite(room.endAt);
-      const isOpen = hasRange
-        ? (!Number.isFinite(room.startAt) || now >= room.startAt) && (!Number.isFinite(room.endAt) || now < room.endAt)
-        : room.open === true || (room.durMode === 'none' && room.open !== false);
-      if (!isOpen) return false;
-      const groups = Array.isArray(room.groups) && room.groups.length ? room.groups
-        : Array.isArray(room.subgroups) ? room.subgroups : [];
+      if (!isRoomOpenAt(room, now)) return false;
+      const groups = roomGroupsOf(room);
       if (user?.role === 'teacher') {
         return room.ownerId === user.id;
       }
@@ -553,9 +601,11 @@ const canonicalGroup = value => {
       return groups.some(group => canonicalGroup(group) === canonicalGroup(user?.group));
     }).map(room => ({ id: room.id, title: room.title }));
   };
+  handle.checkOpenRooms = checkNewlyOpenedRooms;
+  handle.canonicalGroup = canonicalGroup;
   handle.seedPortalTestExams = seedPortalTestExams;
   handle.ready = ready;
-  handle.close = async () => { await sessionSaveQueue; await postgres?.close(); };
+  handle.close = async () => { clearInterval(pingTimer); clearInterval(openWatchTimer); await sessionSaveQueue; await postgres?.close(); };
   return handle;
 }
 

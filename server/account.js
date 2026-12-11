@@ -29,14 +29,35 @@ function createAccount(ctx) {
 
     /* ---------- Уведомления ---------- */
     if (p === '/api/inbox' && req.method === 'GET') {
-      const items = (u.inbox || []).slice(0, 30);
-      return ok(res, { items, unread: (u.inbox || []).filter((x) => !x.read).length });
+      const sorted = (u.inbox || []).slice().sort((a, b) => (b.at || 0) - (a.at || 0));
+      const items = sorted.slice(0, 50);
+      return ok(res, { items, unread: sorted.filter((x) => !x.read).length });
     }
     if (p === '/api/inbox/read' && req.method === 'POST') {
       (u.inbox || []).forEach((x) => { x.read = true; });
       saveDB();
       if (notifyUsers) notifyUsers([u.id], 'inbox_read', { unread: 0 });
       return ok(res);
+    }
+    if (p === '/api/inbox/clear' && req.method === 'POST') {
+      const id = body && typeof body.id === 'string' ? body.id.trim() : '';
+      if (id) {
+        const list = u.inbox || [];
+        const next = list.filter((x) => x.id !== id);
+        if (next.length !== list.length) {
+          u.inbox = next;
+          saveDB();
+        }
+        const unread = (u.inbox || []).filter((x) => !x.read).length;
+        if (notifyUsers) notifyUsers([u.id], 'inbox_clear', { id, unread });
+        return ok(res, { id, unread });
+      }
+      if ((u.inbox || []).length) {
+        u.inbox = [];
+        saveDB();
+      }
+      if (notifyUsers) notifyUsers([u.id], 'inbox_clear', { all: true, unread: 0 });
+      return ok(res, { cleared: true, unread: 0 });
     }
 
     /* ---------- Безопасность ---------- */

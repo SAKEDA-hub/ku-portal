@@ -497,12 +497,14 @@ function verifyExamPortalPassword(sessionKey, password) {
 /* --------------------------------- API ----------------------------------- */
 
 /* Онлайн-экзамен — приложение под /exam-sync/; вход получает аккаунт портала через одноразовый SSO-код. */
+let onExamRoomsOpened = null;
 const examSync = require('./exam-sync/handler').createExamSync({
   base: '/exam-sync', dataFile: path.join(DATA, 'exam-sync.json'), demo: DEMO_ON,
   resolvePortalHandoff: resolveExamHandoff,
   validatePortalSession: sessionKey => !!portalSessionForExam(sessionKey),
   verifyPortalPassword: verifyExamPortalPassword,
   getPortalAccounts: portalExamAccounts,
+  onRoomsOpened: rooms => { if (onExamRoomsOpened) onExamRoomsOpened(rooms); },
 });
 /* Учебная база результатов — только преподаватели и администрация (право results); студентам и руководителям клубов закрыта */
 function resultsAccess(u) {
@@ -522,6 +524,23 @@ moduleCtx.notifyUsers = messages.notifyUsers;
 onInboxPush = (user, entry) => {
   const unread = (user.inbox || []).filter((x) => !x.read).length;
   messages.notifyUsers([user.id], 'inbox', { item: entry, unread });
+};
+onExamRoomsOpened = (rooms) => {
+  if (!Array.isArray(rooms) || !rooms.length || !db || !Array.isArray(db.users)) return;
+  const canonical = examSync.canonicalGroup || ((v) => String(v || '').trim().toUpperCase());
+  let touched = false;
+  for (const room of rooms) {
+    const groups = new Set((room.groups || []).map(canonical).filter(Boolean));
+    for (const user of db.users) {
+      if (!user || user.role !== 'student' || !grantOf(user)) continue;
+      if (groups.size && !groups.has(canonical(user.group))) continue;
+      const dup = (user.inbox || []).some((x) => x.type === 'exam' && x.examId === room.id && x.openSig === room.openSig);
+      if (dup) continue;
+      pushInbox(user, { type: 'exam', examId: room.id, title: room.title || '', openSig: room.openSig || '' });
+      touched = true;
+    }
+  }
+  if (touched) saveDB();
 };
 const help = require('./server/help').createHelp(moduleCtx); // помощь преподавателю: обращения к администрации (server/help.js)
 const clubs = require('./server/clubs').createClubs(moduleCtx);

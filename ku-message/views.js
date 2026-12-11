@@ -76,7 +76,15 @@ function connectMsgStream() {
 function onMsgStreamEvent(ev, d) {
   if (!d) return;
   if (ev === 'inbox' && d.item) {
-    if (typeof handleInboxPush === 'function') handleInboxPush(d.item);
+    if (typeof handleInboxPush === 'function') handleInboxPush(d.item, d.unread);
+    return;
+  }
+  if (ev === 'inbox_read') {
+    if (typeof handleInboxRead === 'function') handleInboxRead();
+    return;
+  }
+  if (ev === 'inbox_clear') {
+    if (typeof handleInboxClear === 'function') handleInboxClear(d);
     return;
   }
   if (ev === 'conf_live' || ev === 'conf_ended' || ev === 'conf_recording_ready' || ev === 'conf_update') {
@@ -204,6 +212,7 @@ function startApp() {
       <header class="side-h">
         <b class="side-t" id="sideT"></b>
         <span class="grow"></span>
+        <button class="ib km-bell" id="kmBell" data-km-bell type="button" title="${t('Уведомления')}" aria-label="${t('Уведомления')}">${svg('bell')}<em hidden></em></button>
         <a class="ib only-m" href="${esc(backUrl())}" title="KU Portal">${svg('home')}</a>
         <button class="ib only-d side-fold" id="sideFold" aria-pressed="false" title="${t('Свернуть список')}">${svg('back')}</button>
       </header>
@@ -215,6 +224,9 @@ function startApp() {
     <main class="main" id="main"></main>
   </div>`;
   bindSideFold();
+  const kmBellBtn = document.getElementById('kmBell');
+  if (kmBellBtn && typeof openInboxModal === 'function') kmBellBtn.onclick = () => openInboxModal();
+  if (typeof paintKmBell === 'function') paintKmBell(false);
   document.getElementById('rail').onclick = (e) => {
     const b = e.target.closest('button[data-t]'); if (!b) return;
     if (b.dataset.t === 'settings') { location.hash = '#/settings'; return; }
