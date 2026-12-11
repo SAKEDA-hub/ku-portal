@@ -4667,3 +4667,256 @@ test('WebRTC quality upgrades: Opus FEC/DTX SDP, H.264/VP9 codec preferences, sp
   assert.match(cssSrc, /\.cf-stage-body\.with-stage\s+\.cf-stage\s*\{[^}]*clamp\(72%,\s*calc\(100%\s*-\s*240px\),\s*84%\)/, 'Speaker View stage must occupy the dominant 72–84% portion of the screen');
   vm.runInContext(`window.__cfQ.C.joined = false;`, sandbox);
 });
+
+test('conference serializes negotiatePeer with processSignal on sigChain, self-heals InvalidAccessError, avoids empty polite offers, and handles audio-only BWE & device enumeration timeout', async () => {
+  const vm = require('node:vm');
+  const root = path.join(__dirname, '..');
+  const elements = new Map();
+  const makeEl = (tag, id) => {
+    const el = {
+      tagName: String(tag || 'div').toUpperCase(),
+      id: id || '',
+      className: '',
+      dataset: {},
+      style: { setProperty() {}, removeProperty() {} },
+      children: [],
+      hidden: false,
+      innerHTML: '',
+      textContent: '',
+      classList: {
+        _s: new Set(),
+        add(...c) { c.forEach(x => this._s.add(x)); },
+        remove(...c) { c.forEach(x => this._s.delete(x)); },
+        toggle(x, f) { if (f === undefined) { if (this._s.has(x)) this._s.delete(x); else this._s.add(x); } else if (f) this._s.add(x); else this._s.delete(x); },
+        contains(x) { return this._s.has(x); }
+      },
+      appendChild(c) { this.children.push(c); return c; },
+      remove() {},
+      querySelector(sel) {
+        if (sel === '#cfConnPill') return elements.get('cfConnPill') || null;
+        if (sel === '#cfViewGallery' || sel === '#cfViewSpeaker' || sel === '#cfBtnExpand') return makeEl('button');
+        return null;
+      },
+      querySelectorAll() { return []; },
+      addEventListener() {},
+      removeEventListener() {}
+    };
+    if (id) elements.set(id, el);
+    return el;
+  };
+  const bodyEl = makeEl('body');
+  makeEl('div', 'cfTopbar');
+  makeEl('div', 'cfShell');
+
+  const sentSignals = [];
+  let pcCreated = 0;
+  let inFlightSrd = false;
+  let overlapDetected = false;
+  let poisonedPc = null;
+  let lastPcCfg = null;
+  let politeOfferCalls = 0;
+
+  class SerialTestPC {
+    constructor(cfg) {
+      pcCreated += 1;
+      lastPcCfg = cfg;
+      this.signalingState = 'stable';
+      this.connectionState = 'new';
+      this.iceConnectionState = 'new';
+      this.localDescription = null;
+      this.remoteDescription = null;
+      this._senders = [];
+      this._dc = null;
+    }
+    createDataChannel() {
+      this._dc = { readyState: 'connecting', send() {}, close() {} };
+      return this._dc;
+    }
+    addTrack(track) {
+      const s = { track, getParameters: () => ({ encodings: [{}] }), setParameters: async () => {}, replaceTrack: async (t) => { s.track = t; } };
+      this._senders.push(s);
+      return s;
+    }
+    getSenders() { return this._senders; }
+    getTransceivers() { return this._senders.map((s, i) => ({ sender: s, mid: String(i), direction: 'sendrecv', currentDirection: 'sendrecv' })); }
+    getReceivers() { return []; }
+    async setRemoteDescription(desc) {
+      inFlightSrd = true;
+      await new Promise(r => setTimeout(r, 25));
+      this.remoteDescription = desc;
+      this.signalingState = desc && desc.type === 'offer' ? 'have-remote-offer' : 'stable';
+      inFlightSrd = false;
+    }
+    async createOffer() {
+      if (inFlightSrd) overlapDetected = true;
+      if (this._countOffer) politeOfferCalls += 1;
+      return { type: 'offer', sdp: 'v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\n' };
+    }
+    async createAnswer() {
+      return { type: 'answer', sdp: 'v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\n' };
+    }
+    async setLocalDescription(desc) {
+      if (poisonedPc === this && desc && desc.type === 'offer') {
+        const err = new Error('A BUNDLE group contains a codec collision for header extension id=1');
+        err.name = 'InvalidAccessError';
+        throw err;
+      }
+      if (desc && desc.type === 'offer' && this.signalingState !== 'stable') {
+        const err = new Error('Called in wrong state: ' + this.signalingState);
+        err.name = 'InvalidStateError';
+        throw err;
+      }
+      this.localDescription = desc;
+      this.signalingState = desc && desc.type === 'offer' ? 'have-local-offer' : 'stable';
+    }
+    async addIceCandidate() {}
+    async getStats() {
+      // Simulate Chromium's 300 kbps baseline BWE on an audio-only/no-video call
+      const m = new Map();
+      m.set('cp', { type: 'candidate-pair', state: 'succeeded', nominated: true, currentRoundTripTime: 0.015, availableOutgoingBitrate: 300_000 });
+      m.set('inA', { type: 'inbound-rtp', kind: 'audio', packetsLost: 0, packetsReceived: 120 });
+      return m;
+    }
+    close() { this.signalingState = 'closed'; }
+  }
+
+  const sandbox = {
+    console, setTimeout, clearTimeout, setInterval: () => 0, clearInterval: () => {},
+    AbortController, TextDecoder, URL, URLSearchParams, Float32Array,
+    MediaStream: class { constructor(t) { this._t = t || []; } getTracks() { return this._t; } getAudioTracks() { return this._t.filter(x => x.kind === 'audio'); } getVideoTracks() { return this._t.filter(x => x.kind === 'video'); } },
+    RTCPeerConnection: SerialTestPC,
+    CSS: { escape: (s) => String(s) },
+    fetch: async (url, opts) => {
+      if (String(url).includes('/api/message/conf/signal')) {
+        sentSignals.push(JSON.parse(opts.body));
+      }
+      return { ok: true, json: async () => ({ ok: true }) };
+    },
+    localStorage: { _m: {}, getItem(k) { return this._m[k] || null; }, setItem(k, v) { this._m[k] = String(v); }, removeItem(k) { delete this._m[k]; } },
+    sessionStorage: { _m: {}, getItem(k) { return this._m[k] || null; }, setItem(k, v) { this._m[k] = String(v); } },
+    navigator: {
+      mediaDevices: {
+        // Hung enumerateDevices() that never resolves — refreshDevices must not hang!
+        enumerateDevices: () => new Promise(() => {})
+      }
+    },
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    location: { origin: 'http://127.0.0.1', hostname: '127.0.0.1', pathname: '/ku-message/', href: 'http://127.0.0.1/ku-message/', hash: '#/conf/c_ser' },
+    history: { replaceState() {} },
+    document: {
+      title: '', visibilityState: 'visible', activeElement: null,
+      documentElement: { dataset: {}, lang: 'ru' },
+      body: bodyEl,
+      createElement: (tag) => makeEl(tag),
+      getElementById: (id) => elements.get(id) || null,
+      querySelector: () => null, querySelectorAll: () => [],
+      addEventListener() {}, removeEventListener() {}
+    },
+    addEventListener() {}, removeEventListener() {}
+  };
+  sandbox.window = sandbox; sandbox.self = sandbox;
+  vm.createContext(sandbox);
+  for (const rel of ['public/i18n.js', 'ku-message/core.js']) {
+    vm.runInContext(fs.readFileSync(path.join(root, rel), 'utf8'), sandbox, { filename: rel });
+  }
+  const confCode = fs.readFileSync(path.join(root, 'ku-message/conference.js'), 'utf8')
+    .replace('window.KUConf = {', 'window.__cfSer = { C, ensurePeer, handleSignal, scheduleNegotiation, negotiatePeer, checkStalledMedia, pollPeerAudioStats, getConnectionHealth, refreshDevices };\n  window.KUConf = {');
+  vm.runInContext(confCode, sandbox, { filename: 'ku-message/conference.js' });
+
+  vm.runInContext(`
+    M.token = 'tok';
+    M.user = { id: 'tch_1', fio: 'Преподаватель', role: 'teacher' };
+    window.__cfSer.C.joined = true;
+    window.__cfSer.C.activeId = 'c_ser';
+    window.__cfSer.C.sseConnected = true;
+    window.__cfSer.C.sseEverConnected = true;
+    window.__cfSer.C.room = {
+      id: 'c_ser', title: 'Тест', subjectTitle: 'Предмет', teacherId: 'tch_1',
+      mode: 'audio_lecture', status: 'live', createdAt: Date.now() - 2000, participantCount: 2,
+      participants: [
+        { userId: 'tch_1', fio: 'Преподаватель', role: 'teacher', micOn: true, camOn: false, screenOn: false, handRaised: false, joinedAt: 1 },
+        { userId: 'std_1', fio: 'Студент', role: 'student', micOn: false, camOn: false, screenOn: false, handRaised: false, joinedAt: 2 }
+      ]
+    };
+  `, sandbox);
+
+  // 1. Concurrent incoming offer + scheduleNegotiation MUST serialize on sigChain (zero createOffer during SRD!)
+  vm.runInContext(`
+    const entry = window.__cfSer.ensurePeer('std_1');
+    window.__cfSer.handleSignal({ from: 'std_1', type: 'offer', data: { type: 'offer', sdp: 'v=0\\r\\nremote' }, meta: { pcId: 'p1' } });
+    window.__cfSer.scheduleNegotiation('std_1', entry, false);
+  `, sandbox);
+  await new Promise(r => setTimeout(r, 80));
+  assert.equal(overlapDetected, false, 'createOffer must never run concurrently while setRemoteDescription is in flight');
+  assert.equal(lastPcCfg && lastPcCfg.iceCandidatePoolSize, 1, 'max-bundle PC should use iceCandidatePoolSize=1 to avoid STUN flood');
+
+  // 2. InvalidAccessError on setLocalDescription self-heals by recreating the PC
+  const pcsBeforeHeal = pcCreated;
+  poisonedPc = vm.runInContext(`window.__cfSer.C.peers.get('std_1').pc`, sandbox);
+  vm.runInContext(`(() => {
+    const e = window.__cfSer.C.peers.get('std_1');
+    e.pc.signalingState = 'stable';
+    e.lastRecreateAt = 0;
+    window.__cfSer.negotiatePeer('std_1', e, false);
+  })()`, sandbox);
+  await new Promise(r => setTimeout(r, 30));
+  poisonedPc = null;
+  assert.ok(pcCreated > pcsBeforeHeal, 'InvalidAccessError during setLocalDescription must recreate poisoned RTCPeerConnection');
+
+  // 3. Audio-only peer with 300 kbps initial BWE must stay netTier=good (no false "Слабый сигнал")
+  vm.runInContext(`(() => {
+    const e = window.__cfSer.C.peers.get('std_1');
+    e.pc.connectionState = 'connected';
+    e.pc.iceConnectionState = 'connected';
+    e.lastNetStatsAt = 0;
+    window.__cfSer.pollPeerAudioStats(Date.now());
+  })()`, sandbox);
+  await new Promise(r => setTimeout(r, 20));
+  vm.runInContext(`window.__cfSer.pollPeerAudioStats(Date.now() + 2500);`, sandbox);
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(vm.runInContext('window.__cfSer.C.peers.get("std_1").netTier', sandbox), 'good', 'audio-only 300kbps BWE must not trigger false poor netTier');
+
+  // 4. Open DataChannel counts as connected; peer stuck unconnected >=10s escalates to actionable problem pill
+  const hDcOpen = vm.runInContext(`(() => {
+    const e = window.__cfSer.C.peers.get('std_1');
+    e.pc.connectionState = 'connecting';
+    e.pc.iceConnectionState = 'checking';
+    e.dc = { readyState: 'open', send() {}, close() {} };
+    return window.__cfSer.getConnectionHealth();
+  })()`, sandbox);
+  assert.equal(hDcOpen.state, 'ok', 'open P2P DataChannel must count as connected');
+
+  const hStuck = vm.runInContext(`(() => {
+    const e = window.__cfSer.C.peers.get('std_1');
+    e.dc = { readyState: 'connecting', send() {}, close() {} };
+    e.createdAt = Date.now() - 12000;
+    return window.__cfSer.getConnectionHealth();
+  })()`, sandbox);
+  assert.equal(hStuck.state, 'problem', 'peer stuck connecting for >=10s must escalate to problem state');
+  assert.equal(hStuck.actionable, true, 'stuck connecting pill must become clickable to reconnect');
+
+  // 5. Polite peer with 0 senders & 0 DC sends meta resync instead of empty 0-m-line offer
+  sentSignals.length = 0;
+  vm.runInContext(`(() => {
+    M.user = { id: 'a_polite', fio: 'Студент', role: 'student' };
+    window.__cfSer.C.peers.clear();
+    window.__cfSer.C.room.participants = [
+      { userId: 'a_polite', fio: 'Студент', role: 'student', micOn: false, camOn: false, screenOn: false, handRaised: false, joinedAt: 1 },
+      { userId: 'z_host', fio: 'Преподаватель', role: 'teacher', micOn: true, camOn: false, screenOn: false, handRaised: false, joinedAt: 2 }
+    ];
+    const pe = window.__cfSer.ensurePeer('z_host');
+    pe.pc._countOffer = true;
+    pe.createdAt = Date.now() - 12000;
+    window.__cfSer.checkStalledMedia(Date.now());
+  })()`, sandbox);
+  await new Promise(r => setTimeout(r, 25));
+  assert.equal(politeOfferCalls, 0, 'polite peer with no media/DC must not send empty 0-m-line offer');
+  assert.ok(sentSignals.some(s => s.to === 'z_host' && s.type === 'meta' && s.data && s.data.resync === true), 'polite peer with no media/DC must send resync meta to wake impolite initiator');
+
+  // 6. refreshDevices() resolves within timeout even if enumerateDevices() hangs forever
+  const t0 = Date.now();
+  await vm.runInContext('window.__cfSer.refreshDevices()', sandbox);
+  assert.ok(Date.now() - t0 < 2500, 'refreshDevices must time out cleanly when enumerateDevices hangs');
+
+  vm.runInContext(`window.__cfSer.C.joined = false;`, sandbox);
+});

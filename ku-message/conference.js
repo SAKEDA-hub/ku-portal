@@ -100,7 +100,10 @@
     sseAbort: null,
     sseTimer: null,
     sseConnected: false,
+    sseEverConnected: false,
+    sseStartedAt: 0,
     sseBackoffMs: 1000,
+    lastConnPillKey: '',
     rejoining: false,
     drawer: '',        // '' | 'people' | 'chat' | 'devices'
     popover: '',       // '' | 'react' | 'host' | 'more'
@@ -290,8 +293,19 @@
     if (!tx || typeof tx.setCodecPreferences !== 'function') return false;
     try {
       const caps = RTCRtpSender.getCapabilities('video');
-      const codecs = caps && Array.isArray(caps.codecs) ? caps.codecs : [];
+      let codecs = caps && Array.isArray(caps.codecs) ? caps.codecs : [];
       if (!codecs.length) return false;
+      if (typeof RTCRtpReceiver !== 'undefined' && RTCRtpReceiver && typeof RTCRtpReceiver.getCapabilities === 'function') {
+        try {
+          const rxCaps = RTCRtpReceiver.getCapabilities('video');
+          const rxList = rxCaps && Array.isArray(rxCaps.codecs) ? rxCaps.codecs : [];
+          if (rxList.length) {
+            const rxSet = new Set(rxList.map(c => `${String(c.mimeType || '').toLowerCase()}|${c.clockRate || ''}|${c.sdpFmtpLine || ''}`));
+            const shared = codecs.filter(c => rxSet.has(`${String(c.mimeType || '').toLowerCase()}|${c.clockRate || ''}|${c.sdpFmtpLine || ''}`));
+            if (shared.length) codecs = shared;
+          }
+        } catch {}
+      }
       const order = role === 'screen'
         ? ['video/vp9', 'video/h264', 'video/vp8']
         : ['video/h264', 'video/vp9', 'video/vp8'];
@@ -634,11 +648,19 @@
 
   async function refreshDevices() {
     if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return;
+    let timer = null;
     try {
-      const list = await navigator.mediaDevices.enumerateDevices();
-      C.devices.mics = list.filter(d => d.kind === 'audioinput');
-      C.devices.cams = list.filter(d => d.kind === 'videoinput');
-    } catch {}
+      const list = await Promise.race([
+        navigator.mediaDevices.enumerateDevices(),
+        new Promise((resolve) => { timer = setTimeout(() => resolve(null), 1500); })
+      ]);
+      if (Array.isArray(list)) {
+        C.devices.mics = list.filter(d => d.kind === 'audioinput');
+        C.devices.cams = list.filter(d => d.kind === 'videoinput');
+      }
+    } catch {} finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 
   /* ============================== Захват медиа с надёжным fallback ============================== */
@@ -1023,6 +1045,14 @@
     }
 
     await Promise.all([refreshConfs(), refreshDevices()]);
+    if (C.viewedId !== confId) return;
+    if (C.joined && C.activeId === confId && C.room) {
+      C.shellMounted = false;
+      mountActiveShell();
+      patchActiveRoom();
+      updateMiniBar();
+      return;
+    }
     const found = (C.list.active || []).find(r => r.id === confId);
     if (!found) {
       // Завершённая конференция: преподаватель видит отчёт посещаемости + запись,
@@ -1846,6 +1876,9 @@
       C.viewedId = confId;
       C.joined = true;
       C.shellMounted = false;
+      C.sseEverConnected = false;
+      C.sseStartedAt = Date.now();
+      C.lastConnPillKey = '';
       if (isMyMicLocked() && C.micOn) {
         stopStream(C.audioStream);
         C.audioStream = null;
@@ -1941,7 +1974,10 @@
     C.splitRatio = 0;
     C.watchdogTick = 0;
     C.sseConnected = false;
+    C.sseEverConnected = false;
+    C.sseStartedAt = 0;
     C.sseBackoffMs = 1000;
+    C.lastConnPillKey = '';
     C.rejoining = false;
     if (C.sseAbort) { try { C.sseAbort.abort(); } catch {} C.sseAbort = null; }
     if (C.sseTimer) { clearTimeout(C.sseTimer); C.sseTimer = null; }
@@ -2093,6 +2129,7 @@
     if (C.sseTimer) { clearTimeout(C.sseTimer); C.sseTimer = null; }
     const ctrl = new AbortController();
     C.sseAbort = ctrl;
+    if (!C.sseStartedAt) C.sseStartedAt = Date.now();
 
     const url = basePath() + '/api/message/conf/events?id=' + encodeURIComponent(confId);
     fetch(url, {
@@ -2117,6 +2154,7 @@
       }
       if (!res.ok || !res.body) throw new Error('SSE ' + res.status);
       C.sseConnected = true;
+      C.sseEverConnected = true;
       C.sseBackoffMs = 1000;
       patchHeaderAndDock();
       const reader = res.body.getReader();
@@ -2241,6 +2279,7 @@
     if (!C.joined || !C.room) return;
     if (ev === 'connected' && d.room) {
       C.sseConnected = true;
+      C.sseEverConnected = true;
       C.room = d.room;
       const aliveIds = new Set((C.room.participants || []).map(p => p.userId));
       // Если SSE восстановился после временного обрыва >65с и сервер уже убрал нас по таймауту — тихо перерегистрируемся!
@@ -2556,23 +2595,52 @@
     }
   }
 
+  function hasOfferableMedia(entry) {
+    const pc = entry && entry.pc;
+    if (!pc) return false;
+    if (entry.dc || pc.sctp) return true;
+    if (entry.audioSender || entry.camSender || entry.screenSender) return true;
+    if (typeof pc.getTransceivers !== 'function' && typeof pc.getSenders !== 'function') return true;
+    if (typeof pc.getTransceivers === 'function' && (pc.getTransceivers() || []).length > 0) return true;
+    if (typeof pc.getSenders === 'function' && (pc.getSenders() || []).length > 0) return true;
+    return false;
+  }
+
+  function isPeerConnected(entry) {
+    const pc = entry && entry.pc;
+    if (!pc) return false;
+    return pc.connectionState === 'connected'
+      || pc.iceConnectionState === 'connected'
+      || pc.iceConnectionState === 'completed'
+      || Boolean(entry.dc && entry.dc.readyState === 'open');
+  }
+
   function scheduleNegotiation(peerId, entry, forceIceRestart) {
     if (!entry || !entry.pc || entry.pc.signalingState === 'closed') return;
     if (forceIceRestart) entry.pendingIceRestart = true;
     if (entry.negTimer) return;
+    // Вежливый пир при самом первом входе даёт 180 мс инициатору (impolite, владельцу DataChannel) отправить
+    // первый offer — это полностью убирает стартовый glare и лишний второй раунд SDP.
+    const delayMs = (entry.polite && !entry.pendingIceRestart && !entry.pc.remoteDescription && !entry.pc.localDescription) ? 180 : 0;
     entry.negTimer = setTimeout(() => {
       entry.negTimer = null;
       if (!C.joined || C.peers.get(peerId) !== entry) return;
       const restart = Boolean(entry.pendingIceRestart);
       entry.pendingIceRestart = false;
-      negotiatePeer(peerId, entry, restart);
-    }, 0);
+      // Строгая сериализация negotiatePeer и processSignal в единой очереди sigChain:
+      // pc.createOffer() и pc.setRemoteDescription() никогда не выполняются одновременно
+      // (исключает InvalidStateError и внутренний баг Chromium BUNDLE extmap id=1 collision!).
+      entry.sigChain = (entry.sigChain || Promise.resolve())
+        .then(() => negotiatePeer(peerId, entry, restart))
+        .catch(() => {});
+    }, delayMs);
   }
 
   async function negotiatePeer(peerId, entry, forceIceRestart) {
     const pc = entry && entry.pc;
-    if (!pc || pc.signalingState === 'closed') return;
+    if (!C.joined || C.peers.get(peerId) !== entry || !pc || pc.signalingState === 'closed') return;
     if (entry.negTimer) { clearTimeout(entry.negTimer); entry.negTimer = null; }
+    if (!hasOfferableMedia(entry)) return;
     if (entry.makingOffer || pc.signalingState !== 'stable') {
       entry.pendingNegotiation = true;
       if (forceIceRestart) entry.pendingIceRestart = true;
@@ -2585,15 +2653,28 @@
       entry.negotiatedVersion = entry.trackVersion || 0;
       if (typeof pc.createOffer === 'function') {
         const offer = await pc.createOffer(forceIceRestart ? { iceRestart: true } : undefined);
-        const tuned = offer && offer.sdp ? { type: offer.type || 'offer', sdp: enhanceSdpForQuality(offer.sdp) } : offer;
+        if (!C.joined || C.peers.get(peerId) !== entry || pc.signalingState !== 'stable') {
+          entry.pendingNegotiation = true;
+          if (forceIceRestart) entry.pendingIceRestart = true;
+          return;
+        }
+        const tunedSdp = offer && offer.sdp ? enhanceSdpForQuality(offer.sdp) : '';
+        const tuned = (offer && offer.sdp && tunedSdp && tunedSdp !== offer.sdp)
+          ? { type: offer.type || 'offer', sdp: tunedSdp }
+          : offer;
         try {
           await pc.setLocalDescription(tuned);
-        } catch {
-          await pc.setLocalDescription(offer);
+        } catch (sldErr) {
+          if (tuned !== offer && pc.signalingState === 'stable') {
+            await pc.setLocalDescription(offer);
+          } else {
+            throw sldErr;
+          }
         }
       } else {
         await pc.setLocalDescription();
       }
+      if (!C.joined || C.peers.get(peerId) !== entry) return;
       if (pc.localDescription) {
         entry.lastOfferAt = Date.now();
         sendSignal(peerId, 'offer', { sdp: pc.localDescription.sdp, type: pc.localDescription.type }, buildTrackMeta(entry));
@@ -2602,9 +2683,17 @@
       if (typeof console !== 'undefined' && console.warn) {
         console.warn('[KUConf] WebRTC negotiate error:', err && err.message || err);
       }
+      // Самовосстановление при повреждённом SDP/BUNDLE состоянии RTCPeerConnection (например InvalidAccessError)
+      const now = Date.now();
+      if (err && err.name === 'InvalidAccessError' && C.joined && C.peers.get(peerId) === entry && now - (entry.lastRecreateAt || 0) >= 4000) {
+        closePeer(peerId);
+        const fresh = ensurePeer(peerId);
+        if (fresh) fresh.lastRecreateAt = now;
+        return;
+      }
     } finally {
       entry.makingOffer = false;
-      if (pc.signalingState === 'stable' && (entry.pendingNegotiation || entry.pendingIceRestart || (entry.trackVersion || 0) !== (entry.negotiatedVersion || 0))) {
+      if (C.joined && C.peers.get(peerId) === entry && pc.signalingState === 'stable' && (entry.pendingNegotiation || entry.pendingIceRestart || (entry.trackVersion || 0) !== (entry.negotiatedVersion || 0))) {
         const restart = Boolean(entry.pendingIceRestart);
         entry.pendingNegotiation = false;
         entry.pendingIceRestart = false;
@@ -2919,7 +3008,7 @@
     applyEntrySenderParams(entry);
     if (entry.pc.signalingState === 'stable') {
       sendSignal(peerId, 'meta', { ok: true }, buildTrackMeta(entry));
-      if (!entry.makingOffer && (hasUnnegotiatedLocalSender(entry) || C.micOn || C.camOn || C.screenOn)) {
+      if (!entry.makingOffer && (hasUnnegotiatedLocalSender(entry) || (!entry.polite && entry.dc) || C.micOn || C.camOn || C.screenOn)) {
         scheduleNegotiation(peerId, entry, false);
       }
     }
@@ -2966,6 +3055,9 @@
     dc.onmessage = (e) => handlePeerDataMessage(peerId, entry, e && e.data);
     dc.onopen = () => {
       if (!C.joined || entry.dc !== dc || !M || !M.user) return;
+      if (entry.disconnectTimer) { clearTimeout(entry.disconnectTimer); entry.disconnectTimer = null; }
+      entry.disconnectedSince = 0;
+      patchHeaderAndDock();
       if (C.micOn && C.speaking.has(M.user.id) && typeof dc.send === 'function') {
         const curLvl = C.voiceLevels.get(M.user.id) || 0.08;
         C.dcSpkSeq = (C.dcSpkSeq || 0) + 1;
@@ -3043,7 +3135,7 @@
         iceServers: safeIce,
         bundlePolicy: 'max-bundle',
         rtcpMuxPolicy: 'require',
-        iceCandidatePoolSize: 4
+        iceCandidatePoolSize: 1
       });
     } catch {
       pc = new RTCPeerConnection({ iceServers: safeIce });
@@ -3315,6 +3407,14 @@
         entry.ignoreOffer = !polite && offerCollision;
         if (entry.ignoreOffer) return;
 
+        // Если пришёл входящий offer и мы его принимаем — отменяем ещё не стартовавший локальный negTimer,
+        // чтобы после ответа спокойно отправить 1 чистый offer (без glare и без гонок)
+        if (desc.type === 'offer' && entry.negTimer) {
+          clearTimeout(entry.negTimer);
+          entry.negTimer = null;
+          if (!polite || hasOfferableMedia(entry)) entry.pendingNegotiation = true;
+        }
+
         // Если вежливый пир откатил свой offer (glare) — после ответа обязательно пересогласуем свои треки!
         if (polite && offerCollision) entry.pendingNegotiation = true;
 
@@ -3351,15 +3451,24 @@
           syncPeerTracks(entry, sig.from);
           if (typeof pc.createAnswer === 'function') {
             const ans = await pc.createAnswer();
-            const tuned = ans && ans.sdp ? { type: ans.type || 'answer', sdp: enhanceSdpForQuality(ans.sdp) } : ans;
+            if (!C.joined || C.peers.get(sig.from) !== entry || pc.signalingState !== 'have-remote-offer') return;
+            const tunedSdp = ans && ans.sdp ? enhanceSdpForQuality(ans.sdp) : '';
+            const tuned = (ans && ans.sdp && tunedSdp && tunedSdp !== ans.sdp)
+              ? { type: ans.type || 'answer', sdp: tunedSdp }
+              : ans;
             try {
               await pc.setLocalDescription(tuned);
-            } catch {
-              await pc.setLocalDescription(ans);
+            } catch (sldErr) {
+              if (tuned !== ans && pc.signalingState === 'have-remote-offer') {
+                await pc.setLocalDescription(ans);
+              } else {
+                throw sldErr;
+              }
             }
           } else {
             await pc.setLocalDescription();
           }
+          if (!C.joined || C.peers.get(sig.from) !== entry) return;
           if (pc.localDescription) {
             sendSignal(sig.from, 'answer', { sdp: pc.localDescription.sdp, type: pc.localDescription.type }, buildTrackMeta(entry));
           }
@@ -4498,6 +4607,7 @@
         let totalRecv = 0;
         let vidFrames = 0;
         let hasVidIn = false;
+        let hasVidOut = false;
         let bwLimited = false;
         stats.forEach((rep) => {
           if (!rep) return;
@@ -4525,6 +4635,7 @@
                 if (typeof rep.framesDecoded === 'number') vidFrames += rep.framesDecoded;
               }
             } else if (rep.type === 'outbound-rtp' && kind === 'video') {
+              if ((Number(rep.bytesSent) || 0) > 0 || (Number(rep.framesEncoded) || 0) > 0) hasVidOut = true;
               if (rep.qualityLimitationReason === 'bandwidth') bwLimited = true;
             }
           }
@@ -4570,10 +4681,13 @@
             entry.videoFrozen = false;
           }
 
+          // Оцениваем битрейт BWE (availableOutgoingBitrate) ТОЛЬКО когда реально идёт видеопоток:
+          // в аудио/DataChannel-звонках Chromium держит стартовый BWE = 300 кбит/с, что не является плохим сигналом!
+          const videoActive = Boolean(hasVidOut || (hasVidIn && expectVid) || C.camOn || C.screenOn);
           let sampleTier = 'good';
-          if ((rttMs >= 450) || (lossPct >= 8) || (availOutBps > 0 && availOutBps < 320_000)) {
+          if ((rttMs >= 450) || (lossPct >= 8) || (videoActive && availOutBps > 0 && availOutBps < 220_000)) {
             sampleTier = 'poor';
-          } else if ((rttMs >= 220) || (lossPct >= 3.5) || bwLimited || (availOutBps > 0 && availOutBps < 750_000)) {
+          } else if ((rttMs >= 220) || (lossPct >= 3.5) || (videoActive && (bwLimited || (availOutBps > 0 && availOutBps < 650_000)))) {
             sampleTier = 'fair';
           }
           const curTier = entry.netTier || 'good';
@@ -4659,33 +4773,40 @@
       const entry = C.peers.get(p.userId) || ensurePeer(p.userId);
       if (!entry || !entry.pc) continue;
       const pc = entry.pc;
-      const connected = pc.connectionState === 'connected'
-        || pc.iceConnectionState === 'connected'
-        || pc.iceConnectionState === 'completed';
+      const connected = isPeerConnected(entry);
 
       // Восстановление застрявшего соединения (потерянный ранний offer, зависший ICE или glare)
       if (!connected) {
         const ageMs = now - (entry.createdAt || now);
-        const retryThreshold = entry.polite ? 9000 : 6000;
+        const checking = pc.iceConnectionState === 'checking' || pc.connectionState === 'connecting';
+        const retryThreshold = entry.polite ? (checking ? 14000 : 8000) : (checking ? 10000 : 5000);
         if (ageMs >= retryThreshold && now - (entry.lastIceRestartAt || 0) >= 8500) {
-          if (pc.signalingState === 'have-local-offer' && now - (entry.lastOfferAt || entry.createdAt || 0) >= 7000) {
+          if (!hasOfferableMedia(entry)) {
+            // Вежливый пир без треков и без DataChannel не шлёт пустой offer (0 m-lines) — вместо этого просит resync у инициатора
+            entry.lastIceRestartAt = now;
+            sendSignal(p.userId, 'meta', { resync: true }, buildTrackMeta(entry));
+          } else if (pc.signalingState === 'have-local-offer' && now - (entry.lastOfferAt || entry.createdAt || 0) >= 7000) {
             entry.lastIceRestartAt = now;
             entry.iceRestartCount = (entry.iceRestartCount || 0) + 1;
             if (pc.localDescription && entry.iceRestartCount <= 1) {
               entry.lastOfferAt = now;
               sendSignal(p.userId, 'offer', { sdp: pc.localDescription.sdp, type: pc.localDescription.type }, buildTrackMeta(entry));
             } else {
-              try {
-                if (typeof pc.setRemoteDescription === 'function') {
-                  pc.setRemoteDescription({ type: 'rollback' }).then(() => scheduleNegotiation(p.userId, entry, true)).catch(() => {
-                    if (now - (entry.lastRecreateAt || 0) >= 20000) {
-                      closePeer(p.userId);
-                      const fresh = ensurePeer(p.userId);
-                      if (fresh) fresh.lastRecreateAt = now;
-                    }
-                  });
+              entry.sigChain = (entry.sigChain || Promise.resolve()).then(async () => {
+                if (!C.joined || C.peers.get(p.userId) !== entry || pc.signalingState !== 'have-local-offer') return;
+                try {
+                  if (typeof pc.setRemoteDescription === 'function') {
+                    await pc.setRemoteDescription({ type: 'rollback' });
+                    scheduleNegotiation(p.userId, entry, true);
+                  }
+                } catch {
+                  if (now - (entry.lastRecreateAt || 0) >= 18000) {
+                    closePeer(p.userId);
+                    const fresh = ensurePeer(p.userId);
+                    if (fresh) fresh.lastRecreateAt = now;
+                  }
                 }
-              } catch {}
+              }).catch(() => {});
             }
           } else if (pc.signalingState === 'stable') {
             if ((entry.iceRestartCount || 0) >= 2 && ageMs >= 20000 && now - (entry.lastRecreateAt || 0) >= 20000) {
@@ -4714,8 +4835,12 @@
           sendSignal(p.userId, 'offer', { sdp: pc.localDescription.sdp, type: pc.localDescription.type }, buildTrackMeta(entry));
         } else if (typeof pc.setRemoteDescription === 'function') {
           entry.stuckOfferCount = 0;
-          pc.setRemoteDescription({ type: 'rollback' }).then(() => {
-            if (C.joined && C.peers.get(p.userId) === entry) scheduleNegotiation(p.userId, entry, false);
+          entry.sigChain = (entry.sigChain || Promise.resolve()).then(async () => {
+            if (!C.joined || C.peers.get(p.userId) !== entry || pc.signalingState !== 'have-local-offer') return;
+            try {
+              await pc.setRemoteDescription({ type: 'rollback' });
+              if (C.joined && C.peers.get(p.userId) === entry) scheduleNegotiation(p.userId, entry, false);
+            } catch {}
           }).catch(() => {});
         }
       } else if (pc.signalingState === 'stable') {
@@ -4799,6 +4924,11 @@
       } else {
         entry.videoStallSince = 0;
       }
+    }
+    const hNow = getConnectionHealth();
+    const hKey = hNow ? `${hNow.state}:${hNow.actionable ? 1 : 0}` : '';
+    if (hKey !== (C.lastConnPillKey || '')) {
+      patchHeaderAndDock();
     }
   }
 
@@ -5695,8 +5825,12 @@
 
   function getConnectionHealth() {
     if (!C.joined || !C.room) return null;
+    const now = Date.now();
     if (C.sseAbort && C.sseConnected === false) {
-      return { state: 'offline', label: t('Переподключение…'), actionable: true };
+      if (C.sseEverConnected || !C.sseStartedAt || now - C.sseStartedAt >= 2500) {
+        return { state: 'offline', label: t('Переподключение…'), actionable: true };
+      }
+      return { state: 'connecting', label: t('Подключение…'), actionable: false };
     }
     const myId = M && M.user ? M.user.id : '';
     const remotes = (C.room.participants || []).filter(p => p && p.userId && p.userId !== myId);
@@ -5704,15 +5838,19 @@
     let connected = 0;
     let failed = 0;
     let poor = 0;
-    const now = Date.now();
     for (const p of remotes) {
       const e = C.peers.get(p.userId);
       const pc = e && e.pc;
       if (!pc) continue;
-      if (pc.connectionState === 'connected' || pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
+      if (isPeerConnected(e)) {
         connected += 1;
         if (e.netTier === 'poor') poor += 1;
-      } else if (pc.connectionState === 'failed' || pc.iceConnectionState === 'failed' || ((pc.connectionState === 'disconnected' || pc.iceConnectionState === 'disconnected') && e.disconnectedSince && now - e.disconnectedSince >= 5000)) {
+      } else if (
+        pc.connectionState === 'failed'
+        || pc.iceConnectionState === 'failed'
+        || ((pc.connectionState === 'disconnected' || pc.iceConnectionState === 'disconnected') && e.disconnectedSince && now - e.disconnectedSince >= 5000)
+        || (e.createdAt && now - e.createdAt >= 10000)
+      ) {
         failed += 1;
       }
     }
@@ -5731,7 +5869,7 @@
       if (!p || !p.userId || p.userId === myId) continue;
       const e = C.peers.get(p.userId);
       const pc = e && e.pc;
-      const isOk = pc && (pc.connectionState === 'connected' || pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed');
+      const isOk = isPeerConnected(e);
       if (!isOk) {
         closePeer(p.userId);
         ensurePeer(p.userId);
@@ -5765,6 +5903,7 @@
     const isRecLive = Boolean(C.rec.active || r.recordingActive);
     const recStartAt = C.rec.startedAt || r.recordingStartedAt || Date.now();
     const connHealth = getConnectionHealth();
+    C.lastConnPillKey = connHealth ? `${connHealth.state}:${connHealth.actionable ? 1 : 0}` : '';
     const topbar = document.getElementById('cfTopbar');
     if (topbar) {
       topbar.innerHTML = `
@@ -7282,7 +7421,7 @@
     for (const [peerId, entry] of C.peers.entries()) {
       const pc = entry && entry.pc;
       if (!pc || pc.signalingState === 'closed') continue;
-      const isOk = pc.connectionState === 'connected' || pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed';
+      const isOk = isPeerConnected(entry);
       if (!isOk && now - (entry.lastIceRestartAt || 0) >= 3000) {
         entry.lastIceRestartAt = now;
         try { if (typeof pc.restartIce === 'function') pc.restartIce(); } catch {}
