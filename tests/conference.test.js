@@ -4396,3 +4396,274 @@ test('compact FIO pills with disambiguation, focus-mode .cf-in-call space expans
   vm.runInContext(`window.__cfUi.onSseEvent('force_stop_cam', { by: 'Мусина Айгүл Қайратқызы' });`, sandbox);
   assert.equal(vm.runInContext('window.__cfUi.C.camOn', sandbox), false, 'force_stop_cam must turn off student camera');
 });
+
+test('WebRTC quality upgrades: Opus FEC/DTX SDP, H.264/VP9 codec preferences, speaker HD boost, adaptive bitrate, frozen-frame recovery, and large speaker stage', async () => {
+  const vm = require('node:vm');
+  const root = path.join(__dirname, '..');
+  const elements = new Map();
+  const winListeners = new Map();
+  const sentSignals = [];
+  let appliedCamParams = null;
+  let codecPrefsCalls = [];
+  let iceRestarts = 0;
+
+  const makeEl = (tag, id) => {
+    const cls = new Set();
+    const el = {
+      tagName: String(tag || 'div').toUpperCase(),
+      _id: id || '',
+      get id() { return this._id; },
+      set id(v) { if (this._id) elements.delete(this._id); this._id = v; if (v) elements.set(v, this); },
+      _html: '',
+      get innerHTML() { return this._html; },
+      set innerHTML(v) {
+        this._html = String(v);
+        const re = /<(div|header|footer|section|aside|button|video|span|input|select|em|b|small)\b([^>]*)>/gi;
+        let m;
+        while ((m = re.exec(this._html))) {
+          const idM = /\bid="([^"]+)"/.exec(m[2]);
+          if (idM && !elements.has(idM[1])) {
+            const sub = makeEl(m[1], idM[1]);
+            if (/\bhidden\b/.test(m[2])) sub.hidden = true;
+            elements.set(idM[1], sub);
+          }
+        }
+      },
+      textContent: '', value: '', title: '', hidden: false, paused: false, videoWidth: 1280, readyState: 4,
+      dataset: {}, style: {}, children: [],
+      classList: {
+        add(...xs) { xs.forEach(x => cls.add(x)); },
+        remove(...xs) { xs.forEach(x => cls.delete(x)); },
+        toggle(x, f) { const on = f === undefined ? !cls.has(x) : Boolean(f); if (on) cls.add(x); else cls.delete(x); return on; },
+        contains(x) { return cls.has(x); }
+      },
+      get className() { return [...cls].join(' '); },
+      set className(v) { cls.clear(); String(v || '').split(/\s+/).filter(Boolean).forEach(x => cls.add(x)); },
+      setAttribute() {}, remove() {}, focus() {}, play: async () => {}, pause() {},
+      appendChild(ch) { if (ch) { this.children.push(ch); ch.parentNode = this; if (ch.id) elements.set(ch.id, ch); } return ch; },
+      insertBefore(ch) { return this.appendChild(ch); },
+      addEventListener() {},
+      querySelector(sel) {
+        if (sel.startsWith('#')) return elements.get(sel.slice(1)) || null;
+        return null;
+      },
+      querySelectorAll() { return []; }
+    };
+    if (id) elements.set(id, el);
+    return el;
+  };
+
+  const bodyEl = makeEl('body', 'body');
+  makeEl('div', 'main'); makeEl('div', 'app'); makeEl('div', 'list'); makeEl('div', 'km');
+
+  class FakeMediaStream {
+    constructor(tracks = []) { this._tracks = tracks; this.id = 'ms-' + Math.random().toString(36).slice(2, 7); }
+    getTracks() { return this._tracks; }
+    getVideoTracks() { return this._tracks.filter(t => t.kind === 'video'); }
+    getAudioTracks() { return this._tracks.filter(t => t.kind === 'audio'); }
+  }
+
+  let statsMode = 'good';
+  let framesDecodedVal = 120;
+  let lostPackets = 0;
+  let recvPackets = 1000;
+
+  const sandbox = {
+    console, setTimeout, clearTimeout, setInterval: () => 0, clearInterval: () => {},
+    AbortController, TextDecoder, URL, URLSearchParams, MediaStream: FakeMediaStream,
+    CSS: { escape: (s) => String(s) },
+    RTCRtpSender: {
+      getCapabilities(kind) {
+        if (kind !== 'video') return null;
+        return {
+          codecs: [
+            { mimeType: 'video/VP8' }, { mimeType: 'video/rtx' },
+            { mimeType: 'video/VP9' }, { mimeType: 'video/rtx' },
+            { mimeType: 'video/H264' }, { mimeType: 'video/rtx' },
+            { mimeType: 'video/red' }, { mimeType: 'video/ulpfec' }
+          ]
+        };
+      }
+    },
+    fetch: async (url, opts) => {
+      if (String(url).includes('/api/message/conf/signal')) {
+        sentSignals.push(JSON.parse(opts.body));
+      }
+      return { ok: true, json: async () => ({ ok: true }) };
+    },
+    localStorage: { _m: {}, getItem(k) { return this._m[k] || null; }, setItem(k, v) { this._m[k] = String(v); }, removeItem(k) { delete this._m[k]; } },
+    sessionStorage: { _m: {}, getItem(k) { return this._m[k] || null; }, setItem(k, v) { this._m[k] = String(v); } },
+    navigator: { mediaDevices: null },
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    location: { origin: 'http://127.0.0.1:3000', hostname: '127.0.0.1', pathname: '/ku-message/', href: 'http://127.0.0.1:3000/ku-message/', hash: '#/conf/c_q' },
+    history: { replaceState() {} },
+    document: {
+      title: '', visibilityState: 'visible', activeElement: null,
+      documentElement: { dataset: {}, lang: 'ru' },
+      body: bodyEl,
+      createElement: (tag) => makeEl(tag),
+      getElementById: (id) => elements.get(id) || null,
+      querySelector: () => null, querySelectorAll: () => [],
+      addEventListener() {}, removeEventListener() {}
+    },
+    addEventListener(ev, fn) {
+      if (!winListeners.has(ev)) winListeners.set(ev, []);
+      winListeners.get(ev).push(fn);
+    },
+    removeEventListener() {}
+  };
+  sandbox.window = sandbox; sandbox.self = sandbox;
+  vm.createContext(sandbox);
+  for (const rel of ['public/i18n.js', 'ku-message/core.js']) {
+    vm.runInContext(fs.readFileSync(path.join(root, rel), 'utf8'), sandbox, { filename: rel });
+  }
+  const confCode = fs.readFileSync(path.join(root, 'ku-message/conference.js'), 'utf8')
+    .replace('window.KUConf = {', 'window.__cfQ = { C, enhanceSdpForQuality, applyVideoCodecPreferences, computeCamEncoding, computeScreenEncoding, applyCamSenderParams, pollPeerAudioStats, checkStalledMedia, getConnectionHealth, handleNetworkRecovery, mountActiveShell, patchActiveRoom, updateStageSpeakerBadge, syncMediaElements };\n  window.KUConf = {');
+  vm.runInContext(confCode, sandbox, { filename: 'ku-message/conference.js' });
+
+  // 1. Opus SDP enhancement adds FEC, DTX, minptime, maxaveragebitrate without duplicating
+  const rawSdp = [
+    'v=0',
+    'm=audio 9 UDP/TLS/RTP/SAVPF 111',
+    'a=rtpmap:111 opus/48000/2',
+    'a=fmtp:111 minptime=10;stereo=0'
+  ].join('\r\n');
+  const tunedSdp = vm.runInContext(`window.__cfQ.enhanceSdpForQuality(${JSON.stringify(rawSdp)})`, sandbox);
+  assert.match(tunedSdp, /a=fmtp:111[^\r\n]*useinbandfec=1/, 'Opus SDP must enable in-band FEC');
+  assert.match(tunedSdp, /a=fmtp:111[^\r\n]*usedtx=1/, 'Opus SDP must enable DTX');
+  assert.match(tunedSdp, /a=fmtp:111[^\r\n]*maxaveragebitrate=48000/, 'Opus SDP must cap voice bitrate cleanly');
+  assert.equal((tunedSdp.match(/minptime=/g) || []).length, 1, 'existing minptime param must not be duplicated');
+
+  // 2. Codec preferences: H.264 first for camera, VP9 first for screen, preserving all codecs & RTX/RED/ULPFEC
+  const camSenderObj = { id: 'cam-s' };
+  const scrSenderObj = { id: 'scr-s' };
+  const fakePcForCodecs = {
+    getTransceivers: () => [
+      { sender: camSenderObj, setCodecPreferences: (list) => codecPrefsCalls.push({ role: 'cam', mimes: list.map(c => c.mimeType) }) },
+      { sender: scrSenderObj, setCodecPreferences: (list) => codecPrefsCalls.push({ role: 'screen', mimes: list.map(c => c.mimeType) }) }
+    ]
+  };
+  sandbox.__fakePcForCodecs = fakePcForCodecs;
+  sandbox.__camSenderObj = camSenderObj;
+  sandbox.__scrSenderObj = scrSenderObj;
+  vm.runInContext(`
+    window.__cfQ.applyVideoCodecPreferences(window.__fakePcForCodecs, window.__camSenderObj, 'cam');
+    window.__cfQ.applyVideoCodecPreferences(window.__fakePcForCodecs, window.__scrSenderObj, 'screen');
+  `, sandbox);
+  assert.equal(codecPrefsCalls.length, 2);
+  assert.equal(codecPrefsCalls[0].mimes[0], 'video/H264', 'camera must prefer hardware H.264 first');
+  assert.equal(codecPrefsCalls[0].mimes[1], 'video/rtx', 'camera must keep RTX paired right after H.264');
+  assert.equal(codecPrefsCalls[0].mimes.length, 8, 'camera codec prefs must preserve every codec and FEC entry');
+  assert.equal(codecPrefsCalls[1].mimes[0], 'video/VP9', 'screen share must prefer VP9 first for crisp text/slides');
+  assert.equal(codecPrefsCalls[1].mimes.length, 8, 'screen codec prefs must preserve every codec');
+
+  // 3. Active speaker HD camera boost vs standard 3-peer / 6-peer camera clarity & poor-network adaptation
+  const enc = vm.runInContext(`({
+    base3: window.__cfQ.computeCamEncoding(3, false, { prioritySpeaker: false, netTier: 'good' }),
+    spk3: window.__cfQ.computeCamEncoding(3, false, { prioritySpeaker: true, netTier: 'good' }),
+    spk6: window.__cfQ.computeCamEncoding(6, false, { prioritySpeaker: true, netTier: 'good' }),
+    poor3: window.__cfQ.computeCamEncoding(3, false, { prioritySpeaker: false, netTier: 'poor' }),
+    scrPoor: window.__cfQ.computeScreenEncoding(null, 2, { netTier: 'poor' })
+  })`, sandbox);
+  assert.equal(enc.base3.scaleResolutionDownBy, 1.0, '3-peer cameras must stay crisp 720p (1.0x)');
+  assert.equal(enc.base3.maxFramerate, 30, '3-peer cameras must run smoothly at 30 fps');
+  assert.ok(enc.spk3.maxBitrate > enc.base3.maxBitrate, 'active speaker must receive higher camera bitrate');
+  assert.equal(enc.spk6.scaleResolutionDownBy, 1.0, 'active speaker in 6-peer call must stay full 720p on main stage');
+  assert.ok(enc.poor3.maxBitrate < enc.base3.maxBitrate, 'poor network tier must step down camera bitrate to protect voice');
+  assert.ok(enc.scrPoor.maxFramerate <= 10, 'poor network tier must cap screen fps smoothly');
+
+  // 4. Live stats telemetry -> poor tier detection -> adaptive sender params -> degraded pill -> frozen frame recovery -> online ICE restart
+  const fakeCamSender = {
+    getParameters: () => ({ encodings: [{}] }),
+    setParameters: async (p) => { appliedCamParams = p; }
+  };
+  const fakePeerPc = {
+    signalingState: 'stable',
+    connectionState: 'connected',
+    iceConnectionState: 'connected',
+    restartIce() { iceRestarts += 1; },
+    setLocalDescription: async () => {},
+    getStats: async () => {
+      const m = new Map();
+      if (statsMode === 'poor') {
+        lostPackets += 40;
+        recvPackets += 160;
+        m.set('cp', { type: 'candidate-pair', state: 'succeeded', nominated: true, currentRoundTripTime: 0.58 });
+        m.set('inA', { type: 'inbound-rtp', kind: 'audio', packetsLost: lostPackets, packetsReceived: recvPackets });
+        m.set('inV', { type: 'inbound-rtp', kind: 'video', framesDecoded: framesDecodedVal, packetsLost: 0, packetsReceived: 50 });
+      } else {
+        recvPackets += 200;
+        m.set('cp', { type: 'candidate-pair', state: 'succeeded', nominated: true, currentRoundTripTime: 0.04 });
+        m.set('inA', { type: 'inbound-rtp', kind: 'audio', packetsLost: lostPackets, packetsReceived: recvPackets });
+        m.set('inV', { type: 'inbound-rtp', kind: 'video', framesDecoded: framesDecodedVal, packetsLost: 0, packetsReceived: 100 });
+      }
+      return m;
+    }
+  };
+  sandbox.__fakePeerPc = fakePeerPc;
+  sandbox.__fakeCamSender = fakeCamSender;
+  vm.runInContext(`
+    M.token = 'tok';
+    M.user = { id: 'tch_1', fio: 'Мусина Айгүл Қайратқызы', role: 'teacher' };
+    window.__cfQ.C.joined = true;
+    window.__cfQ.C.sseConnected = true;
+    window.__cfQ.C.activeId = 'c_q';
+    window.__cfQ.C.viewedId = 'c_q';
+    window.__cfQ.C.prefs.viewMode = 'speaker';
+    window.__cfQ.C.camOn = true;
+    window.__cfQ.C.room = {
+      id: 'c_q', title: 'Качество', subjectTitle: 'Предмет', teacherId: 'tch_1',
+      mode: 'video', status: 'live', createdAt: Date.now() - 2000, participantCount: 2,
+      participants: [
+        { userId: 'tch_1', fio: 'Мусина Айгүл Қайратқызы', role: 'teacher', micOn: true, camOn: true, screenOn: false, handRaised: false, joinedAt: 1 },
+        { userId: 'stu_1', fio: 'Жүнісов Әлихан Нұрланұлы', role: 'student', group: 'ИСУ2026-1', micOn: true, camOn: true, screenOn: false, handRaised: false, joinedAt: 2 }
+      ]
+    };
+    window.__cfQ.C.peers.set('stu_1', {
+      pc: window.__fakePeerPc, polite: false, camSender: window.__fakeCamSender,
+      remoteTracks: new Map(), remoteTrackKinds: {}, remoteStreamKinds: {}, remoteMidKinds: {},
+      netTier: 'good', netStats: { rttMs: 0, lossPct: 0, prevLost: 0, prevRecv: 0, badTicks: 0, goodTicks: 0 },
+      videoFrames: { count: 120, at: Date.now() - 6000 }, videoFrozen: false, lastNetStatsAt: 0
+    });
+    window.__cfQ.C.remoteCam.set('stu_1', new MediaStream([{ id: 'rc-1', kind: 'video', readyState: 'live', muted: false }]));
+    window.__cfQ.mountActiveShell();
+    window.__cfQ.patchActiveRoom();
+  `, sandbox);
+
+  statsMode = 'poor';
+  vm.runInContext(`window.__cfQ.pollPeerAudioStats(Date.now());`, sandbox);
+  await new Promise(r => setTimeout(r, 15));
+  vm.runInContext(`window.__cfQ.pollPeerAudioStats(Date.now() + 2500);`, sandbox);
+  await new Promise(r => setTimeout(r, 15));
+
+  assert.equal(vm.runInContext('window.__cfQ.C.peers.get("stu_1").netTier', sandbox), 'poor', '2 consecutive poor getStats samples must trigger poor netTier');
+  assert.ok(appliedCamParams && appliedCamParams.encodings[0].maxBitrate < 800_000, 'poor netTier must adapt camera sender bitrate down');
+  assert.equal(vm.runInContext('window.__cfQ.getConnectionHealth().state', sandbox), 'degraded', 'poor peer must show degraded connection pill');
+  assert.equal(vm.runInContext('window.__cfQ.C.peers.get("stu_1").videoFrozen', sandbox), true, 'unchanged framesDecoded for >4.5s must flag videoFrozen');
+
+  const sigBefore = sentSignals.length;
+  vm.runInContext(`
+    const now = Date.now();
+    window.__cfQ.checkStalledMedia(now);
+    window.__cfQ.checkStalledMedia(now + 3000);
+  `, sandbox);
+  await new Promise(r => setTimeout(r, 20));
+  assert.ok(sentSignals.slice(sigBefore).some(s => s.type === 'meta' && s.data && s.data.resync === true), 'checkStalledMedia must send resync when remote video frames freeze');
+
+  // Online event recovery triggers restartIce on disconnected peer
+  fakePeerPc.connectionState = 'disconnected';
+  fakePeerPc.iceConnectionState = 'disconnected';
+  vm.runInContext(`window.__cfQ.handleNetworkRecovery();`, sandbox);
+  assert.equal(iceRestarts, 1, 'network recovery must trigger restartIce on disconnected peer');
+
+  // 5. Speaker View visual polish: animated equalizer badge + wide ~72–84% stage CSS
+  vm.runInContext(`
+    window.__cfQ.C.speaking.add('stu_1');
+    window.__cfQ.updateStageSpeakerBadge(window.__cfQ.C.room.participants[1], false);
+  `, sandbox);
+  assert.match(elements.get('cfStageBadge').innerHTML, /class="cf-eq"/, 'speaking stage participant must display live animated equalizer');
+
+  const cssSrc = fs.readFileSync(path.join(root, 'ku-message/style.css'), 'utf8');
+  assert.match(cssSrc, /\.cf-stage-body\.with-stage\s+\.cf-stage\s*\{[^}]*clamp\(72%,\s*calc\(100%\s*-\s*240px\),\s*84%\)/, 'Speaker View stage must occupy the dominant 72–84% portion of the screen');
+  vm.runInContext(`window.__cfQ.C.joined = false;`, sandbox);
+});

@@ -813,7 +813,7 @@ function createConferences(ctx) {
     return summary;
   }
 
-  // Пинг SSE и очистка «подвисших» участников без активного потока
+  // Пинг SSE каждые 12с держит соединение через прокси стабильным и очищает «подвисших» участников
   const timer = setInterval(() => {
     const now = Date.now();
     for (const c of [...streams]) {
@@ -834,7 +834,7 @@ function createConferences(ctx) {
         }
       }
     }
-  }, 15_000);
+  }, 12_000);
   timer.unref();
 
   async function handle(p, req, res, u, body, url) {
@@ -1064,12 +1064,12 @@ function createConferences(ctx) {
 
       broadcast(r.id, existing ? 'peer_state' : 'peer_joined', {
         confId: r.id,
-        peer: peerPublic(peer),
+        peer: peerPublic(peer, r),
         participantCount: r.peers.size
       }, c => c.userId !== u.id);
       if (notifyUsers) notifyUsers(audienceIds(r), 'conf_update', { id: r.id, participantCount: r.peers.size });
 
-      return ok(res, { room: roomFull(r, u), self: peerPublic(peer) });
+      return ok(res, { room: roomFull(r, u), self: peerPublic(peer, r) });
     }
 
     // --- Выход из конференции ---
@@ -1120,7 +1120,7 @@ function createConferences(ctx) {
             if (other.userId !== u.id && other.screenOn) {
               other.screenOn = false;
               broadcast(r.id, 'force_stop_screen', { confId: r.id, by: u.fio }, c => c.userId === other.userId);
-              broadcast(r.id, 'peer_state', { confId: r.id, peer: peerPublic(other) });
+              broadcast(r.id, 'peer_state', { confId: r.id, peer: peerPublic(other, r) });
             }
           }
           if (att) att.hadScreen = true;
@@ -1128,8 +1128,8 @@ function createConferences(ctx) {
         peer.screenOn = body.screenOn;
       }
       peer.lastSeen = Date.now();
-      broadcast(r.id, 'peer_state', { confId: r.id, peer: peerPublic(peer) });
-      return ok(res, { self: peerPublic(peer) });
+      broadcast(r.id, 'peer_state', { confId: r.id, peer: peerPublic(peer, r) });
+      return ok(res, { self: peerPublic(peer, r) });
     }
 
     // --- Модерация конференции преподавателем (права экрана, выключение микрофонов) ---
@@ -1153,7 +1153,7 @@ function createConferences(ctx) {
             if (peer.userId !== r.teacherId && peer.screenOn && !r.screenAllowedIds.has(peer.userId)) {
               peer.screenOn = false;
               broadcast(r.id, 'force_stop_screen', { confId: r.id, by: u.fio }, c => c.userId === peer.userId);
-              broadcast(r.id, 'peer_state', { confId: r.id, peer: peerPublic(peer) });
+              broadcast(r.id, 'peer_state', { confId: r.id, peer: peerPublic(peer, r) });
             }
           }
         }
@@ -1171,7 +1171,7 @@ function createConferences(ctx) {
         if (peer && peer.screenOn) {
           peer.screenOn = false;
           broadcast(r.id, 'force_stop_screen', { confId: r.id, by: u.fio }, c => c.userId === targetId);
-          broadcast(r.id, 'peer_state', { confId: r.id, peer: peerPublic(peer) });
+          broadcast(r.id, 'peer_state', { confId: r.id, peer: peerPublic(peer, r) });
         }
       } else if (action === 'mute_user') {
         if (!targetId) return bad(res, 400, 'Укажите участника');
@@ -1179,7 +1179,7 @@ function createConferences(ctx) {
         if (peer && peer.userId !== r.teacherId) {
           peer.micOn = false;
           broadcast(r.id, 'force_mute', { confId: r.id, by: u.fio, locked: false }, c => c.userId === targetId);
-          broadcast(r.id, 'peer_state', { confId: r.id, peer: peerPublic(peer) });
+          broadcast(r.id, 'peer_state', { confId: r.id, peer: peerPublic(peer, r) });
         }
       } else if (action === 'lock_mic') {
         if (!targetId) return bad(res, 400, 'Укажите участника');
@@ -1189,12 +1189,14 @@ function createConferences(ctx) {
         if (peer) {
           peer.micOn = false;
           broadcast(r.id, 'force_mute', { confId: r.id, by: u.fio, locked: true }, c => c.userId === targetId);
-          broadcast(r.id, 'peer_state', { confId: r.id, peer: peerPublic(peer) });
+          broadcast(r.id, 'peer_state', { confId: r.id, peer: peerPublic(peer, r) });
         }
       } else if (action === 'unlock_mic') {
         if (!targetId) return bad(res, 400, 'Укажите участника');
         r.micBlockedIds.delete(targetId);
         broadcast(r.id, 'mic_unlocked', { confId: r.id, by: u.fio }, c => c.userId === targetId);
+        const peer = r.peers.get(targetId);
+        if (peer) broadcast(r.id, 'peer_state', { confId: r.id, peer: peerPublic(peer, r) });
       } else if (action === 'request_unmute') {
         if (!targetId) return bad(res, 400, 'Укажите участника');
         if (targetId === r.teacherId) return bad(res, 400, 'Некорректное действие для организатора');
@@ -1209,14 +1211,14 @@ function createConferences(ctx) {
         if (peer && peer.camOn) {
           peer.camOn = false;
           broadcast(r.id, 'force_stop_cam', { confId: r.id, by: u.fio }, c => c.userId === targetId);
-          broadcast(r.id, 'peer_state', { confId: r.id, peer: peerPublic(peer) });
+          broadcast(r.id, 'peer_state', { confId: r.id, peer: peerPublic(peer, r) });
         }
       } else if (action === 'mute_all') {
         for (const peer of r.peers.values()) {
           if (peer.userId !== r.teacherId && peer.micOn) {
             peer.micOn = false;
             broadcast(r.id, 'force_mute', { confId: r.id, by: u.fio, locked: false }, c => c.userId === peer.userId);
-            broadcast(r.id, 'peer_state', { confId: r.id, peer: peerPublic(peer) });
+            broadcast(r.id, 'peer_state', { confId: r.id, peer: peerPublic(peer, r) });
           }
         }
       } else if (action === 'lower_hand') {
@@ -1225,7 +1227,7 @@ function createConferences(ctx) {
           peer.handRaised = false;
           peer.handRaisedAt = 0;
           broadcast(r.id, 'force_lower_hand', { confId: r.id, by: u.fio }, c => c.userId === targetId);
-          broadcast(r.id, 'peer_state', { confId: r.id, peer: peerPublic(peer) });
+          broadcast(r.id, 'peer_state', { confId: r.id, peer: peerPublic(peer, r) });
         }
       } else if (action === 'lower_all_hands') {
         for (const peer of r.peers.values()) {
@@ -1233,7 +1235,7 @@ function createConferences(ctx) {
             peer.handRaised = false;
             peer.handRaisedAt = 0;
             broadcast(r.id, 'force_lower_hand', { confId: r.id, by: u.fio }, c => c.userId === peer.userId);
-            broadcast(r.id, 'peer_state', { confId: r.id, peer: peerPublic(peer) });
+            broadcast(r.id, 'peer_state', { confId: r.id, peer: peerPublic(peer, r) });
           }
         }
       } else if (action === 'set_recording') {

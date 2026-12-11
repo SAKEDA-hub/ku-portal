@@ -18,9 +18,9 @@
   const PREFS_KEY = 'ku_conf_prefs_v1';
   const PIP_POS_KEY = 'ku_conf_pip_pos';
   const SCREEN_QUALITY_PRESETS = {
-    max: { label: 'Максимум (до 4K, 60 fps)', maxWidth: 3840, maxHeight: 2160, idealWidth: 2560, idealHeight: 1440, idealFps: 30, maxFps: 60, bitrate: 4_500_000, totalBudget: 6_000_000, minPeerBitrate: 600_000 },
-    high: { label: 'Высокое (1080p, 30 fps)', maxWidth: 1920, maxHeight: 1080, idealWidth: 1920, idealHeight: 1080, idealFps: 24, maxFps: 30, bitrate: 2_800_000, totalBudget: 4_200_000, minPeerBitrate: 500_000 },
-    balanced: { label: 'Эконом (720p, 24 fps)', maxWidth: 1280, maxHeight: 720, idealWidth: 1280, idealHeight: 720, idealFps: 15, maxFps: 20, bitrate: 1_500_000, totalBudget: 2_400_000, minPeerBitrate: 350_000 }
+    max: { label: 'Максимум (до 4K, 60 fps)', maxWidth: 3840, maxHeight: 2160, idealWidth: 2560, idealHeight: 1440, idealFps: 30, maxFps: 60, bitrate: 4_500_000, totalBudget: 6_500_000, minPeerBitrate: 700_000 },
+    high: { label: 'Высокое (1080p, 30 fps)', maxWidth: 1920, maxHeight: 1080, idealWidth: 1920, idealHeight: 1080, idealFps: 30, maxFps: 30, bitrate: 2_800_000, totalBudget: 4_800_000, minPeerBitrate: 550_000 },
+    balanced: { label: 'Эконом (720p, 24 fps)', maxWidth: 1280, maxHeight: 720, idealWidth: 1280, idealHeight: 720, idealFps: 20, maxFps: 24, bitrate: 1_600_000, totalBudget: 2_600_000, minPeerBitrate: 400_000 }
   };
   const REC_QUALITY_PRESETS = {
     compact: { label: 'Эконом (720p, 10 fps · ~3 МБ/мин)', width: 1280, height: 720, fps: 10, videoBitrate: 450_000, fallbackBitrates: [350_000], audioBitrate: 32_000 },
@@ -67,6 +67,8 @@
     activeSpeakerId: '',
     lastSpeakerId: '',
     liveTalkerId: '',
+    lastSpeakerBoostState: false,
+    lastSpeakerRebalanceAt: 0,
     audioStream: null,
     camStream: null,
     screenStream: null,
@@ -230,46 +232,171 @@
     return Math.max(1, C.peers.size);
   }
 
-  function computeCamEncoding(peerCount, screenActive) {
-    const n = Math.max(1, Number(peerCount) || 1);
-    const scr = Boolean(screenActive);
-    if (n === 1) {
-      return scr
-        ? { maxBitrate: 450_000, maxFramerate: 18, scaleResolutionDownBy: 1.5, degradationPreference: 'balanced' }
-        : { maxBitrate: 1_100_000, maxFramerate: 24, scaleResolutionDownBy: 1.0, degradationPreference: 'balanced' };
-    }
-    if (n <= 3) {
-      return scr
-        ? { maxBitrate: 300_000, maxFramerate: 15, scaleResolutionDownBy: 2.0, degradationPreference: 'balanced' }
-        : { maxBitrate: 550_000, maxFramerate: 24, scaleResolutionDownBy: 1.5, degradationPreference: 'balanced' };
-    }
-    if (n <= 6) {
-      return scr
-        ? { maxBitrate: 200_000, maxFramerate: 12, scaleResolutionDownBy: 2.5, degradationPreference: 'balanced' }
-        : { maxBitrate: 320_000, maxFramerate: 18, scaleResolutionDownBy: 2.0, degradationPreference: 'balanced' };
-    }
-    return scr
-      ? { maxBitrate: 140_000, maxFramerate: 10, scaleResolutionDownBy: 3.0, degradationPreference: 'balanced' }
-      : { maxBitrate: 180_000, maxFramerate: 15, scaleResolutionDownBy: 2.5, degradationPreference: 'balanced' };
+  function isLocalPrioritySpeaker() {
+    const myId = M && M.user ? M.user.id : '';
+    if (!myId) return false;
+    return Boolean(C.speaking.has(myId) || C.activeSpeakerId === myId);
   }
 
-  function computeScreenEncoding(preset, peerCount) {
+  // Настройка SDP для лучшего качества голоса в любых сетях: Opus In-Band FEC (восстановление потерянных пакетов),
+  // DTX (экономия трафика в тишине в пользу видео) и минимальная задержка пакетизации (10 мс).
+  function enhanceSdpForQuality(sdp) {
+    if (typeof sdp !== 'string' || !sdp) return sdp;
+    const eol = sdp.includes('\r\n') ? '\r\n' : '\n';
+    const lines = sdp.split(/\r?\n/);
+    let opusPt = '';
+    for (const line of lines) {
+      const m = /^a=rtpmap:(\d+)\s+opus\/48000(?:\/2)?/i.exec(line);
+      if (m) { opusPt = m[1]; break; }
+    }
+    if (!opusPt) return sdp;
+    const desired = [
+      ['useinbandfec', '1'],
+      ['usedtx', '1'],
+      ['minptime', '10'],
+      ['maxaveragebitrate', '48000']
+    ];
+    const fmtpPrefix = `a=fmtp:${opusPt} `;
+    let foundFmtp = false;
+    for (let i = 0; i < lines.length; i++) {
+      if (lines[i].startsWith(fmtpPrefix)) {
+        foundFmtp = true;
+        let params = lines[i].slice(fmtpPrefix.length).trim();
+        for (const [k, v] of desired) {
+          if (!new RegExp(`(?:^|;\\s*)${k}=`, 'i').test(params)) {
+            params = params ? `${params};${k}=${v}` : `${k}=${v}`;
+          }
+        }
+        lines[i] = fmtpPrefix + params;
+        break;
+      }
+    }
+    if (!foundFmtp) {
+      const rtpmapIdx = lines.findIndex(l => l.startsWith(`a=rtpmap:${opusPt} `));
+      if (rtpmapIdx >= 0) {
+        lines.splice(rtpmapIdx + 1, 0, fmtpPrefix + desired.map(([k, v]) => `${k}=${v}`).join(';'));
+      }
+    }
+    return lines.join(eol);
+  }
+
+  // Предпочтение видеокодеков с сохранением ВСЕХ кодеков и RTX/RED/ULPFEC (никогда не ломает кросс-браузерность):
+  // - камера: аппаратный H.264 -> VP9 -> VP8 (быстро, чётко, низкая нагрузка на CPU/батарею)
+  // - экран: VP9 -> H.264 -> VP8 (кристально чёткий текст, код и презентации при меньшем битрейте)
+  function applyVideoCodecPreferences(pc, sender, role) {
+    if (!pc || !sender || typeof pc.getTransceivers !== 'function') return false;
+    if (typeof RTCRtpSender === 'undefined' || !RTCRtpSender || typeof RTCRtpSender.getCapabilities !== 'function') return false;
+    const tx = (pc.getTransceivers() || []).find(t => t && t.sender === sender);
+    if (!tx || typeof tx.setCodecPreferences !== 'function') return false;
+    try {
+      const caps = RTCRtpSender.getCapabilities('video');
+      const codecs = caps && Array.isArray(caps.codecs) ? caps.codecs : [];
+      if (!codecs.length) return false;
+      const order = role === 'screen'
+        ? ['video/vp9', 'video/h264', 'video/vp8']
+        : ['video/h264', 'video/vp9', 'video/vp8'];
+      const picked = [];
+      const used = new Set();
+      const addWithRtx = (mime) => {
+        for (let i = 0; i < codecs.length; i++) {
+          if (used.has(i)) continue;
+          const c = codecs[i];
+          if (!c || String(c.mimeType || '').toLowerCase() !== mime) continue;
+          used.add(i);
+          picked.push(c);
+          // Сохраняем связанный RTX сразу после основного кодека для мгновенной повторной передачи потерянных видеопакетов (NACK)
+          if (i + 1 < codecs.length && !used.has(i + 1) && String(codecs[i + 1].mimeType || '').toLowerCase() === 'video/rtx') {
+            used.add(i + 1);
+            picked.push(codecs[i + 1]);
+          }
+        }
+      };
+      for (const m of order) addWithRtx(m);
+      for (let i = 0; i < codecs.length; i++) {
+        if (!used.has(i)) picked.push(codecs[i]);
+      }
+      if (picked.length) {
+        tx.setCodecPreferences(picked);
+        return true;
+      }
+    } catch {}
+    return false;
+  }
+
+  function computeCamEncoding(peerCount, screenActive, opts) {
+    const n = Math.max(1, Number(peerCount) || 1);
+    const scr = Boolean(screenActive);
+    const boost = Boolean(opts && opts.prioritySpeaker && !scr);
+    const tier = (opts && opts.netTier) || 'good';
+    const netMul = tier === 'poor' ? 0.52 : tier === 'fair' ? 0.76 : 1.0;
+
+    if (scr) {
+      if (n === 1) {
+        return { maxBitrate: Math.round(450_000 * netMul), maxFramerate: tier === 'poor' ? 12 : 18, scaleResolutionDownBy: 1.5, degradationPreference: 'balanced' };
+      }
+      if (n <= 3) {
+        return { maxBitrate: Math.round(300_000 * netMul), maxFramerate: tier === 'poor' ? 10 : 15, scaleResolutionDownBy: 2.0, degradationPreference: 'balanced' };
+      }
+      if (n <= 6) {
+        return { maxBitrate: Math.round(200_000 * netMul), maxFramerate: tier === 'poor' ? 8 : 12, scaleResolutionDownBy: 2.5, degradationPreference: 'balanced' };
+      }
+      return { maxBitrate: Math.round(140_000 * netMul), maxFramerate: 10, scaleResolutionDownBy: 3.0, degradationPreference: 'balanced' };
+    }
+
+    if (n === 1) {
+      return {
+        maxBitrate: Math.max(220_000, Math.round((boost ? 1_650_000 : 1_100_000) * netMul)),
+        maxFramerate: tier === 'poor' ? 20 : 30,
+        scaleResolutionDownBy: tier === 'poor' ? 1.5 : 1.0,
+        degradationPreference: 'balanced'
+      };
+    }
+    if (n <= 3) {
+      return {
+        maxBitrate: Math.max(200_000, Math.round((boost ? 1_150_000 : 850_000) * netMul)),
+        maxFramerate: tier === 'poor' ? 18 : 30,
+        scaleResolutionDownBy: tier === 'poor' ? 1.5 : 1.0,
+        degradationPreference: 'balanced'
+      };
+    }
+    if (n <= 6) {
+      return {
+        maxBitrate: Math.max(180_000, Math.round((boost ? 760_000 : 520_000) * netMul)),
+        maxFramerate: tier === 'poor' ? 15 : 24,
+        scaleResolutionDownBy: boost ? (tier === 'poor' ? 1.5 : 1.0) : (tier === 'poor' ? 1.75 : 1.25),
+        degradationPreference: 'balanced'
+      };
+    }
+    return {
+      maxBitrate: Math.max(140_000, Math.round((boost ? 480_000 : 300_000) * netMul)),
+      maxFramerate: tier === 'poor' ? 12 : 20,
+      scaleResolutionDownBy: boost ? 1.25 : (tier === 'poor' ? 2.0 : 1.5),
+      degradationPreference: 'balanced'
+    };
+  }
+
+  function computeScreenEncoding(preset, peerCount, opts) {
     const p = preset || SCREEN_QUALITY_PRESETS.high;
     const n = Math.max(1, Number(peerCount) || 1);
+    const tier = (opts && opts.netTier) || 'good';
+    const netMul = tier === 'poor' ? 0.55 : tier === 'fair' ? 0.78 : 1.0;
     const totalBudget = p.totalBudget || p.bitrate;
     const minPeer = p.minPeerBitrate || 400_000;
-    const maxBitrate = Math.max(minPeer, Math.min(p.bitrate, Math.round(totalBudget / n)));
-    const maxFramerate = n === 1
+    const rawBitrate = Math.max(minPeer, Math.min(p.bitrate, Math.round(totalBudget / n)));
+    const maxBitrate = Math.max(320_000, Math.round(rawBitrate * netMul));
+    let maxFramerate = n === 1
       ? p.maxFps
       : n === 2
         ? Math.min(p.maxFps, p.idealFps)
         : n <= 4
           ? Math.min(p.idealFps, 15)
           : Math.min(p.idealFps, 12);
-    const scaleResolutionDownBy = n >= 7 ? 1.5 : 1.0;
-    // При 1–3 собеседниках держим строгое нативное разрешение (чёткий текст/код);
-    // при большей аудитории в P2P-сетке позволяем balanced-адаптацию, чтобы демка не падала до 1 fps.
-    const degradationPreference = n <= 3 ? 'maintain-resolution' : 'balanced';
+    if (tier === 'poor') maxFramerate = Math.min(maxFramerate, 10);
+    else if (tier === 'fair') maxFramerate = Math.min(maxFramerate, 15);
+    const scaleResolutionDownBy = (n >= 7 || (tier === 'poor' && n >= 3)) ? 1.5 : 1.0;
+    // При 1–3 собеседниках и хорошей сети держим строгое нативное разрешение (чёткий текст/код);
+    // при большей аудитории или просадке сети позволяем balanced-адаптацию без подвисаний.
+    const degradationPreference = (n <= 3 && tier !== 'poor') ? 'maintain-resolution' : 'balanced';
     return { maxBitrate, maxFramerate, scaleResolutionDownBy, degradationPreference };
   }
 
@@ -306,26 +433,33 @@
     } catch {}
   }
 
-  function applyCamSenderParams(sender, peerCountOverride) {
+  function applyCamSenderParams(sender, peerCountOverride, opts) {
     if (!sender || typeof sender.getParameters !== 'function') return;
-    const cfg = computeCamEncoding(peerCountOverride || activePeerCount(), C.screenOn);
+    const prioritySpeaker = Boolean(opts && typeof opts.prioritySpeaker === 'boolean' ? opts.prioritySpeaker : isLocalPrioritySpeaker());
+    const cfg = computeCamEncoding(peerCountOverride || activePeerCount(), C.screenOn, {
+      prioritySpeaker,
+      netTier: opts && opts.netTier
+    });
     try {
       const params = sender.getParameters();
       if (!params.encodings || !params.encodings.length) params.encodings = [{}];
       params.encodings[0].maxBitrate = cfg.maxBitrate;
       params.encodings[0].maxFramerate = cfg.maxFramerate;
       params.encodings[0].scaleResolutionDownBy = cfg.scaleResolutionDownBy;
-      params.encodings[0].priority = C.screenOn ? 'low' : 'medium';
-      params.encodings[0].networkPriority = C.screenOn ? 'low' : 'medium';
+      const prio = C.screenOn ? 'low' : (prioritySpeaker ? 'high' : 'medium');
+      params.encodings[0].priority = prio;
+      params.encodings[0].networkPriority = prio;
       params.degradationPreference = cfg.degradationPreference;
       setSenderParamsSafe(sender, params, { maxBitrate: cfg.maxBitrate, maxFramerate: cfg.maxFramerate });
     } catch {}
   }
 
-  function applyScreenSenderParams(sender, peerCountOverride) {
+  function applyScreenSenderParams(sender, peerCountOverride, opts) {
     if (!sender || typeof sender.getParameters !== 'function') return;
     const preset = SCREEN_QUALITY_PRESETS[C.prefs.screenQuality] || SCREEN_QUALITY_PRESETS.high;
-    const cfg = computeScreenEncoding(preset, peerCountOverride || activePeerCount());
+    const cfg = computeScreenEncoding(preset, peerCountOverride || activePeerCount(), {
+      netTier: opts && opts.netTier
+    });
     try {
       const params = sender.getParameters();
       if (!params.encodings || !params.encodings.length) params.encodings = [{}];
@@ -341,13 +475,27 @@
 
   function applyEntrySenderParams(entry) {
     if (!entry) return;
+    const netOpts = { netTier: entry.netTier || 'good' };
     if (entry.audioSender) applyAudioSenderParams(entry.audioSender);
-    if (entry.camSender) applyCamSenderParams(entry.camSender);
-    if (entry.screenSender) applyScreenSenderParams(entry.screenSender);
+    if (entry.camSender) applyCamSenderParams(entry.camSender, undefined, netOpts);
+    if (entry.screenSender) applyScreenSenderParams(entry.screenSender, undefined, netOpts);
   }
 
   function rebalanceAllPeerEncodings() {
     for (const entry of C.peers.values()) applyEntrySenderParams(entry);
+  }
+
+  // Когда текущий пользователь становится активным докладчиком, мгновенно повышаем чёткость его камеры до HD;
+  // когда замолкает — плавно возвращаем стандартный бюджет (без частых скачков).
+  function maybeRebalanceSpeakerEncoding(now) {
+    if (!C.joined || !C.camOn || C.screenOn || !C.peers.size) return;
+    const wantBoost = isLocalPrioritySpeaker();
+    if (wantBoost === C.lastSpeakerBoostState) return;
+    const tNow = typeof now === 'number' ? now : Date.now();
+    if (!wantBoost && tNow - (C.lastSpeakerRebalanceAt || 0) < 2500) return;
+    C.lastSpeakerBoostState = wantBoost;
+    C.lastSpeakerRebalanceAt = tNow;
+    rebalanceAllPeerEncodings();
   }
 
   function applyActiveScreenConstraints() {
@@ -536,9 +684,9 @@
     const devId = forceDeviceId !== undefined ? forceDeviceId : C.selectedCamId;
     const baseVid = devId ? { deviceId: { exact: devId } } : {};
     const attempts = [
-      { video: Object.assign({ width: { ideal: 1280, max: 1280 }, height: { ideal: 720, max: 720 }, frameRate: { ideal: 24, max: 30 } }, baseVid), audio: false },
-      { video: Object.assign({ width: { ideal: 960, max: 1280 }, height: { ideal: 540, max: 720 }, frameRate: { ideal: 24, max: 30 } }, baseVid), audio: false },
-      { video: Object.assign({ width: { ideal: 640 }, height: { ideal: 360 }, frameRate: { ideal: 20, max: 24 } }, devId ? { deviceId: { ideal: devId } } : {}), audio: false },
+      { video: Object.assign({ width: { ideal: 1280, max: 1280 }, height: { ideal: 720, max: 720 }, aspectRatio: { ideal: 16 / 9 }, frameRate: { ideal: 30, max: 30 } }, baseVid), audio: false },
+      { video: Object.assign({ width: { ideal: 960, max: 1280 }, height: { ideal: 540, max: 720 }, aspectRatio: { ideal: 16 / 9 }, frameRate: { ideal: 30, max: 30 } }, baseVid), audio: false },
+      { video: Object.assign({ width: { ideal: 640 }, height: { ideal: 360 }, frameRate: { ideal: 24, max: 30 } }, devId ? { deviceId: { ideal: devId } } : {}), audio: false },
       { video: true, audio: false }
     ];
     for (const c of attempts) {
@@ -573,6 +721,17 @@
     const cfg = computeScreenEncoding(preset, activePeerCount());
     const targetFps = Math.min(preset.idealFps, cfg.maxFramerate);
     const attempts = [
+      {
+        video: {
+          width: { ideal: preset.idealWidth, max: preset.maxWidth },
+          height: { ideal: preset.idealHeight, max: preset.maxHeight },
+          frameRate: { ideal: targetFps, max: cfg.maxFramerate },
+          cursor: 'always'
+        },
+        audio: false,
+        surfaceSwitching: 'include',
+        selfBrowserSurface: 'exclude'
+      },
       {
         video: {
           width: { ideal: preset.idealWidth, max: preset.maxWidth },
@@ -1564,10 +1723,25 @@
         return;
       }
       try {
-        const c = C.selectedCamId
-          ? { video: { deviceId: { ideal: C.selectedCamId }, width: { ideal: 960, max: 1280 }, height: { ideal: 540, max: 720 }, frameRate: { ideal: 24, max: 30 } }, audio: false }
-          : { video: { width: { ideal: 960, max: 1280 }, height: { ideal: 540, max: 720 }, frameRate: { ideal: 24, max: 30 } }, audio: false };
-        C.preCamStream = await navigator.mediaDevices.getUserMedia(c).catch(() => navigator.mediaDevices.getUserMedia({ video: true, audio: false }));
+        const basePre = C.selectedCamId ? { deviceId: { ideal: C.selectedCamId } } : {};
+        const preAttempts = [
+          { video: Object.assign({ width: { ideal: 1280, max: 1280 }, height: { ideal: 720, max: 720 }, aspectRatio: { ideal: 16 / 9 }, frameRate: { ideal: 30, max: 30 } }, basePre), audio: false },
+          { video: Object.assign({ width: { ideal: 960, max: 1280 }, height: { ideal: 540, max: 720 }, frameRate: { ideal: 24, max: 30 } }, basePre), audio: false },
+          { video: true, audio: false }
+        ];
+        let preStream = null;
+        for (const c of preAttempts) {
+          try {
+            preStream = await navigator.mediaDevices.getUserMedia(c);
+            if (liveTrack(preStream, 'video')) break;
+            stopStream(preStream);
+            preStream = null;
+          } catch (e) {
+            if (e && (e.name === 'NotAllowedError' || e.name === 'PermissionDeniedError')) throw e;
+          }
+        }
+        if (!preStream) throw new Error('no cam');
+        C.preCamStream = preStream;
         const preTr = liveTrack(C.preCamStream, 'video');
         if (preTr && 'contentHint' in preTr) { try { preTr.contentHint = 'motion'; } catch {} }
         C.preCam = true;
@@ -1795,6 +1969,8 @@
     C.activeSpeakerId = '';
     C.lastSpeakerId = '';
     C.liveTalkerId = '';
+    C.lastSpeakerBoostState = false;
+    C.lastSpeakerRebalanceAt = 0;
     C.speakerHoldUntil = 0;
 
     if (!skipServerLeave && prevId && M && M.token) {
@@ -2367,11 +2543,16 @@
     if (!entry || !cand) return;
     entry.outIceBatch.push(cand);
     if (entry.outIceBatch.length >= 8) {
+      entry.firstIceFlushed = true;
       flushIceBatch(peerId, entry);
       return;
     }
     if (!entry.outIceTimer) {
-      entry.outIceTimer = setTimeout(() => flushIceBatch(peerId, entry), 40);
+      const waitMs = entry.firstIceFlushed ? 35 : 15;
+      entry.outIceTimer = setTimeout(() => {
+        entry.firstIceFlushed = true;
+        flushIceBatch(peerId, entry);
+      }, waitMs);
     }
   }
 
@@ -2402,16 +2583,16 @@
       entry.pendingNegotiation = false;
       entry.pendingIceRestart = false;
       entry.negotiatedVersion = entry.trackVersion || 0;
-      if (forceIceRestart && typeof pc.createOffer === 'function') {
-        const offer = await pc.createOffer({ iceRestart: true });
-        await pc.setLocalDescription(offer);
-      } else {
+      if (typeof pc.createOffer === 'function') {
+        const offer = await pc.createOffer(forceIceRestart ? { iceRestart: true } : undefined);
+        const tuned = offer && offer.sdp ? { type: offer.type || 'offer', sdp: enhanceSdpForQuality(offer.sdp) } : offer;
         try {
-          await pc.setLocalDescription();
+          await pc.setLocalDescription(tuned);
         } catch {
-          const offer = await pc.createOffer();
           await pc.setLocalDescription(offer);
         }
+      } else {
+        await pc.setLocalDescription();
       }
       if (pc.localDescription) {
         entry.lastOfferAt = Date.now();
@@ -2525,21 +2706,29 @@
     if (wantCam) {
       if (entry.camSender && typeof entry.camSender.replaceTrack === 'function') {
         if (entry.camSender.track !== wantCam) {
-          entry.camSender.replaceTrack(wantCam).then(() => {
-            applyCamSenderParams(entry.camSender);
-            if (peerId && pc.signalingState === 'stable') sendSignal(peerId, 'meta', { ok: true }, buildTrackMeta(entry));
-          }).catch(() => {
-            entry.camSender = null;
-            if (C.joined && C.peers.get(peerId) === entry) syncPeerTracks(entry, peerId);
-          });
-          metaChanged = true;
+          const pRep = entry.camSender.replaceTrack(wantCam);
+          if (pRep && typeof pRep.then === 'function') {
+            pRep.then(() => {
+              if (!C.joined || C.peers.get(peerId) !== entry) return;
+              applyCamSenderParams(entry.camSender, undefined, { netTier: entry.netTier || 'good' });
+              if (peerId && pc.signalingState === 'stable') sendSignal(peerId, 'meta', { ok: true }, buildTrackMeta(entry));
+            }).catch(() => {
+              entry.camSender = null;
+              if (C.joined && C.peers.get(peerId) === entry) syncPeerTracks(entry, peerId);
+            });
+          } else {
+            metaChanged = true;
+          }
+        } else {
+          applyCamSenderParams(entry.camSender, undefined, { netTier: entry.netTier || 'good' });
         }
         if (ensureSenderTransmitting(pc, entry.camSender)) structureChanged = true;
       } else if (!entry.camSender) {
         entry.camSender = pc.addTrack(wantCam, C.camStream);
+        applyVideoCodecPreferences(pc, entry.camSender, 'cam');
+        applyCamSenderParams(entry.camSender, undefined, { netTier: entry.netTier || 'good' });
         structureChanged = true;
       }
-      applyCamSenderParams(entry.camSender);
     } else if (entry.camSender) {
       if (typeof entry.camSender.replaceTrack === 'function') {
         if (entry.camSender.track) entry.camSender.replaceTrack(null).catch(() => {});
@@ -2554,21 +2743,29 @@
     if (wantScreen) {
       if (entry.screenSender && typeof entry.screenSender.replaceTrack === 'function') {
         if (entry.screenSender.track !== wantScreen) {
-          entry.screenSender.replaceTrack(wantScreen).then(() => {
-            applyScreenSenderParams(entry.screenSender);
-            if (peerId && pc.signalingState === 'stable') sendSignal(peerId, 'meta', { ok: true }, buildTrackMeta(entry));
-          }).catch(() => {
-            entry.screenSender = null;
-            if (C.joined && C.peers.get(peerId) === entry) syncPeerTracks(entry, peerId);
-          });
-          metaChanged = true;
+          const pRep = entry.screenSender.replaceTrack(wantScreen);
+          if (pRep && typeof pRep.then === 'function') {
+            pRep.then(() => {
+              if (!C.joined || C.peers.get(peerId) !== entry) return;
+              applyScreenSenderParams(entry.screenSender, undefined, { netTier: entry.netTier || 'good' });
+              if (peerId && pc.signalingState === 'stable') sendSignal(peerId, 'meta', { ok: true }, buildTrackMeta(entry));
+            }).catch(() => {
+              entry.screenSender = null;
+              if (C.joined && C.peers.get(peerId) === entry) syncPeerTracks(entry, peerId);
+            });
+          } else {
+            metaChanged = true;
+          }
+        } else {
+          applyScreenSenderParams(entry.screenSender, undefined, { netTier: entry.netTier || 'good' });
         }
         if (ensureSenderTransmitting(pc, entry.screenSender)) structureChanged = true;
       } else if (!entry.screenSender) {
         entry.screenSender = pc.addTrack(wantScreen, C.screenStream);
+        applyVideoCodecPreferences(pc, entry.screenSender, 'screen');
+        applyScreenSenderParams(entry.screenSender, undefined, { netTier: entry.netTier || 'good' });
         structureChanged = true;
       }
-      applyScreenSenderParams(entry.screenSender);
     } else if (entry.screenSender) {
       if (typeof entry.screenSender.replaceTrack === 'function') {
         if (entry.screenSender.track) entry.screenSender.replaceTrack(null).catch(() => {});
@@ -2846,7 +3043,7 @@
         iceServers: safeIce,
         bundlePolicy: 'max-bundle',
         rtcpMuxPolicy: 'require',
-        iceCandidatePoolSize: 2
+        iceCandidatePoolSize: 4
       });
     } catch {
       pc = new RTCPeerConnection({ iceServers: safeIce });
@@ -2876,6 +3073,11 @@
       disconnectTimer: null,
       lastIceRestartAt: 0,
       videoStallSince: 0,
+      videoFrozen: false,
+      videoFrames: { count: 0, at: 0 },
+      netTier: 'good',
+      netStats: { rttMs: 0, lossPct: 0, prevLost: 0, prevRecv: 0, badTicks: 0, goodTicks: 0 },
+      firstIceFlushed: false,
       lastResyncAt: 0,
       lastResyncReplyAt: 0,
       lastRebindAt: 0,
@@ -3086,13 +3288,14 @@
       const peerInfo = C.room && (C.room.participants || []).find(p => p.userId === sig.from);
       if (peerInfo) {
         let stateFixed = false;
-        if (typeof sig.meta.camOn === 'boolean' && sig.meta.camOn && !peerInfo.camOn) {
-          peerInfo.camOn = true;
+        if (typeof sig.meta.camOn === 'boolean' && sig.meta.camOn !== Boolean(peerInfo.camOn)) {
+          peerInfo.camOn = sig.meta.camOn;
           stateFixed = true;
         }
-        if (typeof sig.meta.screenOn === 'boolean' && sig.meta.screenOn && !peerInfo.screenOn) {
-          peerInfo.screenOn = true;
-          C.room.screenSharerId = sig.from;
+        if (typeof sig.meta.screenOn === 'boolean' && sig.meta.screenOn !== Boolean(peerInfo.screenOn)) {
+          peerInfo.screenOn = sig.meta.screenOn;
+          if (sig.meta.screenOn) C.room.screenSharerId = sig.from;
+          else if (C.room.screenSharerId === sig.from) C.room.screenSharerId = '';
           stateFixed = true;
         }
         if (stateFixed) patchStageAndGrid();
@@ -3146,11 +3349,16 @@
         }
         if (desc.type === 'offer') {
           syncPeerTracks(entry, sig.from);
-          try {
-            await pc.setLocalDescription();
-          } catch {
+          if (typeof pc.createAnswer === 'function') {
             const ans = await pc.createAnswer();
-            await pc.setLocalDescription(ans);
+            const tuned = ans && ans.sdp ? { type: ans.type || 'answer', sdp: enhanceSdpForQuality(ans.sdp) } : ans;
+            try {
+              await pc.setLocalDescription(tuned);
+            } catch {
+              await pc.setLocalDescription(ans);
+            }
+          } else {
+            await pc.setLocalDescription();
           }
           if (pc.localDescription) {
             sendSignal(sig.from, 'answer', { sdp: pc.localDescription.sdp, type: pc.localDescription.type }, buildTrackMeta(entry));
@@ -3303,9 +3511,16 @@
         C.camStream = null;
         C.camOn = false;
       }
-      // Сначала сообщаем серверу новое состояние camOn, чтобы собеседник уже знал о включённой камере при приходе WebRTC offer
-      try { await syncMyState(); } catch (e) { toast(e.message, true); }
+      // Мгновенно показываем свою камеру локально (0 мс ожидания сети) и параллельно отправляем состояние и трек собеседникам
+      if (C.room && Array.isArray(C.room.participants) && M && M.user && M.user.id) {
+        const me = C.room.participants.find(p => p.userId === M.user.id);
+        if (me) me.camOn = C.camOn;
+      }
+      patchActiveRoom();
+      updateMiniBar();
+      const statePromise = syncMyState().catch((e) => { if (e && e.message) toast(e.message, true); });
       syncAllPeerTracks();
+      await statePromise;
     } finally {
       C.busyCam = false;
     }
@@ -3365,6 +3580,7 @@
       try {
         await syncMyState();
         syncAllPeerTracks();
+        rebalanceAllPeerEncodings();
         toast(t('Демонстрация экрана запущена (камера продолжает работать отдельно)'));
       } catch (e) {
         toast(e.message, true);
@@ -3380,6 +3596,7 @@
     C.screenStream = null;
     C.screenOn = false;
     syncAllPeerTracks();
+    rebalanceAllPeerEncodings();
     if (!fromServer) {
       try { await syncMyState(); } catch {}
     } else {
@@ -4254,31 +4471,62 @@
     return { lvl: Math.min(1, Math.max(0, bestLvl)), byId: nextById };
   }
 
-  // Асинхронный резервный замер уровня голоса через pc.getStats() (работает даже там, где Chromium/Safari AnalyserNode и getSynchronizationSources отдают 0!)
+  // Асинхронный замер уровня голоса + телеметрия качества связи (RTT, потери пакетов, framesDecoded)
+  // через один и тот же pc.getStats() — адаптивно бережёт звук и предотвращает зависшие видеокадры!
   function pollPeerAudioStats(now) {
     if (!C.joined || !C.peers.size) return;
+    const tNow = typeof now === 'number' ? now : Date.now();
     const needLocalStats = Boolean(C.micOn && (!C.audioCtx || C.audioCtx.state !== 'running' || !(C.lastLocalAnaLvl > 0.005)));
     let localStatsPolled = false;
     for (const [peerId, entry] of C.peers.entries()) {
       const pc = entry && entry.pc;
       if (!pc || typeof pc.getStats !== 'function' || pc.signalingState === 'closed') continue;
       const dcVoice = C.remoteDcVoice.get(peerId);
-      const skipRemote = Boolean(dcVoice && now - dcVoice.at < 1200);
+      const skipRemote = Boolean(dcVoice && tNow - dcVoice.at < 1200);
       const captureLocal = Boolean(needLocalStats && !localStatsPolled);
-      if (skipRemote && !captureLocal) continue;
+      const needNetStats = tNow - (entry.lastNetStatsAt || 0) >= 2000;
+      if (skipRemote && !captureLocal && !needNetStats) continue;
       if (captureLocal) localStatsPolled = true;
+      if (needNetStats) entry.lastNetStatsAt = tNow;
       pc.getStats().then((stats) => {
-        if (!C.joined || !stats || typeof stats.forEach !== 'function') return;
+        if (!C.joined || C.peers.get(peerId) !== entry || !stats || typeof stats.forEach !== 'function') return;
         const remoteReps = [];
         const localReps = [];
+        let rttMs = 0;
+        let availOutBps = 0;
+        let totalLost = 0;
+        let totalRecv = 0;
+        let vidFrames = 0;
+        let hasVidIn = false;
+        let bwLimited = false;
         stats.forEach((rep) => {
           if (!rep) return;
           const kind = rep.kind || rep.mediaType;
-          if (kind !== 'audio') return;
-          if (!skipRemote && (rep.type === 'inbound-rtp' || (rep.type === 'track' && rep.remoteSource === true))) {
-            remoteReps.push(rep);
-          } else if (captureLocal && rep.type === 'media-source') {
-            localReps.push(rep);
+          if (kind === 'audio') {
+            if (!skipRemote && (rep.type === 'inbound-rtp' || (rep.type === 'track' && rep.remoteSource === true))) {
+              remoteReps.push(rep);
+            } else if (captureLocal && rep.type === 'media-source') {
+              localReps.push(rep);
+            }
+          }
+          if (needNetStats) {
+            if (rep.type === 'candidate-pair' && (rep.nominated || rep.state === 'succeeded')) {
+              if (typeof rep.currentRoundTripTime === 'number' && Number.isFinite(rep.currentRoundTripTime) && rep.currentRoundTripTime > 0) {
+                rttMs = Math.round(rep.currentRoundTripTime * 1000);
+              }
+              if (typeof rep.availableOutgoingBitrate === 'number' && Number.isFinite(rep.availableOutgoingBitrate) && rep.availableOutgoingBitrate > 0) {
+                availOutBps = rep.availableOutgoingBitrate;
+              }
+            } else if (rep.type === 'inbound-rtp') {
+              if (typeof rep.packetsLost === 'number' && rep.packetsLost > 0) totalLost += rep.packetsLost;
+              if (typeof rep.packetsReceived === 'number' && rep.packetsReceived > 0) totalRecv += rep.packetsReceived;
+              if (kind === 'video') {
+                hasVidIn = true;
+                if (typeof rep.framesDecoded === 'number') vidFrames += rep.framesDecoded;
+              }
+            } else if (rep.type === 'outbound-rtp' && kind === 'video') {
+              if (rep.qualityLimitationReason === 'bandwidth') bwLimited = true;
+            }
           }
         });
         if (!skipRemote) {
@@ -4290,6 +4538,69 @@
           const prevLoc = C.localStatsVoice;
           const resLoc = computeStatsAudioLevel(localReps, prevLoc && prevLoc.byId);
           C.localStatsVoice = { lvl: resLoc.lvl, at: Date.now(), byId: resLoc.byId };
+        }
+        if (needNetStats) {
+          const nowMs = Date.now();
+          const ns = entry.netStats || (entry.netStats = { rttMs: 0, lossPct: 0, prevLost: 0, prevRecv: 0, badTicks: 0, goodTicks: 0 });
+          let lossPct = ns.lossPct || 0;
+          const dRecv = totalRecv - (ns.prevRecv || 0);
+          const dLost = Math.max(0, totalLost - (ns.prevLost || 0));
+          if (dRecv + dLost >= 20) {
+            lossPct = Math.round((dLost / (dRecv + dLost)) * 1000) / 10;
+          } else if (dRecv >= 10 && dLost === 0) {
+            lossPct = 0;
+          }
+          ns.prevLost = totalLost;
+          ns.prevRecv = totalRecv;
+          if (rttMs > 0) ns.rttMs = rttMs;
+          ns.lossPct = lossPct;
+
+          const peerInfo = C.room && (C.room.participants || []).find(p => p.userId === peerId);
+          const expectVid = Boolean(peerInfo && (peerInfo.camOn || peerInfo.screenOn));
+          if (hasVidIn && expectVid) {
+            const vf = entry.videoFrames || (entry.videoFrames = { count: 0, at: nowMs });
+            if (vidFrames > vf.count) {
+              vf.count = vidFrames;
+              vf.at = nowMs;
+              entry.videoFrozen = false;
+            } else if (vf.count > 0 && nowMs - vf.at >= 4500) {
+              entry.videoFrozen = true;
+            }
+          } else {
+            entry.videoFrozen = false;
+          }
+
+          let sampleTier = 'good';
+          if ((rttMs >= 450) || (lossPct >= 8) || (availOutBps > 0 && availOutBps < 320_000)) {
+            sampleTier = 'poor';
+          } else if ((rttMs >= 220) || (lossPct >= 3.5) || bwLimited || (availOutBps > 0 && availOutBps < 750_000)) {
+            sampleTier = 'fair';
+          }
+          const curTier = entry.netTier || 'good';
+          if (sampleTier !== curTier) {
+            if (sampleTier === 'poor' || (sampleTier === 'fair' && curTier === 'good')) {
+              ns.badTicks = (ns.badTicks || 0) + 1;
+              ns.goodTicks = 0;
+              if (ns.badTicks >= 2) {
+                entry.netTier = sampleTier;
+                ns.badTicks = 0;
+                applyEntrySenderParams(entry);
+                patchHeaderAndDock();
+              }
+            } else {
+              ns.goodTicks = (ns.goodTicks || 0) + 1;
+              ns.badTicks = 0;
+              if (ns.goodTicks >= 2) {
+                entry.netTier = sampleTier;
+                ns.goodTicks = 0;
+                applyEntrySenderParams(entry);
+                patchHeaderAndDock();
+              }
+            }
+          } else {
+            ns.badTicks = 0;
+            ns.goodTicks = 0;
+          }
         }
       }).catch(() => {});
     }
@@ -4465,9 +4776,9 @@
         }
       }
 
-      if (missingCam || missingScr || decodeStalledVid) {
+      if (missingCam || missingScr || decodeStalledVid || entry.videoFrozen) {
         if (!entry.videoStallSince) entry.videoStallSince = now;
-        if (decodeStalledVid && now - entry.videoStallSince >= 3500 && now - (entry.lastRebindAt || 0) >= 7000) {
+        if (decodeStalledVid && now - entry.videoStallSince >= 1800 && now - (entry.lastRebindAt || 0) >= 5000) {
           entry.lastRebindAt = now;
           const st = decodeStalledVid.srcObject;
           decodeStalledVid.srcObject = null;
@@ -4475,8 +4786,9 @@
           watchFirstVideoFrame(decodeStalledVid, true);
           if (typeof decodeStalledVid.play === 'function') decodeStalledVid.play().catch(() => {});
         }
-        if ((missingCam || missingScr) && now - entry.videoStallSince >= 3500 && now - (entry.lastResyncAt || 0) >= 8000) {
+        if ((missingCam || missingScr || entry.videoFrozen) && now - entry.videoStallSince >= 2500 && now - (entry.lastResyncAt || 0) >= 7000) {
           entry.lastResyncAt = now;
+          entry.videoFrozen = false;
           routePeerRemoteTracks(p.userId, entry);
           if (entry.dc && entry.dc.readyState === 'open' && typeof entry.dc.send === 'function') {
             try { entry.dc.send(JSON.stringify({ t: 'resync' })); } catch {}
@@ -4493,17 +4805,20 @@
   function updateStageSpeakerBadge(stagePeer, isPinned) {
     const stage = document.getElementById('cfStage');
     const badge = document.getElementById('cfStageBadge');
+    const unpinBtn = document.getElementById('cfStageUnpinBtn');
     if (!stagePeer) return;
     const isLiveSpk = C.speaking.has(stagePeer.userId);
     const allPeople = (C.room && C.room.participants) || [];
     const display = shortFio(stagePeer.fio, allPeople);
     const fullTip = [stagePeer.fio, stagePeer.userId === (C.room && C.room.teacherId) ? t('Преподаватель') : stagePeer.group].filter(Boolean).join(' · ');
     if (stage) stage.classList.toggle('is-speaking', isLiveSpk);
+    if (unpinBtn) unpinBtn.title = t('Открепить (вернуть авто-докладчик)');
     if (badge) {
-      const spkTag = isLiveSpk ? `<i class="cf-speak-dot" aria-hidden="true"></i>` : '';
+      const spkTag = isLiveSpk ? `<span class="cf-eq" aria-hidden="true"><i></i><i></i><i></i></span>` : '';
       const icName = isPinned ? 'pin' : (stagePeer.micOn === false ? 'micOff' : 'mic');
+      const statusSuffix = isLiveSpk ? ` · ${t('Говорит')}` : (isPinned ? ` · ${t('Закреплён')}` : '');
       badge.title = fullTip;
-      badge.innerHTML = `${spkTag}${svg(icName)} <span class="cf-sb-name"><b>${esc(display)}</b>${isLiveSpk ? ` · ${t('Говорит')}` : ''}</span>`;
+      badge.innerHTML = `${spkTag}${svg(icName)} <span class="cf-sb-name"><b>${esc(display)}</b>${statusSuffix}</span>`;
     }
   }
 
@@ -4529,7 +4844,7 @@
     if (typeof nowOverride !== 'number') {
       C.watchdogTick = (C.watchdogTick || 0) + 1;
       if (C.watchdogTick % 4 === 0) pollPeerAudioStats(now);
-      if (C.watchdogTick % 20 === 0) checkStalledMedia(now);
+      if (C.watchdogTick % 10 === 0) checkStalledMedia(now);
     }
 
     // Временное сглаживание: быстрая атака (1 тик) и плавный спад ~450 мс — короткие паузы между слогами не сбрасывают speakingSince,
@@ -4650,6 +4965,7 @@
       if ((changed || speakerChanged) && !(/^#\/conf\//.test(location.hash) && C.viewedId === C.activeId)) {
         updateMiniBar();
       }
+      if (changed || speakerChanged) maybeRebalanceSpeakerEncoding(now);
     }
   }
 
@@ -4763,8 +5079,8 @@
       const raw = portrait
         ? ((e.clientY - rect.top) / rect.height) * 100
         : ((e.clientX - rect.left) / rect.width) * 100;
-      const min = portrait ? 44 : 44;
-      const max = portrait ? 82 : 82;
+      const min = portrait ? 48 : 48;
+      const max = portrait ? 86 : 86;
       C.splitRatio = Math.round(Math.max(min, Math.min(max, raw)));
       applySplitStyle();
     };
@@ -5387,6 +5703,7 @@
     if (!remotes.length) return null;
     let connected = 0;
     let failed = 0;
+    let poor = 0;
     const now = Date.now();
     for (const p of remotes) {
       const e = C.peers.get(p.userId);
@@ -5394,12 +5711,14 @@
       if (!pc) continue;
       if (pc.connectionState === 'connected' || pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
         connected += 1;
+        if (e.netTier === 'poor') poor += 1;
       } else if (pc.connectionState === 'failed' || pc.iceConnectionState === 'failed' || ((pc.connectionState === 'disconnected' || pc.iceConnectionState === 'disconnected') && e.disconnectedSince && now - e.disconnectedSince >= 5000)) {
         failed += 1;
       }
     }
     if (failed > 0) return { state: 'problem', label: t('Переподключить связь'), actionable: true };
     if (connected < remotes.length) return { state: 'connecting', label: t('Подключение…'), actionable: false };
+    if (poor > 0) return { state: 'degraded', label: t('Слабый сигнал'), actionable: true };
     return { state: 'ok', label: t('Связь стабильна'), actionable: false };
   }
 
@@ -5416,6 +5735,10 @@
       if (!isOk) {
         closePeer(p.userId);
         ensurePeer(p.userId);
+        resetCount += 1;
+      } else if (e && e.netTier === 'poor') {
+        try { if (typeof pc.restartIce === 'function') pc.restartIce(); } catch {}
+        scheduleNegotiation(p.userId, e, true);
         resetCount += 1;
       }
     }
@@ -6539,6 +6862,7 @@
         const changed = stageVid.srcObject !== stream;
         if (changed) {
           cancelVideoFrameWatch(stageVid);
+          if (stageVid.classList) stageVid.classList.remove('is-ready');
           stageVid.srcObject = stream;
         }
         stageVid.hidden = false;
@@ -6949,6 +7273,28 @@
       if (C.joined && C.room) { patchStageAndGrid(); syncMediaElements(); }
     }, 120);
   });
+
+  function handleNetworkRecovery() {
+    if (!C.joined || !C.room || !C.activeId) return;
+    C.sseBackoffMs = 1000;
+    if (C.sseConnected === false) connectEvents(C.activeId);
+    const now = Date.now();
+    for (const [peerId, entry] of C.peers.entries()) {
+      const pc = entry && entry.pc;
+      if (!pc || pc.signalingState === 'closed') continue;
+      const isOk = pc.connectionState === 'connected' || pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed';
+      if (!isOk && now - (entry.lastIceRestartAt || 0) >= 3000) {
+        entry.lastIceRestartAt = now;
+        try { if (typeof pc.restartIce === 'function') pc.restartIce(); } catch {}
+        scheduleNegotiation(peerId, entry, true);
+      }
+    }
+    patchHeaderAndDock();
+  }
+  window.addEventListener('online', handleNetworkRecovery);
+  if (typeof navigator !== 'undefined' && navigator.connection && typeof navigator.connection.addEventListener === 'function') {
+    try { navigator.connection.addEventListener('change', handleNetworkRecovery); } catch {}
+  }
 
   window.addEventListener('beforeunload', (e) => {
     if (hasActiveRecUpload()) {
